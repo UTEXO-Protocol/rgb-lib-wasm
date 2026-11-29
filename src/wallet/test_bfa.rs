@@ -288,6 +288,11 @@ pub(super) async fn opouts_holding(
 }
 
 #[wasm_bindgen_test]
+fn abi_bounds_on_wasm32() {
+    crate::api::evm::check_abi_bounds();
+}
+
+#[wasm_bindgen_test]
 async fn bfa_issue_list_and_backup() {
     let (wd, keys) = wallet_data(vec![AssetSchema::Nia, AssetSchema::Bfa]);
 

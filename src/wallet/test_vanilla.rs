@@ -4,6 +4,7 @@ use super::test_bfa::utils::*;
 use super::test_bfa::{funded_wallet, wallet_data};
 use crate::database::DbWalletTransaction;
 use crate::database::memory_db::{ActiveValue, DbBackupInfoActMod};
+use crate::utils::ABORT_AT;
 use crate::wallet::offline::test_wallet::assert_no_partial_change;
 use crate::wallet::online::assert_abort_restores;
 use crate::wallet::vss::VssBackupConfig;
@@ -11,11 +12,12 @@ use crate::wallet::{
     Online, Outpoint, PendingVanillaTx, SyncKeychain, SyncOptions, SyncStrategy, TransactionType,
     Wallet,
 };
-use crate::{AssetSchema, Error, TransferStatus, WalletTransactionType};
+use crate::{AbortController, AssetSchema, Error, TransferStatus, WalletTransactionType};
 use bdk_wallet::KeychainKind;
 use bdk_wallet::bitcoin::OutPoint;
 use bdk_wallet::bitcoin::psbt::Psbt;
 use bdk_wallet::bitcoin::secp256k1::SecretKey;
+use std::rc::Rc;
 use std::str::FromStr;
 
 const AMOUNT: u64 = 1000;
@@ -655,4 +657,64 @@ async fn drain_to_one_step_is_atomic() {
         w.drain_to(online.clone(), rcv_address(), 1).await
     })
     .await;
+}
+
+#[wasm_bindgen_test]
+async fn send_btc_reports_a_failed_save() {
+    let (mut w, online) = vanilla_wallet(3).await;
+    // another wallet saves, so IndexedDB refuses the writes of `w`
+    Wallet::restore(w.get_wallet_data(), w.get_keys())
+        .await
+        .unwrap()
+        .flush()
+        .await
+        .unwrap();
+    // the call fails after its broadcast
+    crate::utils::FAULT.with(|f| f.set(Some("send_btc")));
+    let res = w
+        .send_btc(online.clone(), rcv_address(), AMOUNT, 1, true)
+        .await;
+    crate::utils::FAULT.with(|f| f.set(None));
+    assert!(
+        matches!(res, Err(Error::Persistence { ref details })
+            if details.contains("IndexedDB keeps snapshot")
+                && details.contains("fault injected in send_btc")),
+        "{res:?}"
+    );
+    // the call is aborted after its broadcast
+    let controller = Rc::new(AbortController::new());
+    ABORT_AT.with_borrow_mut(|at| *at = Some(("after_broadcast", controller.clone())));
+    let res = w
+        .with_abort(Some(controller.signal()), async |w| {
+            w.send_btc(online.clone(), rcv_address(), AMOUNT, 1, true)
+                .await
+        })
+        .await;
+    ABORT_AT.with_borrow_mut(|at| *at = None);
+    assert!(
+        matches!(res, Err(Error::Persistence { ref details })
+            if details.contains("IndexedDB keeps snapshot") && details.ends_with("Aborted")),
+        "{res:?}"
+    );
+    // the call succeeds, then the signal fires before with_abort returns
+    let controller = AbortController::new();
+    let res = w
+        .with_abort(Some(controller.signal()), async |w| {
+            let res = w.send_btc(online, rcv_address(), AMOUNT, 1, true).await;
+            assert!(
+                matches!(res, Err(Error::Persistence { ref details })
+                    if details.contains("IndexedDB keeps snapshot")
+                        && !details.contains("fault")
+                        && !details.contains("Aborted")),
+                "{res:?}"
+            );
+            controller.abort();
+            res
+        })
+        .await;
+    assert!(
+        matches!(res, Err(Error::Persistence { ref details })
+            if details.contains("IndexedDB keeps snapshot") && details.ends_with("; Aborted")),
+        "{res:?}"
+    );
 }

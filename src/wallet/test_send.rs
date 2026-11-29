@@ -12,8 +12,9 @@ use crate::no_wallet::inspection::tests::fascia_with_bumped_nonce;
 use crate::no_wallet::{
     RgbTransitionInfo, SpvProofFill, WitnessWithoutProof, fill_spv_proofs, inspect_fascia,
 };
-use crate::utils::{INDEXER_SYNCS, TRANSITION_BUILDERS_LOADED};
-use crate::wallet::offline::test_wallet::assert_no_partial_change;
+use crate::utils::{ABORT_AT, INDEXER_SYNCS, TRANSITION_BUILDERS_LOADED};
+use crate::wallet::idb_store::{load_snapshot, save_snapshot};
+use crate::wallet::offline::test_wallet::{assert_no_partial_change, state};
 use crate::wallet::online::assert_abort_restores;
 use crate::wallet::rust_only::{AssetColoringInfo, ColoringInfo};
 use crate::wallet::{
@@ -22,9 +23,9 @@ use crate::wallet::{
     WalletData,
 };
 use crate::{
-    AssetSchema, Assignment, Attachment, BitcoinNetwork, Bytes32, Encryption, Error, MediaType,
-    RgbTransfer, SpvProof, TransferKind, TransferStatus, TypeOfTransition, WitnessBundle,
-    sha256_digest,
+    AbortController, AssetSchema, Assignment, Attachment, BitcoinNetwork, Bytes32, Encryption,
+    Error, MediaType, RgbTransfer, SpvProof, TransferKind, TransferStatus, TypeOfTransition,
+    WitnessBundle, sha256_digest,
 };
 use amplify::ByteArray;
 use amplify::confinement::Confined;
@@ -43,6 +44,7 @@ use rgbstd::validation::{ResolveWitness, WitnessStatus};
 use rgbstd::vm::WitnessOrd;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU32;
+use std::rc::Rc;
 use std::str::FromStr;
 
 const AMOUNT: u64 = 1000;
@@ -282,13 +284,13 @@ async fn psbt_to_color(wallet: &mut Wallet, op_return: bool) -> Psbt {
     builder.finish().unwrap()
 }
 
-/// Send the whole asset to the 500 sat output, as color_psbt supports no change.
-fn coloring_info(asset_id: &str) -> ColoringInfo {
+/// Send `amount` of the asset to the 500 sat output, because color_psbt supports no change.
+fn coloring_info(asset_id: &str, amount: u64) -> ColoringInfo {
     ColoringInfo {
         asset_info_map: HashMap::from([(
             ContractId::from_str(asset_id).unwrap(),
             AssetColoringInfo {
-                output_map: HashMap::from([(0, AMOUNT)]),
+                output_map: HashMap::from([(0, amount)]),
                 static_blinding: Some(777),
             },
         )]),
@@ -304,8 +306,77 @@ async fn color_psbt_strips_rgb_data() {
     let asset_id = issue(&a, vec![AMOUNT]);
     let mut psbt = psbt_to_color(&mut a, false).await;
 
-    a.color_psbt(&mut psbt, coloring_info(&asset_id)).unwrap();
+    a.color_psbt(&mut psbt, coloring_info(&asset_id, AMOUNT))
+        .unwrap();
     assert_no_rgb_data(&psbt);
+}
+
+// a call dropped in its save keeps the consumed fascia, and the next save stores it
+#[wasm_bindgen_test]
+async fn dropped_color_psbt_and_consume_keeps_the_saved_stock() {
+    use std::{future::Future, pin::pin, task::Poll};
+    let _reset = ResetMocks;
+    let (mut a, _a_on) = nia_wallet(1).await;
+    let asset_id = issue(&a, vec![AMOUNT]);
+    let mut psbt = psbt_to_color(&mut a, false).await;
+    let before = state(&a);
+    {
+        let mut call = pin!(a.color_psbt_and_consume(&mut psbt, coloring_info(&asset_id, AMOUNT)));
+        // the genesis needs no SPV proof, so one poll stops the call in its save
+        std::future::poll_fn(|cx| {
+            assert!(call.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    }
+    let consumed = state(&a);
+    assert_ne!(consumed["stock"], before["stock"]);
+    a.flush().await.unwrap();
+    let a2 = Wallet::restore(a.get_wallet_data(), a.get_keys())
+        .await
+        .unwrap();
+    assert_eq!(state(&a2)["stock"], consumed["stock"]);
+}
+
+// a failed save puts the stock back, so a later save cannot store the failed call
+#[wasm_bindgen_test]
+async fn color_psbt_and_consume_restores_the_stock_when_its_save_fails() {
+    let _reset = ResetMocks;
+    let (mut a, _a_on) = nia_wallet(1).await;
+    let asset_id = issue(&a, vec![AMOUNT]);
+    let mut psbt = psbt_to_color(&mut a, false).await;
+    a.flush().await.unwrap();
+    let key = a.idb_key();
+    let mut own = load_snapshot(&key).await.unwrap().unwrap();
+    let before = state(&a);
+    let allocations_before = allocations(&mut a).await;
+    // another wallet saves, so IndexedDB refuses the writes of `a`
+    Wallet::restore(a.get_wallet_data(), a.get_keys())
+        .await
+        .unwrap()
+        .flush()
+        .await
+        .unwrap();
+    assert!(matches!(a.flush().await, Err(Error::Persistence { .. })));
+
+    let res = a
+        .color_psbt_and_consume(&mut psbt, coloring_info(&asset_id, AMOUNT))
+        .await;
+    assert!(matches!(res, Err(Error::Persistence { .. })));
+    assert_eq!(state(&a), before);
+
+    // put back a snapshot of `a`, so its next save commits
+    let stored = load_snapshot(&key).await.unwrap().unwrap();
+    own.sequence = stored.sequence + 1;
+    save_snapshot(&key, &own, Some((stored.writer, stored.sequence)))
+        .await
+        .unwrap();
+    a.flush().await.unwrap();
+    let mut a2 = Wallet::restore(a.get_wallet_data(), a.get_keys())
+        .await
+        .unwrap();
+    assert_eq!(allocations(&mut a2).await, allocations_before);
+    assert_eq!(state(&a2)["stock"], before["stock"]);
 }
 
 #[wasm_bindgen_test]
@@ -326,12 +397,27 @@ async fn color_psbt_checks_the_psbt_parses_back() {
     );
 
     let err = a
-        .color_psbt(&mut psbt, coloring_info(&asset_id))
+        .color_psbt(&mut psbt, coloring_info(&asset_id, AMOUNT))
         .unwrap_err();
     assert!(
         matches!(&err, Error::Internal { details } if details.starts_with("PSBT can't be parsed back")),
         "unexpected error: {err:?}"
     );
+}
+
+/// The RGB allocations of each unspent of `wallet`, keyed by outpoint.
+async fn allocations(wallet: &mut Wallet) -> HashMap<Outpoint, Vec<RgbAllocation>> {
+    wallet
+        .list_unspents(None, false, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|u| {
+            let mut allocations = u.rgb_allocations;
+            allocations.sort();
+            (u.utxo.outpoint, allocations)
+        })
+        .collect()
 }
 
 // a send enters the stock at its broadcast, and a dry run never does
@@ -379,6 +465,33 @@ async fn send_enters_the_stock_at_broadcast() {
     end(&mut a, &a_on, signed).await;
     assert!(witness_ord(&a, &txid).is_some());
     assert!(a.get_consignment(sent(&a, &txid).idx).unwrap().is_some());
+}
+
+// a donation that fails after its broadcast reports its failed save with the operation error
+#[wasm_bindgen_test]
+async fn donation_send_end_reports_a_failed_save() {
+    let _reset = ResetMocks;
+    let (mut a, a_on) = nia_wallet(2).await;
+    let (mut r, r_on) = nia_wallet(1).await;
+    let asset_id = issue(&a, vec![AMOUNT]);
+    let rid = invoice(&mut r, &r_on, Assignment::Fungible(50), &[PROXY_URL]).await;
+    let (signed, _) = begin(&mut a, &a_on, &asset_id, &rid, 50, PROXY_URL, true).await;
+    // another wallet saves, so IndexedDB refuses the writes of `a`
+    Wallet::restore(a.get_wallet_data(), a.get_keys())
+        .await
+        .unwrap()
+        .flush()
+        .await
+        .unwrap();
+    crate::utils::FAULT.with(|f| f.set(Some("after_broadcast")));
+    let res = a.send_end(a_on.clone(), signed).await;
+    crate::utils::FAULT.with(|f| f.set(None));
+    assert!(
+        matches!(res, Err(Error::Persistence { ref details })
+            if details.contains("IndexedDB keeps snapshot")
+                && details.contains("fault injected in after_broadcast")),
+        "{res:?}"
+    );
 }
 
 #[wasm_bindgen_test]
@@ -1468,6 +1581,29 @@ async fn spv_proofs() {
     )
     .await;
     settle_both(&mut a, &a_on, &mut b, &b_on).await;
+
+    // a failed color_psbt_and_consume does not change the stock, live or after a reload.
+    // The abort fires after consume_fascia and stops the SPV proof lookup of txid_1.
+    assert!(!stored_proof(&a, &txid_1));
+    let mut psbt = psbt_to_color(&mut a, false).await;
+    let before = state(&a);
+    let allocations_before = allocations(&mut a).await;
+    let controller = Rc::new(AbortController::new());
+    ABORT_AT.with_borrow_mut(|at| *at = Some(("color_psbt_and_consume", controller.clone())));
+    let res = crate::abort::scope(
+        Some(controller.signal()),
+        a.color_psbt_and_consume(&mut psbt, coloring_info(&asset_id, AMOUNT - 100)),
+    )
+    .await;
+    ABORT_AT.with_borrow_mut(|at| *at = None);
+    assert_eq!(res.err(), Some(Error::Aborted));
+    assert_eq!(state(&a), before);
+    a.flush().await.unwrap();
+    let mut a2 = Wallet::restore(a.get_wallet_data(), a.get_keys())
+        .await
+        .unwrap();
+    assert_eq!(allocations(&mut a2).await, allocations_before);
+    assert_eq!(state(&a2)["stock"], before["stock"]);
 
     // own send: A spends its change from txid_1
     let txid_2 = send(
