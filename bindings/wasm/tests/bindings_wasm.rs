@@ -422,6 +422,24 @@ fn keys_take_witness_version() {
 }
 
 #[wasm_bindgen_test]
+fn wallet_data_and_keys_take_number_and_bigint() {
+    let (wd, keys) = wallet_json(vec![AssetSchema::Nia]);
+    let set = |json: &str, key: &str, v: &JsValue| {
+        let o = js_sys::JSON::parse(json).unwrap();
+        js_sys::Reflect::set(&o, &key.into(), v).unwrap();
+        o
+    };
+    for v in [JsValue::from_f64(3.0), JsValue::from(3u64)] {
+        let data: WalletData =
+            serde_wasm_bindgen::from_value(set(&wd, "maxAllocationsPerUtxo", &v)).unwrap();
+        assert_eq!(data.max_allocations_per_utxo, 3);
+        let k: SinglesigKeys =
+            serde_wasm_bindgen::from_value(set(&keys, "vanillaKeychain", &v)).unwrap();
+        assert_eq!(k.vanilla_keychain, Some(3));
+    }
+}
+
+#[wasm_bindgen_test]
 async fn get_descriptors_match_rust() {
     let (wd, keys) = wallet_json(vec![AssetSchema::Nia]);
     let wallet = WasmWallet::create(&wd, &keys).await.unwrap();
@@ -962,7 +980,7 @@ async fn send_begin_takes_amount_sat_as_number_and_bigint() {
         )
         .unwrap();
     let asset_id = prop(&asset, "assetId");
-    let receiver = wallet();
+    let receiver = wallet().await;
     let receiver_online = online(&receiver).await;
     let data = receiver
         .witness_receive(

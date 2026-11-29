@@ -238,6 +238,15 @@ where
                 .map_err(de::Error::custom)
         }
 
+        fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            T::from_str(&value.to_string())
+                .map(Some)
+                .map_err(de::Error::custom)
+        }
+
         fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
         where
             E: de::Error,
