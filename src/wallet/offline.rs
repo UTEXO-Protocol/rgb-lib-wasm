@@ -8,8 +8,6 @@ pub(crate) const RGB_LIB_DB_NAME: &str = "rgb_lib_db";
 const BDK_DB_NAME: &str = "bdk_db";
 
 pub(crate) const MEDIA_DIR: &str = "media_files";
-const TRANSFERS_DIR: &str = "transfers";
-const ASSETS_DIR: &str = "assets";
 
 /// Seconds a deadline must have passed on the local clock before the proxy deadline counts as
 /// passed. It matches the proxy's timestamp tolerance.
@@ -73,12 +71,6 @@ pub(crate) const MAX_TRANSPORT_ENDPOINTS: usize = 3;
 pub(crate) const MAX_CONTRACT_SIZE: u64 = 16 * 1024 * 1024;
 
 pub(crate) const ASSET_ID_PREFIX: &str = "rgb:";
-const RGB_BIN_EXTENSION: &str = "rgb";
-pub(crate) static CONSIGNMENT_FILE: LazyLock<String> =
-    LazyLock::new(|| format!("consignment_out.{RGB_BIN_EXTENSION}"));
-
-static CONSIGNMENT_RCV_FILE: LazyLock<String> =
-    LazyLock::new(|| format!("rcv_compose.{RGB_BIN_EXTENSION}"));
 
 pub(crate) const RGB_GLOBAL_BRIDGE_LOCATION: &str = "bridgeLocation";
 pub(crate) const RGB_GLOBAL_BURNED_ASSET: &str = "burnedAsset";
@@ -734,8 +726,6 @@ pub struct Transaction {
     /// Height and Unix timestamp of the block containing the transaction if confirmed, `None` if
     /// unconfirmed
     pub confirmation_time: Option<BlockTime>,
-    /// Whether the transaction belongs to a begun vanilla operation that is not ended yet
-    pub pending: bool,
 }
 
 /// Block height and timestamp of a block.
@@ -893,8 +883,6 @@ pub struct Transfer {
     pub sender_transport_endpoint: Option<String>,
     /// Invoice string of the incoming transfer
     pub invoice_string: Option<String>,
-    /// Consignment path
-    pub consignment_path: Option<String>,
     /// Unsigned PSBT (BIP-174 bytes) produced by the `_begin` step, when available
     pub psbt: Option<Vec<u8>>,
     /// Hex-encoded 32-byte reason of a burn transfer, if any
@@ -925,7 +913,6 @@ impl Transfer {
             transport_endpoints,
             sender_transport_endpoint,
             invoice_string: x.invoice_string.clone(),
-            consignment_path: td.consignment_path,
             psbt: td.psbt,
             burn_reason: x.burn_reason.clone(),
         }
@@ -1628,31 +1615,8 @@ impl Wallet {
             .0
     }
 
-    /// Return the wallet directory.
-    pub fn get_wallet_dir(&self) -> PathBuf {
-        self.wallet_dir.clone()
-    }
-
-    /// Return the media directory.
-    pub fn get_media_dir(&self) -> PathBuf {
+    pub(crate) fn get_media_dir(&self) -> PathBuf {
         self.wallet_dir.join(MEDIA_DIR)
-    }
-
-    pub(crate) fn get_transfers_dir(&self) -> PathBuf {
-        self.wallet_dir.join(TRANSFERS_DIR)
-    }
-
-    pub(crate) fn get_transfer_dir(&self, transfer_id: &str) -> PathBuf {
-        self.get_transfers_dir().join(transfer_id)
-    }
-
-    pub(crate) fn get_asset_transfer_dir<P: AsRef<Path>>(
-        &self,
-        transfer_dir: P,
-        asset_id: &str,
-    ) -> PathBuf {
-        let asset_id_no_prefix = asset_id.replace(ASSET_ID_PREFIX, "");
-        transfer_dir.as_ref().join(&asset_id_no_prefix)
     }
 
     pub(crate) fn max_allocations_per_utxo(&self) -> u32 {
@@ -2072,12 +2036,6 @@ impl Wallet {
         outpoint: impl Into<OutPoint>,
     ) -> BuilderSeal<BlindSeal<RgbTxid>> {
         BuilderSeal::from(self.get_blind_seal(outpoint))
-    }
-
-    fn _get_issue_consignment_path(&self, asset_id: &str) -> PathBuf {
-        self.wallet_dir
-            .join(ASSETS_DIR)
-            .join(format!("{asset_id}.{RGB_BIN_EXTENSION}"))
     }
 
     pub(crate) fn get_or_insert_media(&self, digest: String, mime: String) -> Result<i32, Error> {
@@ -3570,10 +3528,16 @@ impl Wallet {
         skip_sync: bool,
     ) -> Result<BtcBalance, Error> {
         info!(self.logger, "Getting BTC balance...");
-
-        self.sync_if_requested(online, skip_sync, "get_btc_balance")
+        let balance = self
+            .sync_and_query(online, skip_sync, "get_btc_balance", |w| {
+                w.get_btc_balance_impl()
+            })
             .await?;
+        info!(self.logger, "Get BTC balance completed");
+        Ok(balance)
+    }
 
+    fn get_btc_balance_impl(&self) -> Result<BtcBalance, Error> {
         let mut vanilla = self._get_btc_balance(KeychainKind::Internal)?;
         let reserved = self.get_reserved_vanilla_outpoints()?;
         let reserved_btc: u64 = self
@@ -3584,10 +3548,7 @@ impl Wallet {
         vanilla.spendable = vanilla.spendable.saturating_sub(reserved_btc);
         let colored = self._get_btc_balance(KeychainKind::External)?;
 
-        let balance = BtcBalance { vanilla, colored };
-
-        info!(self.logger, "Get BTC balance completed");
-        Ok(balance)
+        Ok(BtcBalance { vanilla, colored })
     }
 
     /// List the known RGB assets.
@@ -3683,45 +3644,53 @@ impl Wallet {
         Ok(Assets { nia, ifa, bfa })
     }
 
-    pub(crate) async fn sync_if_requested(
+    // Run `query`, after a sync unless `skip_sync`. The sync and the query share one checkpoint.
+    async fn sync_and_query<T>(
         &mut self,
         #[cfg_attr(not(feature = "esplora"), allow(unused_variables))] online: Option<Online>,
         skip_sync: bool,
         #[cfg_attr(not(feature = "esplora"), allow(unused_variables))] op: &'static str,
-    ) -> Result<(), Error> {
-        if !skip_sync {
-            #[cfg(not(feature = "esplora"))]
-            return Err(Error::Offline);
-            #[cfg(feature = "esplora")]
-            {
-                if let Some(online) = online {
-                    self.check_online(online)?;
-                } else {
-                    return Err(Error::OnlineNeeded);
-                }
-                let cp = self.checkpoint(op);
-                let res = async {
-                    self.fast_sync(true).await?;
-                    self.fast_sync(false).await
-                }
-                .await;
-                self.commit(cp, res, |_| false).await?;
-            }
+        query: impl FnOnce(&Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if skip_sync {
+            return query(self);
         }
-        Ok(())
+        #[cfg(not(feature = "esplora"))]
+        return Err(Error::Offline);
+        #[cfg(feature = "esplora")]
+        {
+            let Some(online) = online else {
+                return Err(Error::OnlineNeeded);
+            };
+            self.check_online(online)?;
+            let cp = self.checkpoint(op);
+            let res = async {
+                self.fast_sync(true).await?;
+                self.fast_sync(false).await?;
+                query(self)
+            }
+            .await;
+            self.commit(cp, res, |_| false).await
+        }
     }
 
-    /// List the Bitcoin [`Transaction`]s known to the wallet.
+    /// List the Bitcoin [`Transaction`]s known to the wallet, newest first.
     pub async fn list_transactions(
         &mut self,
         online: Option<Online>,
         skip_sync: bool,
     ) -> Result<Vec<Transaction>, Error> {
         info!(self.logger, "Listing transactions...");
-
-        self.sync_if_requested(online, skip_sync, "list_transactions")
+        let transactions = self
+            .sync_and_query(online, skip_sync, "list_transactions", |w| {
+                w.list_transactions_impl()
+            })
             .await?;
+        info!(self.logger, "List transactions completed");
+        Ok(transactions)
+    }
 
+    fn list_transactions_impl(&self) -> Result<Vec<Transaction>, Error> {
         let mut create_utxos_txids = vec![];
         let mut drain_txids = vec![];
         let mut send_btc_txids = vec![];
@@ -3739,9 +3708,10 @@ impl Wallet {
             .into_iter()
             .filter_map(|t| t.txid)
             .collect();
-        let mut transactions = self
+        let transactions = self
             .bdk_wallet
-            .transactions()
+            .transactions_sort_by(|tx1, tx2| tx2.chain_position.cmp(&tx1.chain_position))
+            .into_iter()
             .map(|t| {
                 let txid = t.tx_node.txid.to_string();
                 let transaction_type = if drain_txids.contains(&txid) {
@@ -3771,30 +3741,9 @@ impl Wallet {
                     sent: sent.to_sat(),
                     fee: fee.to_sat(),
                     confirmation_time,
-                    pending: false,
                 }
             })
             .collect::<Vec<_>>();
-        let pending: Vec<Transaction> = wallet_transactions
-            .into_iter()
-            .filter(|w| w.status == TransferStatus::Initiated)
-            .filter(|w| !transactions.iter().any(|t| t.txid == w.txid))
-            .map(|w| Transaction {
-                transaction_type: match w.r#type {
-                    WalletTransactionType::CreateUtxos => TransactionType::CreateUtxos,
-                    WalletTransactionType::Drain => TransactionType::Drain,
-                    WalletTransactionType::SendBtc => TransactionType::SendBtc,
-                },
-                txid: w.txid,
-                received: w.received,
-                sent: w.sent,
-                fee: w.fee,
-                confirmation_time: None,
-                pending: true,
-            })
-            .collect();
-        transactions.extend(pending);
-        info!(self.logger, "List transactions completed");
         Ok(transactions)
     }
 
@@ -3872,16 +3821,6 @@ impl Wallet {
         transfer.receive_dir.is_some() && transfer.receive_dir != transfer.recipient_id
     }
 
-    pub(crate) fn get_receive_consignment_path(&self, transfer: &DbTransfer) -> PathBuf {
-        let dir = match &transfer.receive_dir {
-            Some(dir) if Self::has_own_receive_dir(transfer) => dir.clone(),
-            _ => self.normalize_recipient_id(transfer.recipient_id.as_ref().unwrap()),
-        };
-        self.get_transfers_dir()
-            .join(dir)
-            .join(CONSIGNMENT_RCV_FILE.as_str())
-    }
-
     pub(crate) fn get_transfer_data(
         &self,
         transfer: &DbTransfer,
@@ -3914,22 +3853,20 @@ impl Wallet {
                     RecipientTypeFull::Witness { .. } => TransferKind::ReceiveWitness,
                 }
             }
-        } else if asset_transfer.transition_type == Some(TypeOfTransition::Mint) {
-            TransferKind::Mint
-        } else if asset_transfer.transition_type == Some(TypeOfTransition::Link) {
-            TransferKind::Link
-        } else if transfer.recipient_id.is_none() {
-            // a burn is the only other outgoing transfer without a recipient
-            TransferKind::Burn
-        } else if filtered_coloring.clone().count() > 0
-            && filtered_coloring
-                .clone()
-                .any(|c| c.r#type == ColoringType::Issue)
-        {
-            // inflation transfer is outgoing and connected to issue colorings
-            TransferKind::Inflation
         } else {
-            TransferKind::Send
+            match asset_transfer
+                .transition_type
+                .expect("outgoing asset transfers record their transition")
+            {
+                TypeOfTransition::Transfer
+                | TypeOfTransition::TransferInflation
+                | TypeOfTransition::TransferLink
+                | TypeOfTransition::Propagate => TransferKind::Send,
+                TypeOfTransition::Inflate => TransferKind::Inflation,
+                TypeOfTransition::Burn => TransferKind::Burn,
+                TypeOfTransition::Link => TransferKind::Link,
+                TypeOfTransition::Mint => TransferKind::Mint,
+            }
         };
 
         let txo_ids: Vec<i32> = filtered_coloring.clone().map(|c| c.txo_idx).collect();
@@ -3979,31 +3916,6 @@ impl Wallet {
             TransferKind::Issuance => vec![],
         };
 
-        let consignment_path = match (&kind, batch_transfer.status) {
-            (
-                TransferKind::Send
-                | TransferKind::Inflation
-                | TransferKind::Burn
-                | TransferKind::Link
-                | TransferKind::Mint,
-                _,
-            ) => Some(self.get_send_consignment_path(
-                &asset_transfer.asset_id.clone().unwrap(),
-                &batch_transfer.txid.clone().unwrap(),
-            )),
-            (
-                TransferKind::ReceiveBlind | TransferKind::ReceiveWitness,
-                TransferStatus::WaitingCounterparty,
-            ) => None,
-            (TransferKind::ReceiveBlind | TransferKind::ReceiveWitness, _) => {
-                Some(self.get_receive_consignment_path(transfer))
-            }
-            (TransferKind::Issuance, _) => {
-                Some(self._get_issue_consignment_path(&asset_transfer.asset_id.clone().unwrap()))
-            }
-        }
-        .map(|p| p.to_string_lossy().to_string());
-
         let psbt = batch_transfer.unsigned_psbt.clone();
 
         Ok(TransferData {
@@ -4017,7 +3929,6 @@ impl Wallet {
             created_at: batch_transfer.created_at,
             updated_at: batch_transfer.updated_at,
             expiration: batch_transfer.expiration,
-            consignment_path,
             psbt,
         })
     }
@@ -4118,13 +4029,18 @@ impl Wallet {
         skip_sync: bool,
     ) -> Result<Vec<Unspent>, Error> {
         info!(self.logger, "Listing unspents...");
-
-        self.sync_if_requested(online, skip_sync, "list_unspents")
+        let unspents = self
+            .sync_and_query(online, skip_sync, "list_unspents", |w| {
+                w.list_unspents_impl(settled_only)
+            })
             .await?;
+        info!(self.logger, "List unspents completed");
+        Ok(unspents)
+    }
 
+    fn list_unspents_impl(&self, settled_only: bool) -> Result<Vec<Unspent>, Error> {
         let db_data = self.database.get_db_data(false)?;
 
-        let mut allocation_txos = self.database.get_unspent_txos(db_data.txos.clone())?;
         let spent_txos_ids: Vec<i32> = db_data
             .txos
             .clone()
@@ -4156,12 +4072,11 @@ impl Wallet {
             })
             .map(|c| c.txo_idx)
             .collect();
-        let mut spent_txos = db_data
+        let allocation_txos: Vec<DbTxo> = db_data
             .txos
             .into_iter()
-            .filter(|t| almost_spent_txos_ids.contains(&t.idx))
+            .filter(|t| !t.spent || almost_spent_txos_ids.contains(&t.idx))
             .collect();
-        allocation_txos.append(&mut spent_txos);
 
         let mut txos_allocations = self.database.get_rgb_allocations(
             allocation_txos,
@@ -4198,7 +4113,6 @@ impl Wallet {
 
         unspents.append(&mut internal_unspents);
 
-        info!(self.logger, "List unspents completed");
         Ok(unspents)
     }
 
@@ -6340,7 +6254,6 @@ mod receive_expiration_tests {
                 .received_consignments
                 .insert(key.clone(), key.clone().into_bytes());
             assert_eq!(wallet.received_key(&wallet.received_consignments, &t1), key);
-            let path = wallet.get_receive_consignment_path(&t1);
 
             let d2 = receive_at(&mut wallet, endpoints.clone(), witness, d1.address).unwrap();
             wallet.store_receive_transfer(&d2, 1).unwrap();
@@ -6349,7 +6262,6 @@ mod receive_expiration_tests {
             let got = wallet.received_key(&wallet.received_consignments, &t1);
             assert_eq!(got, key);
             assert_eq!(wallet.received_consignments[&got], key.as_bytes());
-            assert_eq!(wallet.get_receive_consignment_path(&t1), path);
         }
     }
 

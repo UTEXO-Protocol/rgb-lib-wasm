@@ -399,9 +399,6 @@ pub struct DbWalletTransaction {
     pub r#type: WalletTransactionType,
     pub status: TransferStatus,
     pub inputs: Vec<Outpoint>,
-    pub sent: u64,
-    pub received: u64,
-    pub fee: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -411,9 +408,6 @@ pub struct DbWalletTransactionActMod {
     pub r#type: ActiveValue<WalletTransactionType>,
     pub status: ActiveValue<TransferStatus>,
     pub inputs: ActiveValue<Vec<Outpoint>>,
-    pub sent: ActiveValue<u64>,
-    pub received: ActiveValue<u64>,
-    pub fee: ActiveValue<u64>,
 }
 
 impl Default for AssetSchema {
@@ -962,9 +956,6 @@ impl InMemoryDb {
             r#type: av_or(w.r#type, WalletTransactionType::CreateUtxos),
             status: av_or(w.status, TransferStatus::Initiated),
             inputs: av(w.inputs),
-            sent: av(w.sent),
-            received: av(w.received),
-            fee: av(w.fee),
         };
         self.wallet_transactions.borrow_mut().push(row);
         Ok(idx)
@@ -2644,7 +2635,6 @@ mod tests {
                 txid: ActiveValue::Set("wtx2".to_string()),
                 r#type: ActiveValue::Set(WalletTransactionType::Drain),
                 inputs: ActiveValue::Set(vec![input.clone()]),
-                sent: ActiveValue::Set(5),
                 ..Default::default()
             })
             .unwrap();
@@ -2655,7 +2645,6 @@ mod tests {
         assert_eq!(items[1].r#type, WalletTransactionType::Drain);
         assert_eq!(items[0].status, TransferStatus::Initiated);
         assert!(items[0].inputs.is_empty());
-        assert_eq!((items[0].sent, items[0].received, items[0].fee), (0, 0, 0));
 
         assert!(
             db.get_wallet_transaction_by_txid("other")
@@ -2673,7 +2662,6 @@ mod tests {
         assert_eq!(row.r#type, WalletTransactionType::Drain);
         assert_eq!(row.status, TransferStatus::Failed);
         assert_eq!(row.inputs, vec![input]);
-        assert_eq!((row.sent, row.received, row.fee), (5, 0, 0));
 
         let missing = DbWalletTransactionActMod {
             idx: ActiveValue::Set(idx + 1),

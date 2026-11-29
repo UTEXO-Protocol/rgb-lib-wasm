@@ -576,6 +576,8 @@ pub(crate) struct InfoBatchTransfer {
     donation: bool,
     min_confirmations: u8,
     expiration_timestamp: Option<i64>,
+    /// the time of the begin step
+    created_at: i64,
     entropy: u64,
     /// the key of the operation, one per operation and shared across all recipients
     operation_secret_key: Option<Vec<u8>>,
@@ -593,6 +595,7 @@ impl std::fmt::Debug for InfoBatchTransfer {
             .field("donation", &self.donation)
             .field("min_confirmations", &self.min_confirmations)
             .field("expiration_timestamp", &self.expiration_timestamp)
+            .field("created_at", &self.created_at)
             .field("entropy", &self.entropy)
             .field(
                 "operation_secret_key",
@@ -2928,6 +2931,7 @@ impl Wallet {
         status: TransferStatus,
         min_confirmations: u8,
         expiration_timestamp: Option<i64>,
+        created_at: i64,
         operation_secret_key: Option<Vec<u8>>,
         sender_transport_endpoint: Option<String>,
         unsigned_psbt: Option<Vec<u8>>,
@@ -2948,7 +2952,6 @@ impl Wallet {
         let input_idx = |outpoint: &BdkOutPoint| -> Result<i32, Error> {
             Ok(*input_idxs.get(outpoint).ok_or(InternalError::Unexpected)?)
         };
-        let created_at = now().unix_timestamp();
 
         let batch_transfer = DbBatchTransferActMod {
             txid: ActiveValue::Set(Some(txid.clone())),
@@ -3041,6 +3044,8 @@ impl Wallet {
                     asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                     requested_assignment: ActiveValue::Set(Some(requested_assignment)),
                     incoming: ActiveValue::Set(false),
+                    consignment_hash: ActiveValue::Set(consignment_hash.clone()),
+                    recipient_encryption: ActiveValue::Set(Encryption::Unsupported),
                     burn_reason: ActiveValue::Set(transfer_info.burn_reason.map(|r| r.to_string())),
                     ..Default::default()
                 };
@@ -3202,6 +3207,7 @@ impl Wallet {
                 status,
                 info.min_confirmations,
                 info.expiration_timestamp,
+                info.created_at,
                 info.operation_secret_key.clone(),
                 info.sender_transport_endpoint.clone(),
                 info.unsigned_psbt.clone(),
@@ -3878,13 +3884,6 @@ impl Wallet {
     ) -> Result<(), Error> {
         let tx = &psbt.unsigned_tx;
         let txid = tx.compute_txid().to_string();
-        let (sent, received) = self.bdk_wallet.sent_and_received(tx);
-        let fee = self
-            .bdk_wallet
-            .calculate_fee(tx)
-            .map_err(|e| Error::Internal {
-                details: e.to_string(),
-            })?;
         let mut row = DbWalletTransactionActMod {
             txid: ActiveValue::Set(txid.clone()),
             r#type: ActiveValue::Set(r#type),
@@ -3895,9 +3894,6 @@ impl Wallet {
                     .map(|i| Outpoint::from(i.previous_output))
                     .collect(),
             ),
-            sent: ActiveValue::Set(sent.to_sat()),
-            received: ActiveValue::Set(received.to_sat()),
-            fee: ActiveValue::Set(fee.to_sat()),
             ..Default::default()
         };
         // a txid has one row: a repeated begin renews it
@@ -4827,6 +4823,7 @@ impl Wallet {
             donation,
             min_confirmations,
             expiration_timestamp,
+            created_at: now().unix_timestamp(),
             entropy,
             operation_secret_key: None,
             sender_transport_endpoint: None,
@@ -4958,6 +4955,7 @@ impl Wallet {
                     TransferStatus::Initiated,
                     min_confirmations,
                     expiration_timestamp,
+                    info.created_at,
                     info.operation_secret_key,
                     info.sender_transport_endpoint,
                     info.unsigned_psbt,
@@ -10511,7 +10509,7 @@ impl Wallet {
                 assignment: Assignment::Fungible(*amt),
                 transport_endpoints: vec![],
                 public_key: vec![],
-                encryption: Encryption::Required,
+                encryption: Encryption::Unsupported,
                 invoice_expiration: None,
             })
         }
@@ -10959,7 +10957,7 @@ impl Wallet {
         let psbt = Psbt::from_str(&signed_psbt)?;
         let txid = psbt.unsigned_tx.compute_txid().to_string();
 
-        let batch_transfer = self._check_end_initiated(&txid)?;
+        self._check_end_initiated(&txid)?;
 
         let artifacts = self
             .transfer_artifacts
@@ -11001,30 +10999,21 @@ impl Wallet {
             consignment_bytes.insert(asset_id.clone(), bytes);
         }
 
+        let consignment_hashes: HashMap<String, String> = consignment_bytes
+            .iter()
+            .map(|(asset_id, bytes)| (asset_id.clone(), hex::encode(sha256_digest(bytes))))
+            .collect();
+
         // Save before broadcast: the outputs are then the wallet's own.
-        let batch_transfer_idx = match batch_transfer {
-            Some(batch_transfer) => {
-                let mut updated: DbBatchTransferActMod = batch_transfer.into();
-                updated.status = ActiveValue::Set(TransferStatus::WaitingConfirmations);
-                self.database.update_batch_transfer(&mut updated)?.idx
-            }
-            None => {
-                self._save_transfers(
-                    txid.clone(),
-                    &transfer_info_map,
-                    info_contents.extra_allocations,
-                    info_contents.btc_change,
-                    TransferStatus::WaitingConfirmations,
-                    info_contents.min_confirmations,
-                    None,
-                    None,
-                    None,
-                    info_contents.unsigned_psbt,
-                    &HashMap::new(),
-                )
-                .await?
-            }
-        };
+        let batch_transfer_idx = self
+            ._update_or_save_transfers(
+                txid.clone(),
+                &transfer_info_map,
+                &info_contents,
+                TransferStatus::WaitingConfirmations,
+                &consignment_hashes,
+            )
+            .await?;
         let tx = self._broadcast_psbt(psbt).await?;
         runtime.consume_fascia(fascia, None)?;
         runtime.upsert_witness(RgbTxid::from_str(&txid).unwrap(), WitnessOrd::Tentative)?;
@@ -11915,9 +11904,9 @@ impl Wallet {
         skip_sync: bool,
     ) -> Result<Vec<LocalOutput>, Error> {
         info!(self.logger, "Listing unspents vanilla...");
-        self.check_online(online)?;
 
         if !skip_sync {
+            self.check_online(online)?;
             let cp = self.checkpoint("list_unspents_vanilla");
             let res = self.fast_sync(false).await;
             self.commit(cp, res, |_| false).await?;
@@ -11929,7 +11918,10 @@ impl Wallet {
             let mut filtered = Vec::new();
             for u in all_unspents {
                 let confirmations = self
-                    .indexer()
+                    .online_data
+                    .as_ref()
+                    .ok_or(Error::Offline)?
+                    .indexer
                     .get_tx_confirmations(&u.outpoint.txid.to_string())
                     .await?;
                 if let Some(confs) = confirmations
@@ -12611,6 +12603,9 @@ mod send_end_tests {
                 user_driven: ActiveValue::Set(true),
                 batch_transfer_idx: ActiveValue::Set(batch_idx),
                 asset_id: ActiveValue::Set(Some(s!("asset"))),
+                transition_type: ActiveValue::Set(
+                    (!incoming).then_some(TypeOfTransition::Transfer),
+                ),
                 ..Default::default()
             })
             .unwrap();
@@ -12696,6 +12691,7 @@ mod send_end_tests {
             donation: false,
             min_confirmations: 1,
             expiration_timestamp: None,
+            created_at: 0,
             entropy: 0,
             operation_secret_key: Some(OPERATION_SEED.to_vec()),
             sender_transport_endpoint: None,
@@ -12802,6 +12798,7 @@ mod send_end_tests {
             donation: false,
             min_confirmations: 1,
             expiration_timestamp: Some(i64::MAX),
+            created_at: 0,
             entropy: 0,
             operation_secret_key: Some(OPERATION_SEED.to_vec()),
             sender_transport_endpoint: Some(s!("rpc://127.0.0.1:1")),
@@ -13510,6 +13507,7 @@ mod send_end_tests {
             TransferStatus::WaitingConfirmations,
             1,
             None,
+            now().unix_timestamp(),
             None,
             None,
             None,
@@ -14284,9 +14282,9 @@ mod send_end_tests {
         assert!(crate::utils::CHECK_AT.with_borrow(Option::is_none));
     }
 
-    // After a dry-run burn begin, the end registers the change before it broadcasts it.
-    #[test]
-    fn dry_run_burn_end_registers_change_before_broadcast() {
+    // A wallet with `txos` colorable UTXOs, vanilla funds and IFA support. Its esplora accepts
+    // every broadcast and reports every TX unconfirmed.
+    fn rgb_op_setup(txos: usize) -> (Wallet, Online) {
         let url = fake_esplora(|path| match path {
             "/tx" => ("200 OK", vec![]),
             p if p.ends_with("/status") => ("200 OK", b"{\"confirmed\":false}".to_vec()),
@@ -14295,14 +14293,250 @@ mod send_end_tests {
         let (mut wallet, online) = setup_at(&url);
         wallet.wallet_data.address_reuse_colored_auto = true;
         wallet.wallet_data.supported_schemas = vec![AssetSchema::Ifa];
-        let scripts = [new_script(&mut wallet), new_script(&mut wallet)];
+        let scripts: Vec<ScriptBuf> = (0..txos).map(|_| new_script(&mut wallet)).collect();
         let funding = apply_tx_paying(&mut wallet, &scripts);
-        seed_txo(&wallet, &funding, 0);
-        seed_txo(&wallet, &funding, 1);
+        for vout in 0..txos as u32 {
+            seed_txo(&wallet, &funding, vout);
+        }
         fund_vanilla(&mut wallet, 100_000);
         AssetSchema::Ifa
             .import_schema_definition(&mut wallet.rgb_runtime().unwrap())
             .unwrap();
+        (wallet, online)
+    }
+
+    fn issue_ifa(
+        wallet: &Wallet,
+        inflation: Vec<u64>,
+        link_right: bool,
+        linked_from: Option<String>,
+    ) -> String {
+        wallet
+            .issue_asset_ifa(
+                s!("IFA"),
+                s!("Name"),
+                0,
+                vec![100],
+                inflation,
+                None,
+                link_right,
+                linked_from,
+                false,
+            )
+            .unwrap()
+            .asset_id
+    }
+
+    // The transfer of the operation of `txid` records its consignment hash and needs no encryption.
+    fn assert_hash_and_no_encryption(wallet: &Wallet, asset_id: &str, txid: &str) {
+        let transfers = wallet
+            .list_transfers(
+                AssetFilter::Id(asset_id.to_string()),
+                TransferScope::Txid(txid.to_string()),
+            )
+            .unwrap();
+        assert_eq!(transfers.len(), 1);
+        let idx = transfers[0].idx;
+        let row = wallet.database.get_transfer(idx).unwrap().unwrap();
+        let bytes = wallet.get_consignment(idx).unwrap().unwrap();
+        assert_eq!(row.recipient_encryption, Encryption::Unsupported, "{txid}");
+        let hash = hex::encode(sha256_digest(&bytes));
+        assert_eq!(row.consignment_hash, Some(hash), "{txid}");
+    }
+
+    #[test]
+    fn link_end_records_hash_and_encryption() {
+        let (mut wallet, online) = rgb_op_setup(3);
+        let asset_id = issue_ifa(&wallet, vec![], true, None);
+        let linked_to = issue_ifa(&wallet, vec![], false, Some(asset_id.clone()));
+        let begin = block_on(wallet.link_begin(
+            online.clone(),
+            asset_id.clone(),
+            linked_to,
+            1,
+            1,
+            false,
+            false,
+        ))
+        .unwrap();
+        let signed = wallet.sign_psbt(begin.psbt, None).unwrap();
+        let txid = block_on(wallet.link_end(online, signed)).unwrap().txid;
+        assert_hash_and_no_encryption(&wallet, &asset_id, &txid);
+    }
+
+    #[test]
+    fn inflate_begin_records_unsupported_encryption() {
+        let (mut wallet, online) = rgb_op_setup(4);
+        let asset_id = issue_ifa(&wallet, vec![50], false, None);
+        let begin = block_on(wallet.inflate_begin(online, asset_id.clone(), vec![20], 1, 1, false))
+            .unwrap();
+        let transfers = wallet
+            .list_transfers(
+                AssetFilter::Id(asset_id),
+                TransferScope::BatchTransfer(begin.batch_transfer_idx.unwrap()),
+            )
+            .unwrap();
+        assert!(!transfers.is_empty());
+        for t in transfers {
+            let row = wallet.database.get_transfer(t.idx).unwrap().unwrap();
+            assert_eq!(row.recipient_encryption, Encryption::Unsupported);
+        }
+    }
+
+    #[test]
+    fn transfer_kind_follows_transition_type() {
+        let (wallet, _) = setup();
+        for (i, (transition, kind)) in [
+            (TypeOfTransition::Transfer, TransferKind::Send),
+            (TypeOfTransition::TransferInflation, TransferKind::Send),
+            (TypeOfTransition::TransferLink, TransferKind::Send),
+            (TypeOfTransition::Propagate, TransferKind::Send),
+            (TypeOfTransition::Inflate, TransferKind::Inflation),
+            (TypeOfTransition::Burn, TransferKind::Burn),
+            (TypeOfTransition::Link, TransferKind::Link),
+            (TypeOfTransition::Mint, TransferKind::Mint),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let txid = format!("t{i}");
+            let idx = wallet
+                .database
+                .set_batch_transfer(DbBatchTransferActMod {
+                    txid: ActiveValue::Set(Some(txid.clone())),
+                    status: ActiveValue::Set(TransferStatus::WaitingConfirmations),
+                    ..Default::default()
+                })
+                .unwrap();
+            let asset_transfer_idx = wallet
+                .database
+                .set_asset_transfer(DbAssetTransferActMod {
+                    user_driven: ActiveValue::Set(true),
+                    batch_transfer_idx: ActiveValue::Set(idx),
+                    asset_id: ActiveValue::Set(Some(s!("asset"))),
+                    transition_type: ActiveValue::Set(Some(transition)),
+                    ..Default::default()
+                })
+                .unwrap();
+            wallet
+                .database
+                .set_transfer(DbTransferActMod {
+                    asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
+                    recipient_id: ActiveValue::Set(Some(s!("recipient"))),
+                    ..Default::default()
+                })
+                .unwrap();
+            let change = (transition == TypeOfTransition::Transfer).then(|| {
+                let txo_idx = seed_txo(&wallet, &txid, 0);
+                for assignment in [Assignment::Fungible(1), Assignment::InflationRight(1)] {
+                    wallet
+                        .database
+                        .set_coloring(DbColoringActMod {
+                            txo_idx: ActiveValue::Set(txo_idx),
+                            asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
+                            r#type: ActiveValue::Set(ColoringType::Change),
+                            assignment: ActiveValue::Set(assignment),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                }
+                Outpoint {
+                    txid: txid.clone(),
+                    vout: 0,
+                }
+            });
+            let transfers = wallet
+                .list_transfers(AssetFilter::AnyOrNone, TransferScope::BatchTransfer(idx))
+                .unwrap();
+            assert_eq!(transfers[0].kind, kind, "{transition:?}");
+            if let Some(change) = change {
+                assert_eq!(transfers[0].change_utxos, vec![change]);
+            }
+        }
+    }
+
+    // The transactions are listed newest first, with no begun vanilla TX.
+    #[test]
+    fn list_transactions_is_newest_first() {
+        use bdk_wallet::chain::{ConfirmationBlockTime, TxUpdate};
+        let mut wallet = make_test_wallet();
+        for byte in [2, 3] {
+            let prevout = TxOut {
+                value: BdkAmount::from_sat(2000),
+                script_pubkey: ScriptBuf::new(),
+            };
+            let outpoint = OutPoint::new(Txid::from_byte_array([byte; 32]), 0);
+            wallet.bdk_wallet.insert_txout(outpoint, prevout);
+        }
+        let script = new_script(&mut wallet);
+        let unconfirmed = apply_tx_paying(&mut wallet, &[script]);
+        let confirmed = BdkTransaction {
+            version: BdkTxVersion::TWO,
+            lock_time: BdkLockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([3; 32]), 0),
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: BdkAmount::from_sat(1000),
+                script_pubkey: new_script(&mut wallet),
+            }],
+        };
+        let confirmed_txid = confirmed.compute_txid();
+        let anchor = ConfirmationBlockTime {
+            block_id: wallet.bdk_wallet.local_chain().tip().block_id(),
+            confirmation_time: 1,
+        };
+        let mut tx_update = TxUpdate::default();
+        tx_update.anchors.insert((anchor, confirmed_txid));
+        tx_update.txs.push(Arc::new(confirmed));
+        wallet
+            .bdk_wallet
+            .apply_update(bdk_wallet::Update {
+                tx_update,
+                ..Default::default()
+            })
+            .unwrap();
+        for (txid, r#type) in [
+            ("s", WalletTransactionType::SendBtc),
+            ("c", WalletTransactionType::CreateUtxos),
+            ("d", WalletTransactionType::Drain),
+        ] {
+            seed_vanilla(&wallet, txid, r#type, TransferStatus::Initiated, vec![]);
+        }
+        let confirmed = confirmed_txid.to_string();
+        let listed: Vec<String> = block_on(wallet.list_transactions(None, true))
+            .unwrap()
+            .into_iter()
+            .map(|t| t.txid)
+            .collect();
+        assert_eq!(listed, vec![unconfirmed, confirmed]);
+    }
+
+    // A vanilla listing without an indexer fails only when it needs one.
+    #[test]
+    fn vanilla_unspents_offline_without_indexer() {
+        let mut wallet = make_test_wallet();
+        fund_vanilla(&mut wallet, 100_000);
+        let online = Online {
+            id: 1,
+            indexer_url: s!("http://unused"),
+        };
+        assert_eq!(
+            block_on(wallet.list_unspents_vanilla(online.clone(), 1, true)).map(|u| u.len()),
+            Err(Error::Offline)
+        );
+        assert_eq!(
+            block_on(wallet.list_unspents_vanilla(online, 0, true)).map(|u| u.len()),
+            Ok(1)
+        );
+    }
+
+    // After a dry-run burn begin, the end registers the change before it broadcasts it. The
+    // transfer keeps the begin time, records its consignment hash and needs no encryption.
+    #[test]
+    fn dry_run_burn_end_registers_change_before_broadcast() {
+        let (mut wallet, online) = rgb_op_setup(2);
         let asset = wallet
             .issue_asset_ifa(
                 s!("IFA"),
@@ -14316,9 +14550,18 @@ mod send_end_tests {
                 false,
             )
             .unwrap();
-        let begin =
-            block_on(wallet.burn_begin(online.clone(), asset.asset_id, 10, None, 1, 1, true))
-                .unwrap();
+        let before = now().unix_timestamp();
+        let begin = block_on(wallet.burn_begin(
+            online.clone(),
+            asset.asset_id.clone(),
+            10,
+            None,
+            1,
+            1,
+            true,
+        ))
+        .unwrap();
+        let after = now().unix_timestamp();
         assert!(begin.batch_transfer_idx.is_none());
         let signed = wallet.sign_psbt(begin.psbt, None).unwrap();
         let tx = Psbt::from_str(&signed).unwrap().unsigned_tx;
@@ -14333,8 +14576,22 @@ mod send_end_tests {
             .unwrap() as u32;
         let txid = tx.compute_txid().to_string();
         expect_registered_at_broadcast(&wallet, &txid, vout);
+        crate::utils::CLOCK_OFFSET.with(|o| o.set(100));
         block_on(wallet.burn_end(online, signed)).unwrap();
+        crate::utils::CLOCK_OFFSET.with(|o| o.set(0));
         assert_checked_at_broadcast();
+        let transfers = wallet
+            .list_transfers(
+                AssetFilter::Id(asset.asset_id.clone()),
+                TransferScope::Txid(txid.clone()),
+            )
+            .unwrap();
+        let created_at = transfers[0].created_at;
+        assert!(
+            before <= created_at && created_at <= after,
+            "{created_at} not in {before}..={after}"
+        );
+        assert_hash_and_no_encryption(&wallet, &asset.asset_id, &txid);
     }
 
     #[test]
@@ -14508,6 +14765,7 @@ mod send_end_tests {
             TransferStatus::Initiated,
             1,
             None,
+            now().unix_timestamp(),
             None,
             None,
             None,
@@ -17723,6 +17981,17 @@ mod send_end_tests {
             assert_eq!(call(None, false), Err(Error::OnlineNeeded));
             paths.lock().unwrap().clear();
         }
+        // the vanilla listing checks the online object only when it syncs
+        let other = Online {
+            id: online.id + 1,
+            indexer_url: online.indexer_url.clone(),
+        };
+        assert!(block_on(wallet.list_unspents_vanilla(other.clone(), 0, true)).is_ok());
+        assert!(requested().is_empty());
+        assert_eq!(
+            block_on(wallet.list_unspents_vanilla(other, 0, false)).map(|_| ()),
+            Err(Error::CannotChangeOnline)
+        );
     }
 
     #[test]
@@ -18291,36 +18560,6 @@ mod send_end_tests {
             ));
         }
         check_scopes_match_all(&wallet, &[any(), AssetFilter::None]);
-
-        // every consignment path has the RGB binary file extension
-        let issue = seed_batch(&wallet, "i", TransferStatus::Settled, true, None);
-        wallet
-            .database
-            .set_coloring(DbColoringActMod {
-                txo_idx: ActiveValue::Set(seed_txo(&wallet, "i", 0)),
-                asset_transfer_idx: ActiveValue::Set(
-                    batch_transfer_row(&wallet, issue).asset_transfer_idx,
-                ),
-                r#type: ActiveValue::Set(ColoringType::Issue),
-                assignment: ActiveValue::Set(Assignment::Fungible(1)),
-                ..Default::default()
-            })
-            .unwrap();
-        let transfers = wallet
-            .list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
-            .unwrap();
-        for (idx, kind, file) in [
-            (issue, TransferKind::Issuance, "asset.rgb"),
-            (send, TransferKind::Send, "consignment_out.rgb"),
-            (rcv_a, TransferKind::ReceiveWitness, "rcv_compose.rgb"),
-        ] {
-            let transfer = transfers
-                .iter()
-                .find(|t| t.batch_transfer_idx == idx && t.kind == kind)
-                .unwrap();
-            let path = transfer.consignment_path.as_deref().unwrap();
-            assert!(Path::new(path).ends_with(file), "{path}");
-        }
     }
 
     #[test]
@@ -18405,11 +18644,52 @@ mod send_end_tests {
             ],
         );
         seed_txo(&wallet, &txid, 0);
-        seed_txo(&wallet, &txid, 1);
+        let middle = seed_txo(&wallet, &txid, 1);
         let unknown_txid = "3".repeat(64);
         seed_txo(&wallet, &unknown_txid, 0);
+        // the middle TXO is spent and waits for confirmations
+        wallet
+            .database
+            .update_txo(DbTxoActMod {
+                idx: ActiveValue::Set(middle),
+                spent: ActiveValue::Set(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let batch = seed_batch(
+            &wallet,
+            "s",
+            TransferStatus::WaitingConfirmations,
+            false,
+            None,
+        );
+        wallet
+            .database
+            .set_coloring(DbColoringActMod {
+                txo_idx: ActiveValue::Set(middle),
+                asset_transfer_idx: ActiveValue::Set(
+                    batch_transfer_row(&wallet, batch).asset_transfer_idx,
+                ),
+                r#type: ActiveValue::Set(ColoringType::Input),
+                assignment: ActiveValue::Set(Assignment::Fungible(1)),
+                ..Default::default()
+            })
+            .unwrap();
 
         let unspents = block_on(wallet.list_unspents(None, false, true)).unwrap();
+        let colored: Vec<(String, u32)> = unspents
+            .iter()
+            .filter(|u| u.utxo.colorable)
+            .map(|u| (u.utxo.outpoint.txid.clone(), u.utxo.outpoint.vout))
+            .collect();
+        assert_eq!(
+            colored,
+            vec![
+                (txid.clone(), 0),
+                (txid.clone(), 1),
+                (unknown_txid.clone(), 0)
+            ]
+        );
         let index = |txid: &str, vout: u32, colorable: bool| {
             let unspent = unspents
                 .iter()
@@ -20107,6 +20387,7 @@ mod sync_options_tests {
                 TransferStatus::Initiated,
                 1,
                 None,
+                now().unix_timestamp(),
                 None,
                 None,
                 None,
