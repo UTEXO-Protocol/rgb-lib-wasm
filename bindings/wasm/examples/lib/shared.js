@@ -12,6 +12,7 @@
 import init, {
   generateKeys,
   restoreKeys,
+  restoreBackup,
   checkProxyUrl,
   validateConsignmentOffchain,
   WasmWallet,
@@ -19,7 +20,7 @@ import init, {
 } from '/pkg/rgb_lib_wasm_bindings.js';
 
 export {
-  generateKeys, restoreKeys, checkProxyUrl,
+  generateKeys, restoreKeys, restoreBackup, checkProxyUrl,
   validateConsignmentOffchain,
   WasmWallet, WasmInvoice,
 };

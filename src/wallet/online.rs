@@ -12527,7 +12527,7 @@ mod send_end_tests {
     // A wallet that holds `amount` of a NIA asset. Return the asset ID and the issuance outpoint.
     fn issued_wallet(amount: u64) -> (Wallet, String, BdkOutPoint) {
         let test_wallet = make_test_wallet();
-        let wallet = Wallet::new(test_wallet.get_wallet_data(), test_wallet.get_keys()).unwrap();
+        let wallet = Wallet::build(test_wallet.get_wallet_data(), test_wallet.get_keys()).unwrap();
         add_fake_txos(&wallet);
         let asset_id = wallet
             .issue_asset_nia(s!("NIA"), s!("Nia"), 0, vec![amount])

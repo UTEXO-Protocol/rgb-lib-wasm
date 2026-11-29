@@ -908,6 +908,13 @@ pub enum Error {
     #[error("Transport type is not supported")]
     UnsupportedTransportType,
 
+    /// The wallet manifest version is not supported
+    #[error("Wallet manifest version not supported")]
+    UnsupportedWalletManifestVersion {
+        /// Wallet manifest version
+        version: String,
+    },
+
     /// VSS authentication failed
     #[error("VSS authentication failed: {details}")]
     VssAuth {

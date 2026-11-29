@@ -1188,16 +1188,17 @@ pub struct WalletDescriptors {
     pub vanilla: String,
 }
 
+pub(crate) const WALLET_MANIFEST_VERSION: u8 = 1;
+
 // The non-secret settings and keys of a wallet, saved with each snapshot and backup.
 // The mnemonic is never stored here.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct WalletManifest {
+    pub(crate) version: u8,
     pub(crate) bitcoin_network: BitcoinNetwork,
     pub(crate) database_type: DatabaseType,
     pub(crate) max_allocations_per_utxo: u32,
     pub(crate) supported_schemas: Vec<AssetSchema>,
-    // Stored state keeps this field. The wallet does not read it.
-    pub(crate) reuse_addresses: bool,
     pub(crate) allow_reckless_schemas: bool,
     // Older manifests lack these fields. They load as off.
     #[serde(default)]
@@ -1214,11 +1215,11 @@ pub(crate) struct WalletManifest {
 impl WalletManifest {
     pub(crate) fn new(wallet_data: &WalletData, keys: &SinglesigKeys) -> Self {
         Self {
+            version: WALLET_MANIFEST_VERSION,
             bitcoin_network: wallet_data.bitcoin_network,
             database_type: wallet_data.database_type.clone(),
             max_allocations_per_utxo: wallet_data.max_allocations_per_utxo,
             supported_schemas: wallet_data.supported_schemas.clone(),
-            reuse_addresses: false,
             allow_reckless_schemas: wallet_data.allow_reckless_schemas,
             address_reuse_vanilla: wallet_data.address_reuse_vanilla,
             address_reuse_colored_auto: wallet_data.address_reuse_colored_auto,
@@ -1230,12 +1231,18 @@ impl WalletManifest {
         }
     }
 
-    // Fail if wallet_data or keys disagree with the settings fixed at wallet creation.
+    // Fail on another manifest version, or if wallet_data or keys disagree with the settings fixed
+    // at wallet creation.
     pub(crate) fn check_settings_unchanged(
         &self,
         wallet_data: &WalletData,
         keys: &SinglesigKeys,
     ) -> Result<(), Error> {
+        if self.version != WALLET_MANIFEST_VERSION {
+            return Err(Error::UnsupportedWalletManifestVersion {
+                version: self.version.to_string(),
+            });
+        }
         let requested = Self::new(wallet_data, keys);
 
         if self.bitcoin_network != requested.bitcoin_network {
@@ -1384,37 +1391,40 @@ pub struct Wallet {
 }
 
 impl Wallet {
-    /// Create a wallet and restore its latest durable IndexedDB snapshot, if one exists.
+    /// Open the wallet stored under `<data_dir>/<master_fingerprint>`, or create one.
     ///
-    /// The returned wallet is ready for use only after the IndexedDB read and snapshot
-    /// restoration complete. IndexedDB and snapshot decoding failures are returned to the caller.
-    /// A snapshot saved with another fingerprint, witness version, vanilla keychain, account xPub
-    /// or address reuse setting gives
-    /// [`Error::WalletSettingMismatch`]. Other settings come from `wallet_data` and are saved
-    /// with the next save.
+    /// A stored wallet of another network gives [`Error::BitcoinNetworkMismatch`]. Other fixed
+    /// settings give [`Error::WalletSettingMismatch`]. Other settings come from `wallet_data` and
+    /// are saved with the next save.
     /// It asks the browser to keep the storage. A refusal does not fail the call.
-    pub async fn restore(wallet_data: WalletData, keys: SinglesigKeys) -> Result<Self, Error> {
-        let wallet = Self::new(wallet_data, keys)?;
-        let snapshot = super::idb_store::load_snapshot(&wallet.idb_key())
+    pub async fn new(wallet_data: WalletData, keys: SinglesigKeys) -> Result<Self, Error> {
+        // As in rgb-lib: the keys and the allocation limit, the stored settings, then the schemas.
+        let descs = keys.build_descriptors(wallet_data.bitcoin_network)?;
+        if wallet_data.max_allocations_per_utxo == 0 {
+            return Err(Error::NoMaxAllocationsPerUtxo);
+        }
+        let key = idb_key_for(&PathBuf::from(&wallet_data.data_dir).join(&keys.master_fingerprint));
+        let snapshot = super::idb_store::load_snapshot(&key)
             .await
             .map_err(|details| Error::Persistence { details })?;
-        wallet.apply_snapshot(snapshot)
+        if let Some(snapshot) = &snapshot {
+            snapshot
+                .manifest
+                .check_settings_unchanged(&wallet_data, &keys)?;
+        }
+        Self::build_from(wallet_data, keys, descs)?.apply_snapshot(snapshot)
     }
 
-    /// Load a saved wallet, identified by its data directory, network and master fingerprint.
+    /// Load a saved wallet, identified by its data directory and master fingerprint.
     ///
     /// The settings come from the last save. Pass the `mnemonic` to load a wallet able to sign,
     /// or `None` to load it watch-only. A wallet that was never saved cannot be loaded.
     pub async fn load(
         data_dir: &str,
-        bitcoin_network: BitcoinNetwork,
         master_fingerprint: &str,
         mnemonic: Option<String>,
     ) -> Result<Self, Error> {
-        let key = idb_key_for(
-            &PathBuf::from(data_dir).join(master_fingerprint),
-            bitcoin_network,
-        );
+        let key = idb_key_for(&PathBuf::from(data_dir).join(master_fingerprint));
         let snapshot = super::idb_store::load_snapshot(&key)
             .await
             .map_err(|details| Error::Persistence { details })?
@@ -1426,7 +1436,7 @@ impl Wallet {
             .manifest
             .clone()
             .into_parts(data_dir.to_string(), mnemonic.map(Zeroizing::new));
-        Self::new(wallet_data, keys)?.apply_snapshot(Some(snapshot))
+        Self::build(wallet_data, keys)?.apply_snapshot(Some(snapshot))
     }
 
     fn apply_snapshot(
@@ -1443,19 +1453,23 @@ impl Wallet {
         Ok(self)
     }
 
-    /// Create a new RGB wallet based on the provided [`WalletData`] and [`SinglesigKeys`].
-    ///
-    /// It does not load IndexedDB. It cannot save over a stored snapshot; use [`Wallet::restore`]
-    /// or [`Wallet::load`] for that.
-    #[allow(clippy::arc_with_non_send_sync)] // wasm32 is single-threaded; Arc matches native API
-    pub fn new(wallet_data: WalletData, keys: SinglesigKeys) -> Result<Self, Error> {
-        let wdata = wallet_data.clone();
-
-        let (descs, watch_only) = keys.build_descriptors(wdata.bitcoin_network)?;
-        let bdk_network = BdkNetwork::from(wdata.bitcoin_network);
-        if wdata.max_allocations_per_utxo == 0 {
+    /// Build a wallet from [`WalletData`] and [`SinglesigKeys`]. It does not read IndexedDB.
+    pub(crate) fn build(wallet_data: WalletData, keys: SinglesigKeys) -> Result<Self, Error> {
+        let descs = keys.build_descriptors(wallet_data.bitcoin_network)?;
+        if wallet_data.max_allocations_per_utxo == 0 {
             return Err(Error::NoMaxAllocationsPerUtxo);
         }
+        Self::build_from(wallet_data, keys, descs)
+    }
+
+    #[allow(clippy::arc_with_non_send_sync)] // wasm32 is single-threaded; Arc matches native API
+    fn build_from(
+        wallet_data: WalletData,
+        keys: SinglesigKeys,
+        (descs, watch_only): (WalletDescriptors, bool),
+    ) -> Result<Self, Error> {
+        let wdata = wallet_data.clone();
+        let bdk_network = BdkNetwork::from(wdata.bitcoin_network);
 
         // wallet directory and file logging setup
         let wallet_dir = PathBuf::from(&wdata.data_dir).join(&keys.master_fingerprint);
@@ -1508,15 +1522,7 @@ impl Wallet {
             }
         }
         let mut runtime = RgbRuntime::default();
-        let known_schemas = runtime.schemata()?;
-        if known_schemas.len() < NUM_KNOWN_SCHEMAS {
-            let known: HashSet<_> = known_schemas.iter().map(|s| s.id).collect();
-            for schema in supported_schemas {
-                if !known.contains(&SchemaId::from(schema)) {
-                    schema.import_schema_definition(&mut runtime)?;
-                }
-            }
-        }
+        import_supported_schemas(&mut runtime, &supported_schemas)?;
 
         // RGB-LIB setup
         let database = crate::database::memory_db::InMemoryDb::new();
@@ -4885,11 +4891,25 @@ pub(crate) struct Checkpoint {
     pending_mint_locks: HashMap<String, PendingMintLocks>,
 }
 
-fn idb_key_for(wallet_dir: &Path, bitcoin_network: BitcoinNetwork) -> String {
-    wallet_dir
-        .join(bitcoin_network.to_string())
-        .to_string_lossy()
-        .to_string()
+pub(crate) fn idb_key_for(wallet_dir: &Path) -> String {
+    wallet_dir.to_string_lossy().to_string()
+}
+
+/// Import the supported schemas that the stock does not know.
+pub(crate) fn import_supported_schemas(
+    runtime: &mut RgbRuntime,
+    schemas: &[AssetSchema],
+) -> Result<(), Error> {
+    let known_schemas = runtime.schemata()?;
+    if known_schemas.len() < NUM_KNOWN_SCHEMAS {
+        let known: HashSet<_> = known_schemas.iter().map(|s| s.id).collect();
+        for schema in schemas {
+            if !known.contains(&SchemaId::from(*schema)) {
+                schema.import_schema_definition(runtime)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// IndexedDB persistence: save wallet state after mutations.
@@ -4937,9 +4957,9 @@ impl Wallet {
         Ok(self.database.get_backup_info()?)
     }
 
-    /// Return the IndexedDB key of this wallet: its directory and its network.
+    /// Return the IndexedDB key of this wallet: its directory.
     pub fn idb_key(&self) -> String {
-        idb_key_for(&self.wallet_dir, self.wallet_data.bitcoin_network)
+        idb_key_for(&self.wallet_dir)
     }
 
     /// Return the error of the last failed IndexedDB save, until a save commits.
@@ -5034,6 +5054,10 @@ impl Wallet {
             .check_settings_unchanged(&self.wallet_data, &self.keys)?;
         let stock = super::idb_store::deserialize_stock(&snapshot.rgb_store)
             .map_err(|details| Error::Internal { details })?;
+        let mut runtime = RgbRuntime::default();
+        runtime.stock = stock;
+        import_supported_schemas(&mut runtime, &self.wallet_data.supported_schemas)?;
+        let stock = std::mem::take(&mut runtime.stock);
 
         // Load the BDK wallet from the changeset into a new store
         if let Some(changeset) = snapshot.bdk_changeset {
@@ -5457,7 +5481,7 @@ pub(crate) mod test_wallet {
             // a reload keeps the broadcast TXs
             #[cfg(target_arch = "wasm32")]
             {
-                let copy = Wallet::restore(wallet.get_wallet_data(), wallet.get_keys())
+                let copy = Wallet::new(wallet.get_wallet_data(), wallet.get_keys())
                     .await
                     .unwrap();
                 for tx in &wallet.broadcast_txs {
@@ -5579,9 +5603,24 @@ mod mainnet_schema_tests {
         let (mut wd, keys) = mainnet_schema_wallet_data(BitcoinNetwork::Regtest, vec![Nia], false);
         wd.max_allocations_per_utxo = 0;
         assert!(matches!(
-            Wallet::new(wd, keys),
+            Wallet::build(wd, keys),
             Err(Error::NoMaxAllocationsPerUtxo)
         ));
+    }
+
+    #[test]
+    fn schema_added_on_reopen_can_be_issued() {
+        let (mut wd, keys) = mainnet_schema_wallet_data(BitcoinNetwork::Regtest, vec![Ifa], false);
+        let first = Wallet::build(wd.clone(), keys.clone()).unwrap();
+        let snap = first.snapshot().unwrap();
+
+        wd.supported_schemas.push(Nia);
+        let mut reopened = Wallet::build(wd, keys).unwrap();
+        reopened.restore_from_snapshot(snap).unwrap();
+        super::test_wallet::add_fake_txos(&reopened);
+        reopened
+            .issue_asset_nia(s!("NIA"), s!("Nia"), 0, vec![100])
+            .unwrap();
     }
 
     #[test]
@@ -5590,19 +5629,19 @@ mod mainnet_schema_tests {
             let (wd, keys) =
                 mainnet_schema_wallet_data(BitcoinNetwork::Mainnet, vec![Nia, expected], false);
             assert!(matches!(
-                Wallet::new(wd, keys),
+                Wallet::build(wd, keys),
                 Err(Error::CannotUseSchemaOnMainnet { asset_schema }) if asset_schema == expected
             ));
         }
         let (wd, keys) = mainnet_schema_wallet_data(BitcoinNetwork::Mainnet, vec![Nia], false);
-        assert!(Wallet::new(wd, keys).is_ok());
+        assert!(Wallet::build(wd, keys).is_ok());
     }
 
     #[test]
     fn mainnet_schema_reckless_allowed() {
         let (wd, keys) =
             mainnet_schema_wallet_data(BitcoinNetwork::Mainnet, vec![Nia, Ifa, Bfa], true);
-        let wallet = Wallet::new(wd, keys).unwrap();
+        let wallet = Wallet::build(wd, keys).unwrap();
         assert!(wallet.get_wallet_data().allow_reckless_schemas);
     }
 }
@@ -5628,7 +5667,7 @@ mod keys_and_settings_tests {
     }
 
     fn new_err(keys: SinglesigKeys) -> Error {
-        Wallet::new(wallet_data(), keys).err().unwrap()
+        Wallet::build(wallet_data(), keys).err().unwrap()
     }
 
     // Return the expected and provided values of a mismatch of `setting`.
@@ -5647,13 +5686,13 @@ mod keys_and_settings_tests {
     fn get_descriptors_success() {
         let keys = generate_keys(NET, WitnessVersion::Taproot);
         let signing = SinglesigKeys::from_keys(&keys, None);
-        let wallet = Wallet::new(wallet_data(), signing.clone()).unwrap();
+        let wallet = Wallet::build(wallet_data(), signing.clone()).unwrap();
         let descs = wallet.get_descriptors();
         assert_eq!(signing.build_descriptors(NET).unwrap().0, descs);
         assert!(descs.colored.contains("tprv") && descs.vanilla.contains("tprv"));
 
         let watch_only = SinglesigKeys::from_keys_no_mnemonic(&keys, None);
-        let wo_descs = Wallet::new(wallet_data(), watch_only)
+        let wo_descs = Wallet::build(wallet_data(), watch_only)
             .unwrap()
             .get_descriptors();
         for desc in [&wo_descs.colored, &wo_descs.vanilla] {
@@ -5691,7 +5730,7 @@ mod keys_and_settings_tests {
             SinglesigKeys::from_keys(&keys, None),
             SinglesigKeys::from_keys_no_mnemonic(&keys, None),
         ] {
-            let mut wallet = Wallet::new(wallet_data(), sk).unwrap();
+            let mut wallet = Wallet::build(wallet_data(), sk).unwrap();
             for (keychain, path) in [
                 (KeychainKind::External, "m/84'/827167'/0'/0"),
                 (KeychainKind::Internal, "m/84'/1'/0'/0"),
@@ -5783,6 +5822,17 @@ mod keys_and_settings_tests {
         let sk = SinglesigKeys::from_keys(&keys, None);
         let manifest = WalletManifest::new(&wd, &sk);
         let check = |wd: &WalletData, sk: &SinglesigKeys| manifest.check_settings_unchanged(wd, sk);
+
+        let err = WalletManifest {
+            version: 2,
+            ..manifest.clone()
+        }
+        .check_settings_unchanged(&wd, &sk)
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::UnsupportedWalletManifestVersion { version } if version == "2"),
+            "{err:?}"
+        );
 
         let testnet = WalletData {
             bitcoin_network: BitcoinNetwork::Testnet,
@@ -5884,7 +5934,8 @@ mod keys_and_settings_tests {
         let sk = SinglesigKeys::from_keys(&keys, Some(2));
         let json = serde_json::to_string(&WalletManifest::new(&wd, &sk)).unwrap();
         assert!(!json.contains(keys.mnemonic.as_str()));
-        assert!(json.contains("\"reuse_addresses\":false"));
+        assert!(json.contains("\"version\":1"));
+        assert!(!json.contains("reuse_addresses"));
 
         let manifest: WalletManifest = serde_json::from_str(&json).unwrap();
         let (got_wd, got_sk) = manifest.into_parts(s!("dir"), Some(keys.mnemonic.clone()));
@@ -6529,7 +6580,7 @@ pub(crate) mod export_contract_tests {
             address_reuse_vanilla: false,
             address_reuse_colored_auto: false,
         };
-        let wallet = Wallet::new(wd, SinglesigKeys::from_keys(&keys, None)).unwrap();
+        let wallet = Wallet::build(wd, SinglesigKeys::from_keys(&keys, None)).unwrap();
         add_fake_txos(&wallet);
         wallet
     }
