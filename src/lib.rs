@@ -288,8 +288,7 @@ use crate::{
     utils::{
         DumbResolver, KEYCHAIN_BTC, LOG_FILE, RgbRuntime, adjust_canonicalization, fault_point,
         from_str_or_number_mandatory, from_str_or_number_optional, get_account_xpubs,
-        get_descriptors, get_descriptors_from_xpubs, load_rgb_runtime, now, parse_address_str,
-        setup_logger, str_to_xpub,
+        get_descriptors, get_descriptors_from_xpubs, now, parse_address_str, str_to_xpub,
     },
     wallet::{
         Balance, NUM_KNOWN_SCHEMAS, RGB_GLOBAL_BURN_REASON, RGB_GLOBAL_BURNED_ASSET,

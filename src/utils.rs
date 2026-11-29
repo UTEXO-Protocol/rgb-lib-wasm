@@ -679,15 +679,6 @@ fn log_timestamp(io: &mut dyn io::Write) -> io::Result<()> {
     )
 }
 
-pub(crate) fn setup_logger<P: AsRef<Path>>(
-    _log_path: P,
-    _log_name: Option<&str>,
-) -> Result<(Logger, ()), Error> {
-    let drain = slog::Discard;
-    let logger = Logger::root(drain, o!());
-    Ok((logger, ()))
-}
-
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn now() -> OffsetDateTime {
     let ms = js_sys::Date::now();
@@ -767,11 +758,10 @@ pub(crate) type MemStock = Stock<MemRgbStore>;
 
 /// Wrapper for the RGB stock.
 /// On drop, the stock is saved back to the shared RefCell for persistence across calls.
+#[derive(Default)]
 pub(crate) struct RgbRuntime {
     /// The RGB stock
     pub(crate) stock: MemStock,
-    /// The wallet directory
-    wallet_dir: PathBuf,
     /// Shared storage for persisting the stock back on drop (WASM in-memory persistence)
     shared_stock: Option<std::rc::Rc<std::cell::RefCell<Option<MemStock>>>>,
 }
@@ -779,12 +769,10 @@ pub(crate) struct RgbRuntime {
 impl RgbRuntime {
     pub(crate) fn with_shared_stock(
         stock: MemStock,
-        wallet_dir: PathBuf,
         shared: std::rc::Rc<std::cell::RefCell<Option<MemStock>>>,
     ) -> Self {
         Self {
             stock,
-            wallet_dir,
             shared_stock: Some(shared),
         }
     }
@@ -1030,43 +1018,6 @@ impl Drop for RgbRuntime {
             *shared.borrow_mut() = Some(stock);
         }
     }
-}
-
-pub(crate) fn load_rgb_runtime(_wallet_dir: PathBuf) -> Result<RgbRuntime, Error> {
-    let stock = MemStock::default();
-    Ok(RgbRuntime {
-        stock,
-        wallet_dir: PathBuf::new(),
-        shared_stock: None,
-    })
-}
-
-#[cfg(feature = "esplora")]
-pub(crate) async fn fetch_esplora_broadcast_async(
-    indexer_url: &str,
-    tx_hex: &str,
-) -> Result<(), Error> {
-    use gloo_net::http::Request;
-    let base = indexer_url.trim_end_matches('/');
-    let url = format!("{}/tx", base);
-    let resp = Request::post(&url)
-        .body(tx_hex)
-        .map_err(|e| Error::FailedBroadcast {
-            details: e.to_string(),
-        })?
-        .send()
-        .await
-        .map_err(|e| Error::FailedBroadcast {
-            details: e.to_string(),
-        })?;
-    if !resp.ok() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(Error::FailedBroadcast {
-            details: format!("Esplora POST /tx returned {}: {}", status, text),
-        });
-    }
-    Ok(())
 }
 
 /// Pre-fetched witness resolver for wasm32.

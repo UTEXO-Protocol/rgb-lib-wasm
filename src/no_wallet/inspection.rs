@@ -1146,7 +1146,7 @@ pub(crate) mod tests {
         bytes
     }
 
-    fn bump_nonce(witness_bundle: &mut WitnessBundle) {
+    pub(crate) fn bump_nonce(witness_bundle: &mut WitnessBundle) {
         let bundle = witness_bundle.bundle_mut();
         let mut known_transitions = bundle.known_transitions.to_unconfined();
         known_transitions[0].transition.nonce =

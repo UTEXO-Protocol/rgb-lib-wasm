@@ -1323,8 +1323,6 @@ pub(crate) fn build_signers(
     ])
 }
 
-pub(crate) type LoggerGuard = ();
-
 pub(crate) type RgbLibDb = crate::database::memory_db::InMemoryDb;
 
 /// An RGB wallet.
@@ -1336,7 +1334,6 @@ pub struct Wallet {
     /// Keys the wallet was created with. The mnemonic is missing for a watch-only wallet.
     pub(crate) keys: SinglesigKeys,
     pub(crate) logger: Logger,
-    pub(crate) _logger_guard: LoggerGuard,
     #[cfg_attr(not(feature = "esplora"), allow(dead_code))]
     pub(crate) watch_only: bool,
     pub(crate) database: Arc<RgbLibDb>,
@@ -1462,7 +1459,7 @@ impl Wallet {
 
         // wallet directory and file logging setup
         let wallet_dir = PathBuf::from(&wdata.data_dir).join(&keys.master_fingerprint);
-        let (logger, _logger_guard) = setup_logger(&wallet_dir, None)?;
+        let logger = Logger::root(slog::Discard, o!());
         info!(logger.clone(), "New wallet in '{:?}'", wallet_dir);
 
         // BDK setup
@@ -1510,7 +1507,7 @@ impl Wallet {
                 web_sys::console::warn_1(&msg.into());
             }
         }
-        let mut runtime = load_rgb_runtime(wallet_dir.clone())?;
+        let mut runtime = RgbRuntime::default();
         let known_schemas = runtime.schemata()?;
         if known_schemas.len() < NUM_KNOWN_SCHEMAS {
             let known: HashSet<_> = known_schemas.iter().map(|s| s.id).collect();
@@ -1535,7 +1532,6 @@ impl Wallet {
             wallet_data,
             keys,
             logger,
-            _logger_guard,
             watch_only,
             database: Arc::new(database),
             wallet_dir,
@@ -1590,11 +1586,7 @@ impl Wallet {
             })?
             .take()
             .unwrap_or_default();
-        Ok(RgbRuntime::with_shared_stock(
-            stock,
-            self.wallet_dir.clone(),
-            self.rgb_stock.clone(),
-        ))
+        Ok(RgbRuntime::with_shared_stock(stock, self.rgb_stock.clone()))
     }
 
     /// Return the data that defines the wallet.
@@ -5188,8 +5180,8 @@ impl Wallet {
         }
     }
 
-    /// End an operation: save its result, or restore `cp` when it fails with an error not kept.
-    pub(crate) async fn commit<T>(
+    /// End an operation in memory. Restore `cp` on an error that `keep` rejects.
+    pub(crate) fn commit_in_memory<T>(
         &mut self,
         cp: Checkpoint,
         res: Result<T, Error>,
@@ -5201,9 +5193,21 @@ impl Wallet {
             _ if crate::abort::fired() => Err(Error::Aborted),
             res => res,
         };
-        match res {
+        if matches!(&res, Err(e) if !keep(e)) {
+            self.rollback(cp);
+        }
+        res
+    }
+
+    /// End an operation as `commit_in_memory` does, then save.
+    pub(crate) async fn commit<T>(
+        &mut self,
+        cp: Checkpoint,
+        res: Result<T, Error>,
+        keep: fn(&Error) -> bool,
+    ) -> Result<T, Error> {
+        match self.commit_in_memory(cp, res, keep) {
             Err(e) if !keep(&e) => {
-                self.rollback(cp);
                 // save the broadcast TXs that rollback keeps in BDK
                 #[cfg(feature = "esplora")]
                 if !self.broadcast_txs.is_empty()
@@ -5337,7 +5341,6 @@ pub(crate) mod test_wallet {
             wallet_data: wd,
             keys,
             logger,
-            _logger_guard: (),
             watch_only: false,
             database: Arc::new(crate::database::memory_db::InMemoryDb::new()),
             wallet_dir: PathBuf::from(":memory:"),

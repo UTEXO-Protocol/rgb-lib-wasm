@@ -1068,7 +1068,7 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn refresh_fails_transfer_without_signed_tx_impl(asset_id: Option<&str>) {
+    fn refresh_keeps_transfer_without_signed_tx_impl(asset_id: Option<&str>) {
         use crate::database::enums::TransferStatus;
         use crate::wallet::Online;
         use crate::wallet::offline::test_wallet::make_test_wallet;
@@ -1109,36 +1109,36 @@ mod tests {
             "unexpected failure: {:?}",
             refreshed.failure
         );
-        assert_eq!(refreshed.updated_status, Some(TransferStatus::Failed));
-        let failed_expiration = wallet
+        assert_eq!(refreshed.updated_status, None);
+        let batch = wallet
             .database
             .get_db_data(false)
             .unwrap()
             .batch_transfers
-            .iter()
+            .into_iter()
             .find(|t| t.idx == batch_idx)
-            .unwrap()
-            .expiration;
-        assert_ne!(
-            failed_expiration, seeded_expiration,
-            "expiration was not refreshed when the transfer failed"
-        );
+            .unwrap();
+        assert_eq!(batch.status, TransferStatus::WaitingCounterparty);
+        assert_eq!(batch.expiration, seeded_expiration);
         let result = rt
             .block_on(wallet.refresh(online, None, vec![], true))
             .unwrap();
-        assert!(!result.contains_key(&batch_idx));
+        assert!(matches!(
+            &result[&batch_idx].failure,
+            Some(Error::MissingTransferArtifacts { txid: t }) if *t == txid
+        ));
     }
 
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
-    fn refresh_fails_transfer_without_signed_tx() {
-        refresh_fails_transfer_without_signed_tx_impl(None);
+    fn refresh_keeps_transfer_without_signed_tx() {
+        refresh_keeps_transfer_without_signed_tx_impl(None);
     }
 
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
-    fn refresh_fails_transfer_without_signed_tx_for_rgb_asset() {
-        refresh_fails_transfer_without_signed_tx_impl(Some("rgb:test-asset"));
+    fn refresh_keeps_transfer_without_signed_tx_for_rgb_asset() {
+        refresh_keeps_transfer_without_signed_tx_impl(Some("rgb:test-asset"));
     }
 
     #[test]
@@ -1208,19 +1208,20 @@ mod tests {
             rt.block_on(wallet.fail_transfers(online, None, false, true))
                 .unwrap()
         );
-        let statuses: Vec<(i32, TransferStatus)> = wallet
+        let statuses: Vec<(i32, TransferStatus, Option<i64>)> = wallet
             .database
             .get_db_data(false)
             .unwrap()
             .batch_transfers
             .iter()
-            .map(|t| (t.idx, t.status))
+            .map(|t| (t.idx, t.status, t.expiration))
             .collect();
+        // a failed batch keeps its expiration
         assert_eq!(
             statuses,
             vec![
-                (expired_idx, TransferStatus::Failed),
-                (pending_idx, TransferStatus::Initiated)
+                (expired_idx, TransferStatus::Failed, Some(1)),
+                (pending_idx, TransferStatus::Initiated, Some(i64::MAX))
             ]
         );
         assert_eq!(
