@@ -147,7 +147,7 @@ Every call that changes the wallet saves it. Saves are written in order, and
 none is dropped. An async call returns after its save commits, and returns a
 persistence error if the save fails. `sync`, the listing calls that sync, `refresh`,
 `fail_transfers` and the begins that sync first also save when they keep a
-change and then fail. `backup` and `vss_backup` save the backup time. A sync call
+change and then fail. `backup` and `backup_to_store` save the backup time. A sync call
 (`issue_asset_*`, `get_address`, `delete_transfers`,
 `abort_pending_vanilla_tx`) queues its save
 and returns before the write. It returns a persistence error when an earlier save
