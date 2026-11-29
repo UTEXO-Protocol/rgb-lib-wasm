@@ -9,6 +9,7 @@ use super::test_bfa::{
 use super::test_burn::inflate_and_settle;
 use crate::encryption::sha256_digest;
 use crate::no_wallet::RgbRejectListInfo;
+use crate::no_wallet::inspection::tests::bump_nonce;
 use crate::wallet::idb_store::{load_snapshot, save_snapshot};
 use crate::wallet::offline::test_wallet::{
     add_fake_txos, assert_no_partial_change, set_media, state,
@@ -20,8 +21,9 @@ use crate::{
     AssetSchema, Assignment, BitcoinNetwork, Error, FileContent, OS_ASSET, Operation, RgbTransfer,
     TransferStatus, WitnessVersion, generate_keys,
 };
-use rgbstd::Opout;
 use rgbstd::containers::Contract;
+use rgbstd::{Opout, Txid as RgbTxid};
+use std::str::FromStr;
 
 fn zero() -> Balance {
     Balance {
@@ -98,10 +100,22 @@ async fn import_contract_then_receive() {
     .await;
     b.save_new_asset(b_on.clone(), &bytes, &txid).await.unwrap();
     assert_eq!(nia_listed(&b), vec![(asset_id.clone(), zero())]);
-    // a second import changes nothing
-    b.save_new_asset(b_on.clone(), &bytes, &txid).await.unwrap();
+    // a second import validates, then fails on the known asset
+    assert!(matches!(
+        b.save_new_asset(b_on.clone(), &bytes, &txid).await,
+        Err(Error::Persistence { .. })
+    ));
     assert_eq!(nia_listed(&b).len(), 1);
     assert_eq!(b.rgb_contract_ids().unwrap().len(), 1);
+    // an invalid consignment of the known asset fails validation
+    let mut invalid = RgbTransfer::load(&bytes[..]).unwrap();
+    assert!(invalid.modify_bundle(RgbTxid::from_str(&txid).unwrap(), bump_nonce));
+    let mut invalid_bytes = vec![];
+    invalid.save(&mut invalid_bytes).unwrap();
+    assert!(matches!(
+        b.save_new_asset(b_on.clone(), &invalid_bytes, &txid).await,
+        Err(Error::ConsignmentValidationFailed { .. })
+    ));
 
     // the import is saved: reload with no flush
     let (wd_b, keys_b) = (b.get_wallet_data(), b.get_keys());
