@@ -788,7 +788,7 @@ async fn config_load_success() {
     let sk = SinglesigKeys::from_keys(&keys, Some(2));
     let wallet = Wallet::new(wd.clone(), sk.clone()).unwrap();
     wallet.flush().await.unwrap();
-    let (dir, descriptors) = (wallet.get_wallet_dir(), wallet.get_descriptors());
+    let descriptors = wallet.get_descriptors();
     drop(wallet);
 
     let mut loaded = Wallet::load(
@@ -799,7 +799,6 @@ async fn config_load_success() {
     )
     .await
     .unwrap();
-    assert_eq!(loaded.get_wallet_dir(), dir);
     assert_eq!(loaded.get_descriptors(), descriptors);
     assert_eq!(to_json(&loaded.get_wallet_data()), to_json(&wd));
     assert_eq!(to_json(&loaded.get_keys()), to_json(&sk));

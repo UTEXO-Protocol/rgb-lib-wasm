@@ -539,7 +539,6 @@ async fn bfa_mint_settles_and_is_spendable() {
         Some(Assignment::Fungible(MINT_AMOUNT))
     );
     assert_eq!(transfer.txid, Some(minted.txid));
-    assert!(transfer.consignment_path.is_some());
     assert_eq!(mint_rights(&mut a, &asset_id).await, 2);
     let b_balance = b.get_asset_balance(asset_id.clone()).unwrap();
     assert_eq!(

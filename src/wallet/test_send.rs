@@ -837,13 +837,6 @@ async fn receive_settles_after_reload() {
     );
     assert!(consignment(&r).is_some());
     assert_eq!(consignment(&r), consignment(&a));
-    let path = transfer_of(&r, &rid).consignment_path.unwrap();
-    assert!(
-        std::path::Path::new(&path)
-            .parent()
-            .unwrap()
-            .ends_with("custom_dir")
-    );
     assert!(r.received_consignments.contains_key("custom_dir"));
     assert!(!r.received_consignments.contains_key(&rid));
     // A NIA consignment has no reject list, so no DAG is built.

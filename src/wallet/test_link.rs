@@ -4,19 +4,23 @@ use super::test_bfa::utils::*;
 use super::test_bfa::*;
 use super::test_burn::*;
 use crate::database::enums::RecipientTypeFull;
+use crate::no_wallet::recipient_id_from_script_buf;
 use crate::wallet::offline::MOCK_IFA_LINK_RIGHT;
 use crate::wallet::offline::test_wallet::assert_no_partial_change;
 use crate::wallet::online::assert_abort_restores;
-use crate::wallet::{AssetFilter, Invoice, Online, Recipient, TransferScope, Wallet};
-use crate::{
-    AssetSchema, Assignment, Error, FileContent, OS_LINK, RgbTransfer, TS_LINK, TransferKind,
-    TransferStatus, TypeOfTransition,
+use crate::wallet::{
+    AssetFilter, Invoice, Online, Outpoint, Recipient, RgbAllocation, TransactionType,
+    TransferScope, TransportEndpoint, Unspent, Wallet,
 };
-use bdk_wallet::bitcoin::OutPoint;
+use crate::{
+    AssetSchema, Assignment, BitcoinNetwork, Error, FileContent, OS_LINK, RgbTransfer, TS_LINK,
+    TransferKind, TransferStatus, TypeOfTransition,
+};
 use bdk_wallet::bitcoin::psbt::Psbt;
+use bdk_wallet::bitcoin::{OutPoint, Txid};
 use rgbstd::{ContractId, Opout};
 use schemata::{GS_LINKED_TO_CONTRACT, TS_TRANSFER, TS_TRANSFER_LINK};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 fn nia_ifa() -> (crate::wallet::WalletData, crate::wallet::SinglesigKeys) {
@@ -812,4 +816,250 @@ async fn link_is_atomic() {
         .await
     })
     .await;
+}
+
+/// The history has an issue, a send, a receive, an inflation, a burn and a link.
+#[wasm_bindgen_test]
+async fn history_lists_as_rgb_lib() {
+    let (mut a, a_on) = funded_wallet(nia_ifa(), 8).await;
+    let (mut b, b_on) = funded_wallet(nia_ifa(), 3).await;
+    let mut snaps: Vec<Vec<Unspent>> = vec![];
+
+    let asset = a
+        .issue_asset_ifa(
+            s("IFA"),
+            s("Inflatable"),
+            0,
+            vec![100],
+            vec![50],
+            None,
+            true,
+            None,
+            false,
+        )
+        .unwrap()
+        .asset_id;
+    snaps.push(a.list_unspents(None, false, true).await.unwrap());
+
+    let receive = blind_rcv(
+        &mut b,
+        &b_on,
+        None,
+        Assignment::Any,
+        default_rcv_expiration(),
+        vec![transport_endpoint(PROXY_URL)],
+    )
+    .await
+    .unwrap();
+    let send_recipient = recipient(&receive.recipient_id, 10, None, PROXY_URL);
+    let send_txid = send_recipients(&mut a, &a_on, &asset, vec![send_recipient]).await;
+    settle_both(&mut a, &a_on, &mut b, &b_on).await;
+    snaps.push(a.list_unspents(None, false, true).await.unwrap());
+
+    let infl_txid = inflate_and_settle(&mut a, &a_on, &asset, 20).await;
+    snaps.push(a.list_unspents(None, false, true).await.unwrap());
+
+    let burn = a
+        .burn(a_on.clone(), asset.clone(), 5, None, 1, 1)
+        .await
+        .unwrap();
+    mine_and_refresh(&mut a, &a_on).await;
+    snaps.push(a.list_unspents(None, false, true).await.unwrap());
+
+    let linked_to = issue_ifa_link(&a, Some(asset.clone()));
+    let (_, link_txid) = link_and_settle(&mut a, &a_on, &asset, &linked_to).await;
+    snaps.push(a.list_unspents(None, false, true).await.unwrap());
+
+    // the allocations of the asset in `snap`, on the outputs of `txid` when given
+    let allocations = |snap: &[Unspent], txid: Option<&str>| -> (Vec<String>, Vec<Outpoint>) {
+        let mut assignments = vec![];
+        let mut outpoints = vec![];
+        for u in snap {
+            if txid.is_some_and(|t| u.utxo.outpoint.txid != t) {
+                continue;
+            }
+            let held: Vec<&RgbAllocation> = u
+                .rgb_allocations
+                .iter()
+                .filter(|al| al.asset_id.as_deref() == Some(asset.as_str()))
+                .collect();
+            if !held.is_empty() {
+                outpoints.push(u.utxo.outpoint.clone());
+            }
+            assignments.extend(held.iter().map(|al| format!("{:?}", al.assignment)));
+        }
+        assignments.sort();
+        (assignments, outpoints)
+    };
+
+    let transfers = a
+        .list_transfers(AssetFilter::Id(asset.clone()), TransferScope::All)
+        .unwrap();
+    assert_eq!(transfers.len(), 5);
+    let inflation_tx = a
+        .bdk_wallet
+        .get_tx(Txid::from_str(&infl_txid).unwrap())
+        .unwrap()
+        .tx_node
+        .tx
+        .clone();
+    let infl_receive = Outpoint {
+        txid: infl_txid.clone(),
+        vout: 1,
+    };
+    let expected = [
+        (TransferKind::Issuance, None, None),
+        (
+            TransferKind::Send,
+            Some(send_txid.clone()),
+            Some(Assignment::Fungible(10)),
+        ),
+        (
+            TransferKind::Inflation,
+            Some(infl_txid.clone()),
+            Some(Assignment::Fungible(20)),
+        ),
+        (
+            TransferKind::Burn,
+            Some(burn.txid.clone()),
+            Some(Assignment::Fungible(5)),
+        ),
+        (
+            TransferKind::Link,
+            Some(link_txid.clone()),
+            Some(Assignment::LinkRight),
+        ),
+    ];
+    for (k, (t, (kind, txid, requested))) in transfers.iter().zip(expected).enumerate() {
+        let name = format!("{kind:?}");
+        assert_eq!(t.kind, kind);
+        assert_eq!(t.status, TransferStatus::Settled, "{name}");
+        assert_eq!(t.txid, txid, "{name}");
+        assert_eq!(t.requested_assignment, requested, "{name}");
+        let (recipient_id, receive_utxo) = match kind {
+            TransferKind::Send => (Some(receive.recipient_id.clone()), None),
+            TransferKind::Inflation => (
+                Some(recipient_id_from_script_buf(
+                    inflation_tx.output[1].script_pubkey.clone(),
+                    BitcoinNetwork::Regtest,
+                )),
+                Some(infl_receive.clone()),
+            ),
+            _ => (None, None),
+        };
+        assert_eq!(t.recipient_id, recipient_id, "{name}");
+        assert_eq!(t.receive_utxo, receive_utxo, "{name}");
+        assert_eq!(
+            t.expiration_timestamp.is_some(),
+            kind == TransferKind::Send,
+            "{name}"
+        );
+        assert_eq!(t.invoice_string, None, "{name}");
+        let endpoints_ok = if kind == TransferKind::Send {
+            let endpoint = TransportEndpoint::new(transport_endpoint(PROXY_URL)).unwrap();
+            t.transport_endpoints.len() == 1
+                && t.transport_endpoints[0].endpoint == endpoint.endpoint
+                && t.transport_endpoints[0].transport_type == endpoint.transport_type
+                && t.transport_endpoints[0].used
+        } else {
+            t.transport_endpoints.is_empty()
+        };
+        assert!(endpoints_ok, "{name}: {:?}", t.transport_endpoints);
+        assert_eq!(t.psbt.is_some(), kind != TransferKind::Issuance, "{name}");
+        let (assignments, outpoints) = allocations(&snaps[k], txid.as_deref());
+        let mut listed: Vec<String> = t.assignments.iter().map(|x| format!("{x:?}")).collect();
+        listed.sort();
+        assert_eq!(listed, assignments, "{name}");
+        let change: HashSet<Outpoint> = match kind {
+            TransferKind::Issuance => HashSet::new(),
+            TransferKind::Inflation => outpoints
+                .into_iter()
+                .filter(|o| *o != infl_receive)
+                .collect(),
+            _ => outpoints.into_iter().collect(),
+        };
+        assert_eq!(t.change_utxos.len(), change.len(), "{name}");
+        assert_eq!(
+            t.change_utxos.iter().cloned().collect::<HashSet<_>>(),
+            change,
+            "{name}"
+        );
+        if k > 0 {
+            let prev = &transfers[k - 1];
+            assert!(
+                t.idx > prev.idx && t.created_at >= prev.created_at,
+                "{name}"
+            );
+        }
+        assert!(t.updated_at >= t.created_at, "{name}");
+    }
+
+    let b_transfers = b
+        .list_transfers(AssetFilter::Id(asset.clone()), TransferScope::All)
+        .unwrap();
+    let b_utxos: Vec<Outpoint> = b
+        .list_unspents(None, false, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|u| {
+            u.rgb_allocations
+                .iter()
+                .any(|al| al.asset_id.as_deref() == Some(asset.as_str()))
+        })
+        .map(|u| u.utxo.outpoint)
+        .collect();
+    let endpoint = TransportEndpoint::new(transport_endpoint(PROXY_URL)).unwrap();
+    let b_ok = matches!(b_transfers.as_slice(), [t] if t.kind == TransferKind::ReceiveBlind
+        && t.status == TransferStatus::Settled
+        && t.txid.as_deref() == Some(send_txid.as_str())
+        && t.recipient_id.as_deref() == Some(receive.recipient_id.as_str())
+        && t.requested_assignment == Some(Assignment::Any)
+        && t.assignments == vec![Assignment::Fungible(10)]
+        && b_utxos.len() == 1
+        && t.receive_utxo.as_ref() == b_utxos.first()
+        && t.change_utxos.is_empty()
+        && t.invoice_string.as_deref() == Some(receive.invoice.as_str())
+        && t.expiration_timestamp == Some(receive.expiration_timestamp)
+        && t.transport_endpoints.len() == 1
+        && t.transport_endpoints[0].endpoint == endpoint.endpoint
+        && t.transport_endpoints[0].transport_type == endpoint.transport_type
+        && t.transport_endpoints[0].used);
+    assert!(b_ok, "b transfers {b_transfers:#?}");
+
+    for (w, name, rgb_txids) in [
+        (
+            &mut a,
+            "a",
+            vec![
+                link_txid.clone(),
+                burn.txid.clone(),
+                infl_txid.clone(),
+                send_txid.clone(),
+            ],
+        ),
+        // the TX of a blind receive pays no script of the receiver
+        // so the receiver does not list it
+        (&mut b, "b", vec![]),
+    ] {
+        let txs = w.list_transactions(None, true).await.unwrap();
+        let heights: Vec<Option<u32>> = txs
+            .iter()
+            .map(|t| t.confirmation_time.as_ref().map(|c| c.height))
+            .collect();
+        let ordered = heights.windows(2).all(|p| match (p[0], p[1]) {
+            (Some(h0), Some(h1)) => h0 >= h1,
+            (Some(_), None) => false,
+            _ => true,
+        });
+        assert!(ordered, "{name}: order {heights:?}");
+        let listed: Vec<String> = txs
+            .iter()
+            .filter(|t| matches!(t.transaction_type, TransactionType::RgbSend))
+            .map(|t| t.txid.clone())
+            .collect();
+        assert_eq!(listed, rgb_txids, "{name}");
+        let unique: HashSet<&String> = txs.iter().map(|t| &t.txid).collect();
+        assert_eq!(unique.len(), txs.len(), "{name}: repeated TX");
+    }
 }

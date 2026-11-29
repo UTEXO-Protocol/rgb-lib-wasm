@@ -294,7 +294,6 @@ pub(crate) struct TransferData {
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
     pub(crate) expiration: Option<i64>,
-    pub(crate) consignment_path: Option<String>,
     pub(crate) psbt: Option<Vec<u8>>,
 }
 

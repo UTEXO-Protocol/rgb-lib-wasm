@@ -218,7 +218,6 @@ async fn send_btc_begin_reservation_interactions() {
         .find(|t| t.txid == txid)
         .unwrap();
     assert!(matches!(tx.transaction_type, TransactionType::SendBtc));
-    assert!(!tx.pending);
 }
 
 #[wasm_bindgen_test]
@@ -304,39 +303,6 @@ async fn drain_to_repeated_begin_keeps_one_row() {
     assert!(pending(&w).is_empty());
     assert!(reserved(&w).is_empty());
     assert_eq!(row(&w, &txid).status, TransferStatus::WaitingConfirmations);
-}
-
-#[wasm_bindgen_test]
-async fn begun_vanilla_listed_in_transactions() {
-    let (mut w, online) = vanilla_wallet(3).await;
-    let mut txids = vec![];
-    for tx_type in ["SendBtc", "CreateUtxos", "Drain"] {
-        let psbt = match tx_type {
-            "SendBtc" => send_begin(&mut w, &online).await,
-            "CreateUtxos" => create_begin(&mut w, &online).await,
-            _ => drain_begin(&mut w, &online).await,
-        }
-        .unwrap();
-        let txid = txid_of(&psbt);
-        let tx = w
-            .list_transactions(None, true)
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|t| t.txid == txid)
-            .unwrap();
-        assert_eq!(format!("{:?}", tx.transaction_type), tx_type);
-        assert!(tx.pending);
-        assert!(tx.fee > 0 && tx.sent > 0);
-        assert!(tx.confirmation_time.is_none());
-        txids.push(txid);
-    }
-
-    for txid in txids {
-        w.abort_pending_vanilla_tx(txid).unwrap();
-    }
-    let txs = w.list_transactions(None, true).await.unwrap();
-    assert!(txs.iter().all(|t| !t.pending));
 }
 
 #[wasm_bindgen_test]
