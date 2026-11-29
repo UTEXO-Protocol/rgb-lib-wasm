@@ -68,7 +68,7 @@ pub(super) async fn funded_wallet_with(
     min: u64,
     max: u64,
 ) -> (Wallet, Online) {
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+    let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let online = wallet
         .go_online(OnlineOptions {
             evm_chains: evm_chains(min, max),
@@ -372,7 +372,7 @@ async fn bfa_issue_list_and_backup() {
     // the asset survives a reload
     wallet.flush().await.unwrap();
     drop(wallet);
-    let wallet = Wallet::restore(wd.clone(), keys.clone()).await.unwrap();
+    let wallet = Wallet::new(wd.clone(), keys.clone()).await.unwrap();
     assert_eq!(
         wallet.list_assets(vec![]).unwrap().bfa.unwrap(),
         vec![bfa.clone()]
@@ -382,8 +382,13 @@ async fn bfa_issue_list_and_backup() {
     assert_eq!(metadata.bridge_location, Some(bridge_location.clone()));
 
     let backup = wallet.backup("password").unwrap();
-    let mut restored = Wallet::new(wd, keys).unwrap();
-    restored.restore_backup(&backup, "password").unwrap();
+    let mut restored = restore_and_load(
+        &backup,
+        "password",
+        &format!("{}-restored", wd.data_dir),
+        &keys,
+    )
+    .await;
     let restored_bfa = restored
         .list_assets(vec![AssetSchema::Bfa])
         .unwrap()
@@ -400,7 +405,7 @@ async fn bfa_issue_list_and_backup() {
 #[wasm_bindgen_test]
 async fn bfa_go_online_checks_evm_chains() {
     let (wd, keys) = wallet_data(vec![AssetSchema::Nia, AssetSchema::Bfa]);
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+    let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let go_online = |evm_chains: HashMap<u64, EvmChain>| OnlineOptions {
         evm_chains,
         ..go_online_options(false)
@@ -446,7 +451,7 @@ async fn bfa_go_online_checks_evm_chains() {
 
     // a wallet without BFA does not check the chains
     let (other_wd, other_keys) = wallet_data(vec![AssetSchema::Nia]);
-    let mut other = Wallet::new(other_wd, other_keys).unwrap();
+    let mut other = Wallet::new(other_wd, other_keys).await.unwrap();
     other.go_online(go_online(unreachable)).await.unwrap();
 }
 

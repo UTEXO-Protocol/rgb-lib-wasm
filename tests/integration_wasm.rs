@@ -103,11 +103,11 @@ async fn create_utxos(wallet: &mut Wallet, online: &rgb_lib_wasm::wallet::Online
 async fn test_no_receive_on_pending_send_input() {
     let transport = transport_endpoint();
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia]);
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+    let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let online = wallet.go_online(go_online_options(false)).await.unwrap();
     fund_and_sync(&mut wallet, &online, "1.0").await;
     let (rcv_wd, rcv_keys) = test_wallet_data(vec![AssetSchema::Nia]);
-    let mut rcv_wallet = Wallet::new(rcv_wd, rcv_keys).unwrap();
+    let mut rcv_wallet = Wallet::new(rcv_wd, rcv_keys).await.unwrap();
     let rcv_online = rcv_wallet
         .go_online(go_online_options(false))
         .await
@@ -400,7 +400,7 @@ async fn test_no_receive_on_pending_send_input() {
 async fn test_no_inflate_end_after_fail() {
     let transport = transport_endpoint();
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Ifa]);
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+    let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let online = wallet.go_online(go_online_options(false)).await.unwrap();
     fund_and_sync(&mut wallet, &online, "1.0").await;
 
@@ -586,7 +586,7 @@ async fn test_no_inflate_end_after_fail() {
 #[wasm_bindgen_test]
 async fn test_full_wallet_flow() {
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]);
-    let mut wallet = Wallet::new(wd.clone(), keys.clone()).unwrap();
+    let mut wallet = Wallet::new(wd.clone(), keys.clone()).await.unwrap();
     let online = wallet.go_online(go_online_options(false)).await.unwrap();
 
     fund_and_sync(&mut wallet, &online, "1.0").await;
@@ -657,7 +657,7 @@ async fn test_full_wallet_flow() {
     // Two-wallet NIA send: wallet A → wallet B
     // Must happen before blind_receive which locks the NIA UTXO via pending_blinded
     let (wd_b, keys_b) = test_wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]);
-    let mut wallet_b = Wallet::new(wd_b.clone(), keys_b.clone()).unwrap();
+    let mut wallet_b = Wallet::new(wd_b.clone(), keys_b.clone()).await.unwrap();
     let online_b = wallet_b.go_online(go_online_options(false)).await.unwrap();
 
     fund_and_sync(&mut wallet_b, &online_b, "1.0").await;
@@ -720,7 +720,15 @@ async fn test_full_wallet_flow() {
             .all(|t| t.psbt.as_ref() == Some(&unsigned_psbt_bytes))
     );
     // A signer that never synced has no chain data
-    let signer = Wallet::new(wd.clone(), keys.clone()).unwrap();
+    let signer = Wallet::new(
+        WalletData {
+            data_dir: format!("{}-2", wd.data_dir),
+            ..wd.clone()
+        },
+        keys.clone(),
+    )
+    .await
+    .unwrap();
     let signed_psbt = signer.sign_psbt(unsigned_psbt, None).unwrap();
     let signed_txid = rgb_lib_wasm::bitcoin::psbt::Psbt::from_str(&signed_psbt)
         .unwrap()
@@ -1203,7 +1211,15 @@ async fn test_full_wallet_flow() {
         .map(|i| i.previous_output.into())
         .collect();
     assert!(colorable.iter().all(|o| drain_inputs.contains(o)));
-    let signer_b = Wallet::new(wd_b, keys_b).unwrap();
+    let signer_b = Wallet::new(
+        WalletData {
+            data_dir: format!("{}-2", wd_b.data_dir),
+            ..wd_b
+        },
+        keys_b,
+    )
+    .await
+    .unwrap();
     let signed_drain = signer_b.sign_psbt(unsigned_drain, None).unwrap();
     let txid = psbt_txid(&signed_drain);
     assert_refused(
@@ -1291,21 +1307,23 @@ async fn test_full_wallet_flow() {
     );
 
     // Wrong password should fail
-    let bad_restore = wallet.restore_backup(&backup_bytes, "wrong_password");
+    let restored_dir = format!("/tmp/rgb_integration_restored-{}", js_sys::Date::now());
+    let bad_restore =
+        rgb_lib_wasm::wallet::restore_backup(&backup_bytes, "wrong_password", &restored_dir).await;
     assert!(bad_restore.is_err(), "Wrong password should fail");
 
     // Correct password should succeed
-    wallet.restore_backup(&backup_bytes, password).unwrap();
+    let mut restored = restore_and_load(&backup_bytes, password, &restored_dir, &keys).await;
 
     // Verify state after restore
-    let assets_after = wallet.list_assets(vec![AssetSchema::Nia]).unwrap();
+    let assets_after = restored.list_assets(vec![AssetSchema::Nia]).unwrap();
     let nia_after = assets_after.nia.unwrap();
     assert!(
         nia_after.iter().any(|a| a.ticker == "TEST"),
         "NIA asset should survive backup/restore"
     );
 
-    let balance_after = wallet.get_btc_balance(None, true).await.unwrap();
+    let balance_after = restored.get_btc_balance(None, true).await.unwrap();
     let total_after_restore = balance_after.vanilla.settled
         + balance_after.vanilla.future
         + balance_after.colored.settled
@@ -1315,16 +1333,7 @@ async fn test_full_wallet_flow() {
         "BTC balance should survive backup/restore"
     );
 
-    // Restore into a fresh wallet on an empty data directory: IFA units and inflation rights must survive
-    let mut restored = Wallet::new(
-        WalletData {
-            data_dir: "/tmp/rgb_integration_restored".to_string(),
-            ..wd.clone()
-        },
-        keys.clone(),
-    )
-    .unwrap();
-    restored.restore_backup(&backup_bytes, password).unwrap();
+    // IFA units and inflation rights survive the restore
     let restored_ifa = restored
         .list_assets(vec![AssetSchema::Ifa])
         .unwrap()
@@ -1382,6 +1391,7 @@ async fn test_full_wallet_flow() {
     wallet.configure_vss_backup(&vss_config);
 
     // Check info before backup
+    wallet.get_address().unwrap();
     let info_before = wallet.vss_backup_info().await.unwrap();
     assert!(!info_before.backup_exists, "No backup should exist yet");
     assert!(info_before.backup_required, "Backup should be required");
@@ -1407,6 +1417,7 @@ async fn test_full_wallet_flow() {
         },
         keys.clone(),
     )
+    .await
     .unwrap();
     let has_test_nia = |w: &Wallet| {
         w.list_assets(vec![AssetSchema::Nia])
@@ -1479,6 +1490,7 @@ async fn test_full_wallet_flow() {
         signing_key,
     );
     vss_restored.configure_vss_backup(&fresh_config);
+    vss_restored.get_address().unwrap();
     let initial = vss_restored.ensure_initial_backup().await.unwrap();
     assert!(
         initial.is_some(),
@@ -1574,6 +1586,7 @@ async fn test_go_online_other_network() {
         },
         keys,
     )
+    .await
     .unwrap();
     let result = wallet.go_online(go_online_options(false)).await;
     assert!(
@@ -1586,7 +1599,7 @@ async fn test_go_online_other_network() {
 async fn test_sync_after_block_sees_new_utxo() {
     spy_esplora_cache();
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia]);
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+    let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let online = wallet.go_online(go_online_options(false)).await.unwrap();
     let addr = wallet.get_address().unwrap();
     full_sync(&mut wallet, &online).await;
@@ -1614,7 +1627,7 @@ async fn test_sync_after_block_sees_new_utxo() {
 #[wasm_bindgen_test]
 async fn test_restored_wallet_inflates_after_inflation() {
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Ifa]);
-    let mut wallet = Wallet::new(wd.clone(), keys.clone()).unwrap();
+    let mut wallet = Wallet::new(wd.clone(), keys.clone()).await.unwrap();
     let online = wallet.go_online(go_online_options(false)).await.unwrap();
     fund_and_sync(&mut wallet, &online, "1.0").await;
     create_utxos(&mut wallet, &online, 5).await;
@@ -1663,15 +1676,13 @@ async fn test_restored_wallet_inflates_after_inflation() {
     let password = "test_password_123";
     let backup_bytes = wallet.backup(password).unwrap();
 
-    let mut restored = Wallet::new(
-        WalletData {
-            data_dir: "/tmp/rgb_integration_restored_inflate".to_string(),
-            ..wd
-        },
-        keys.clone(),
+    let mut restored = restore_and_load(
+        &backup_bytes,
+        password,
+        "/tmp/rgb_integration_restored_inflate",
+        &keys,
     )
-    .unwrap();
-    restored.restore_backup(&backup_bytes, password).unwrap();
+    .await;
     assert_eq!(
         states(&restored),
         original,
@@ -1706,7 +1717,7 @@ async fn test_restored_wallet_inflates_after_inflation() {
 #[wasm_bindgen_test]
 async fn test_inflate_end_needs_no_indexer_after_broadcast() {
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Ifa]);
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+    let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let online = wallet.go_online(go_online_options(false)).await.unwrap();
     fund_and_sync(&mut wallet, &online, "1.0").await;
     create_utxos(&mut wallet, &online, 5).await;
@@ -1767,7 +1778,7 @@ async fn test_inflate_end_needs_no_indexer_after_broadcast() {
 #[wasm_bindgen_test]
 async fn test_go_online_checks_outputs_spent_after_backup() {
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia]);
-    let mut wallet = Wallet::new(wd.clone(), keys.clone()).unwrap();
+    let mut wallet = Wallet::new(wd.clone(), keys.clone()).await.unwrap();
     let online = wallet.go_online(go_online_options(false)).await.unwrap();
     fund_and_sync(&mut wallet, &online, "1.0").await;
     create_utxos(&mut wallet, &online, 1).await;
@@ -1787,6 +1798,7 @@ async fn test_go_online_checks_outputs_spent_after_backup() {
     // spend every output after the backup
     let (addr_wd, addr_keys) = test_wallet_data(vec![AssetSchema::Nia]);
     let addr = Wallet::new(addr_wd, addr_keys)
+        .await
         .unwrap()
         .get_address()
         .unwrap();
@@ -1810,15 +1822,13 @@ async fn test_go_online_checks_outputs_spent_after_backup() {
     wallet.drain_to_end(online.clone(), signed).await.unwrap();
     mine_blocks(1).await;
 
-    let mut restored = Wallet::new(
-        WalletData {
-            data_dir: "/tmp/rgb_integration_restored_consistency".to_string(),
-            ..wd
-        },
-        keys.clone(),
+    let mut restored = restore_and_load(
+        &backup_bytes,
+        password,
+        "/tmp/rgb_integration_restored_consistency",
+        &keys,
     )
-    .unwrap();
-    restored.restore_backup(&backup_bytes, password).unwrap();
+    .await;
     for _ in 0..2 {
         let res = restored.go_online(go_online_options(false)).await;
         assert!(
@@ -1835,7 +1845,7 @@ async fn test_go_online_checks_outputs_spent_after_backup() {
 async fn test_go_online_skips_inputs_of_waiting_sends() {
     let transport = transport_endpoint();
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia]);
-    let mut wallet = Wallet::new(wd.clone(), keys.clone()).unwrap();
+    let mut wallet = Wallet::new(wd.clone(), keys.clone()).await.unwrap();
     let online = wallet.go_online(go_online_options(false)).await.unwrap();
     fund_and_sync(&mut wallet, &online, "1.0").await;
     create_utxos(&mut wallet, &online, 2).await;
@@ -1843,7 +1853,7 @@ async fn test_go_online_skips_inputs_of_waiting_sends() {
         .issue_asset_nia("OWN".to_string(), "Own spends".to_string(), 0, vec![1000])
         .unwrap();
     let (rcv_wd, rcv_keys) = test_wallet_data(vec![AssetSchema::Nia]);
-    let mut rcv_wallet = Wallet::new(rcv_wd, rcv_keys).unwrap();
+    let mut rcv_wallet = Wallet::new(rcv_wd, rcv_keys).await.unwrap();
     let rcv_online = rcv_wallet
         .go_online(go_online_options(false))
         .await
@@ -1926,22 +1936,20 @@ async fn test_go_online_skips_inputs_of_waiting_sends() {
     wallet.go_online(go_online_options(false)).await.unwrap();
 
     // the check skips the inputs of a waiting send and does not check its change
-    let mut restored = Wallet::new(
-        WalletData {
-            data_dir: "/tmp/rgb_integration_restored_own_spends".to_string(),
-            ..wd
-        },
-        keys.clone(),
+    let mut restored = restore_and_load(
+        &backup_bytes,
+        password,
+        "/tmp/rgb_integration_restored_own_spends",
+        &keys,
     )
-    .unwrap();
-    restored.restore_backup(&backup_bytes, password).unwrap();
+    .await;
     restored.go_online(go_online_options(false)).await.unwrap();
 }
 
 #[wasm_bindgen_test]
 async fn test_sync_options_keychain_and_lookback() {
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia]);
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+    let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let online = wallet.go_online(go_online_options(true)).await.unwrap();
     let addresses: Vec<String> = (0..5).map(|_| wallet.get_address().unwrap()).collect();
     fund_address(&addresses[0], "0.001").await;

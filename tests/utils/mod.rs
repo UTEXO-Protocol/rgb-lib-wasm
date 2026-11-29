@@ -45,11 +45,31 @@ pub fn go_online_options(skip_consistency_check: bool) -> OnlineOptions {
 /// Load what the wallet saved in IndexedDB as a second wallet, with no flush.
 #[allow(dead_code)]
 pub async fn saved_wallet(wallet: &Wallet) -> (Wallet, Online) {
-    let mut saved = Wallet::restore(wallet.get_wallet_data(), wallet.get_keys())
+    let mut saved = Wallet::new(wallet.get_wallet_data(), wallet.get_keys())
         .await
         .unwrap();
     let online = saved.go_online(go_online_options(true)).await.unwrap();
     (saved, online)
+}
+
+/// Restore a backup into `data_dir` and load it.
+#[allow(dead_code)]
+pub async fn restore_and_load(
+    bytes: &[u8],
+    password: &str,
+    data_dir: &str,
+    keys: &rgb_lib_wasm::wallet::SinglesigKeys,
+) -> Wallet {
+    rgb_lib_wasm::wallet::restore_backup(bytes, password, data_dir)
+        .await
+        .unwrap();
+    Wallet::load(
+        data_dir,
+        &keys.master_fingerprint,
+        keys.mnemonic.as_deref().map(|m| m.to_string()),
+    )
+    .await
+    .unwrap()
 }
 
 #[allow(dead_code)]
@@ -130,27 +150,6 @@ pub async fn mine_blocks(n: u32) -> u64 {
     panic!("esplora mempool did not drain");
 }
 
-/// Submit raw blocks to the node and return its height.
-#[allow(dead_code)]
-pub async fn submit_blocks(blocks: &[&str]) -> u64 {
-    let client = reqwest::Client::new();
-    let mut height = 0;
-    // a request stays under the body limit of the helper
-    for chunk in blocks.chunks(50) {
-        let resp: HeightResponse = client
-            .post(format!("{}/submit-blocks", REGTEST_HELPER_URL))
-            .json(&serde_json::json!({ "blocks": chunk }))
-            .send()
-            .await
-            .expect("submit request failed")
-            .json()
-            .await
-            .expect("submit response parse failed");
-        height = resp.height;
-    }
-    height
-}
-
 pub async fn fund_address(addr: &str, amount: &str) -> String {
     let client = reqwest::Client::new();
     let resp: FundResponse = client
@@ -219,6 +218,47 @@ pub fn run_js(body: &str) -> JsValue {
     js_sys::Function::new_no_args(body)
         .call0(&JsValue::NULL)
         .unwrap()
+}
+
+async fn wallet_db() -> idb::Database {
+    idb::Database::builder("rgb_lib_wallet")
+        .version(1)
+        .add_object_store(idb::ObjectStore::builder("snapshots"))
+        .build()
+        .await
+        .unwrap()
+}
+
+/// Write `value` under `key` in the wallet store of IndexedDB.
+#[allow(dead_code)]
+pub async fn put_raw_value(key: &str, value: &str) {
+    let db = wallet_db().await;
+    let tx = db
+        .transaction(&["snapshots"], idb::TransactionMode::ReadWrite)
+        .unwrap();
+    tx.object_store("snapshots")
+        .unwrap()
+        .put(&value.into(), Some(&key.into()))
+        .unwrap()
+        .await
+        .unwrap();
+    tx.await.unwrap();
+}
+
+/// Read the raw value under `key` in the wallet store of IndexedDB.
+#[allow(dead_code)]
+pub async fn raw_value(key: &str) -> Option<String> {
+    let db = wallet_db().await;
+    let tx = db
+        .transaction(&["snapshots"], idb::TransactionMode::ReadOnly)
+        .unwrap();
+    tx.object_store("snapshots")
+        .unwrap()
+        .get(JsValue::from_str(key))
+        .unwrap()
+        .await
+        .unwrap()
+        .and_then(|value| value.as_string())
 }
 
 /// Return `None` when `fut` is not ready within `ms`.

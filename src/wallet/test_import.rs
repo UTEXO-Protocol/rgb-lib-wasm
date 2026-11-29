@@ -36,7 +36,7 @@ fn zero() -> Balance {
 /// A wallet with no UTXOs, online.
 async fn online_wallet(schemas: Vec<AssetSchema>) -> (Wallet, Online) {
     let (wd, keys) = wallet_data(schemas);
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+    let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let online = wallet.go_online(go_online_options(false)).await.unwrap();
     (wallet, online)
 }
@@ -120,20 +120,18 @@ async fn import_contract_then_receive() {
     // the import is saved: reload with no flush
     let (wd_b, keys_b) = (b.get_wallet_data(), b.get_keys());
     drop(b);
-    let mut b = Wallet::restore(wd_b.clone(), keys_b.clone()).await.unwrap();
+    let mut b = Wallet::new(wd_b.clone(), keys_b.clone()).await.unwrap();
     let b_on = b.go_online(go_online_options(true)).await.unwrap();
     assert_eq!(nia_listed(&b), vec![(asset_id.clone(), zero())]);
 
     let backup = b.backup("import").unwrap();
-    let mut restored = Wallet::new(
-        WalletData {
-            data_dir: format!("/tmp/import-{}", js_sys::Math::random()),
-            ..wd_b
-        },
-        keys_b.clone(),
+    let restored = restore_and_load(
+        &backup,
+        "import",
+        &format!("/tmp/import-{}", js_sys::Math::random()),
+        &keys_b,
     )
-    .unwrap();
-    restored.restore_backup(&backup, "import").unwrap();
+    .await;
     assert_eq!(nia_listed(&restored), vec![(asset_id.clone(), zero())]);
     assert!(
         restored
@@ -291,9 +289,9 @@ async fn import_contract_reject_list() {
 }
 
 /// A wallet that issues with no indexer.
-fn offline_issuer(schemas: Vec<AssetSchema>) -> Wallet {
+async fn offline_issuer(schemas: Vec<AssetSchema>) -> Wallet {
     let (wd, keys) = wallet_data(schemas);
-    let wallet = Wallet::new(wd, keys).unwrap();
+    let wallet = Wallet::new(wd, keys).await.unwrap();
     add_fake_txos(&wallet);
     wallet
 }
@@ -385,9 +383,9 @@ async fn import_contract_success() {
 #[wasm_bindgen_test]
 async fn import_contract_all_schemas() {
     let schemas = vec![AssetSchema::Nia, AssetSchema::Ifa, AssetSchema::Bfa];
-    let a = offline_issuer(schemas.clone());
+    let a = offline_issuer(schemas.clone()).await;
     let (wd, keys) = wallet_data(schemas);
-    let mut b = Wallet::new(wd, keys).unwrap();
+    let mut b = Wallet::new(wd, keys).await.unwrap();
     for schema in AssetSchema::VALUES {
         // an exhaustive match: a new schema does not compile until it is added here
         let asset_id = match schema {
@@ -437,7 +435,7 @@ async fn import_contract_all_schemas() {
 
 #[wasm_bindgen_test]
 async fn import_contract_media_success() {
-    let mut a = offline_issuer(vec![AssetSchema::Nia]);
+    let mut a = offline_issuer(vec![AssetSchema::Nia]).await;
     let digest = set_media(&mut a, b"nia media");
     let x = a
         .issue_asset_nia(s("X"), s("X"), 0, vec![100])
@@ -451,7 +449,7 @@ async fn import_contract_media_success() {
     let x_contract = a.export_contract(x.clone()).unwrap().contract;
     let y_contract = a.export_contract(y.clone()).unwrap().contract;
     let (wd, keys) = wallet_data(vec![AssetSchema::Nia]);
-    let mut b = Wallet::new(wd, keys).unwrap();
+    let mut b = Wallet::new(wd, keys).await.unwrap();
 
     // without its media, the import is refused and no media stays
     for media in [vec![], vec![b"other".to_vec()]] {
@@ -483,7 +481,7 @@ async fn import_contract_media_success() {
 
 #[wasm_bindgen_test]
 async fn import_contract_fail() {
-    let mut a = offline_issuer(vec![AssetSchema::Nia]);
+    let mut a = offline_issuer(vec![AssetSchema::Nia]).await;
     let asset_id = a
         .issue_asset_nia(s("NIA"), s("Nia"), 0, vec![100])
         .unwrap()
@@ -491,7 +489,7 @@ async fn import_contract_fail() {
     let nia = a.export_contract(asset_id.clone()).unwrap().contract;
     let transfer_bytes = include_bytes!("../../tests/fixtures/inspection/send.rgbc");
     let (wd, keys) = wallet_data(vec![AssetSchema::Nia]);
-    let mut b = Wallet::new(wd.clone(), keys).unwrap();
+    let mut b = Wallet::new(wd.clone(), keys).await.unwrap();
     // a refused import changes nothing
     let refused = |w: &mut Wallet, bytes: &[u8]| {
         let before = state(w);
@@ -536,7 +534,7 @@ async fn import_contract_fail() {
     );
 
     let (wd_ifa, keys_ifa) = wallet_data(vec![AssetSchema::Ifa]);
-    let mut c = Wallet::new(wd_ifa, keys_ifa).unwrap();
+    let mut c = Wallet::new(wd_ifa, keys_ifa).await.unwrap();
     assert_eq!(
         refused(&mut c, &nia),
         Error::UnsupportedSchema {
@@ -553,6 +551,7 @@ async fn import_contract_fail() {
         },
         SinglesigKeys::from_keys(&testnet_keys, None),
     )
+    .await
     .unwrap();
     assert!(matches!(
         refused(&mut d, &nia),
@@ -597,7 +596,7 @@ async fn import_contract_ifa_inflated() {
 
 #[wasm_bindgen_test]
 async fn import_contract_persisted() {
-    let mut a = offline_issuer(vec![AssetSchema::Nia]);
+    let mut a = offline_issuer(vec![AssetSchema::Nia]).await;
     let digest = set_media(&mut a, b"nia media");
     let asset_id = a
         .issue_asset_nia(s("NIA"), s("Nia"), 0, vec![100])
@@ -605,13 +604,13 @@ async fn import_contract_persisted() {
         .asset_id;
     let exported = a.export_contract(asset_id.clone()).unwrap();
     let (wd, keys) = wallet_data(vec![AssetSchema::Nia]);
-    let mut b = Wallet::new(wd.clone(), keys.clone()).unwrap();
+    let mut b = Wallet::new(wd.clone(), keys.clone()).await.unwrap();
     b.import_contract(&exported.contract, exported.media)
         .unwrap();
     b.flush().await.unwrap();
     drop(b);
 
-    let b = Wallet::restore(wd, keys).await.unwrap();
+    let b = Wallet::new(wd, keys).await.unwrap();
     assert_same_metadata(&a, &b, &asset_id);
     assert_eq!(media_digests(&b, &asset_id), HashSet::from([digest]));
     assert_eq!(
@@ -622,19 +621,19 @@ async fn import_contract_persisted() {
 
 #[wasm_bindgen_test]
 async fn import_contract_after_failed_save() {
-    let a = offline_issuer(vec![AssetSchema::Nia]);
+    let a = offline_issuer(vec![AssetSchema::Nia]).await;
     let asset_id = a
         .issue_asset_nia(s("NIA"), s("Nia"), 0, vec![100])
         .unwrap()
         .asset_id;
     let exported = a.export_contract(asset_id.clone()).unwrap();
     let (wd, keys) = wallet_data(vec![AssetSchema::Nia]);
-    let mut b = Wallet::new(wd.clone(), keys.clone()).unwrap();
+    let mut b = Wallet::new(wd.clone(), keys.clone()).await.unwrap();
     b.flush().await.unwrap();
     let key = b.idb_key();
     let mut own = load_snapshot(&key).await.unwrap().unwrap();
     // another wallet saves, so IndexedDB refuses the writes of b
-    Wallet::restore(wd.clone(), keys.clone())
+    Wallet::new(wd.clone(), keys.clone())
         .await
         .unwrap()
         .flush()
@@ -658,6 +657,6 @@ async fn import_contract_after_failed_save() {
     assert_eq!(b.last_save_error(), None);
     drop(b);
 
-    let b = Wallet::restore(wd, keys).await.unwrap();
+    let b = Wallet::new(wd, keys).await.unwrap();
     assert_same_metadata(&a, &b, &asset_id);
 }

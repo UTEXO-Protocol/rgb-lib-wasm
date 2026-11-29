@@ -387,7 +387,7 @@ async fn bfa_mint_settles_and_is_spendable() {
     ));
     // an import of the mint needs an EVM RPC URL and a confirmed lock, checked before the witnesses
     let (d1_wd, d1_keys) = wallet_data(vec![AssetSchema::Bfa]);
-    let mut d1 = Wallet::new(d1_wd, d1_keys).unwrap();
+    let mut d1 = Wallet::new(d1_wd, d1_keys).await.unwrap();
     let d1_online = d1.go_online(go_online_options(false)).await.unwrap();
     assert!(matches!(
         d1.save_new_asset(d1_online.clone(), &bytes, &txid).await,
@@ -398,7 +398,7 @@ async fn bfa_mint_settles_and_is_spendable() {
         Err(Error::NoEvmRpcUrl { chain_id: CHAIN_ID })
     ));
     let (d2_wd, d2_keys) = wallet_data(vec![AssetSchema::Bfa]);
-    let mut d2 = Wallet::new(d2_wd, d2_keys).unwrap();
+    let mut d2 = Wallet::new(d2_wd, d2_keys).await.unwrap();
     let d2_online = d2
         .go_online(OnlineOptions {
             evm_chains: evm_chains(2, 1_000_000),
@@ -578,8 +578,13 @@ async fn bfa_mint_settles_and_is_spendable() {
         vec![received.clone()]
     );
     let backup = b.backup("password").unwrap();
-    let mut restored = Wallet::new(wd, keys).unwrap();
-    restored.restore_backup(&backup, "password").unwrap();
+    let restored = restore_and_load(
+        &backup,
+        "password",
+        &format!("{}-restored", wd.data_dir),
+        &keys,
+    )
+    .await;
     assert_eq!(
         restored
             .get_received_mint(receive.recipient_id.clone())
@@ -640,7 +645,7 @@ async fn bfa_mint_settles_and_is_spendable() {
     );
 
     // after a reload, settlement validates again: with no EVM RPC URL it reports the error and waits
-    let mut b = Wallet::restore(b.get_wallet_data(), b.get_keys())
+    let mut b = Wallet::new(b.get_wallet_data(), b.get_keys())
         .await
         .unwrap();
     let no_evm = b.go_online(go_online_options(false)).await.unwrap();
@@ -1427,7 +1432,7 @@ async fn bfa_mint_lock_before_block() {
         transfer_status(&mut a, &receive.recipient_id),
         TransferStatus::Failed
     );
-    let mut copy = Wallet::restore(a.get_wallet_data(), a.get_keys())
+    let mut copy = Wallet::new(a.get_wallet_data(), a.get_keys())
         .await
         .unwrap();
     assert_eq!(
@@ -1890,7 +1895,7 @@ async fn bfa_mint_never_failed_by_clock() {
             .len()
             == 1
     );
-    let copy = Wallet::restore(b.get_wallet_data(), b.get_keys())
+    let copy = Wallet::new(b.get_wallet_data(), b.get_keys())
         .await
         .unwrap();
     assert!(
@@ -2090,7 +2095,7 @@ async fn bfa_mint_retry_looks_up_lock() {
     );
     assert_eq!(validations(), v0 + 1);
     assert!(
-        Wallet::restore(b.get_wallet_data(), b.get_keys())
+        Wallet::new(b.get_wallet_data(), b.get_keys())
             .await
             .unwrap()
             .pending_mint_locks
@@ -2342,7 +2347,7 @@ async fn bfa_mint_tx_inputs_spent() {
     // a confirmed spend fails it, also after a reload that validates the consignment again
     mine_blocks(1).await;
     wait_for_esplora_sync().await;
-    let mut b = Wallet::restore(b.get_wallet_data(), b.get_keys())
+    let mut b = Wallet::new(b.get_wallet_data(), b.get_keys())
         .await
         .unwrap();
     let b_online = b

@@ -332,7 +332,7 @@ async fn dropped_color_psbt_and_consume_keeps_the_saved_stock() {
     let consumed = state(&a);
     assert_ne!(consumed["stock"], before["stock"]);
     a.flush().await.unwrap();
-    let a2 = Wallet::restore(a.get_wallet_data(), a.get_keys())
+    let a2 = Wallet::new(a.get_wallet_data(), a.get_keys())
         .await
         .unwrap();
     assert_eq!(state(&a2)["stock"], consumed["stock"]);
@@ -351,7 +351,7 @@ async fn color_psbt_and_consume_restores_the_stock_when_its_save_fails() {
     let before = state(&a);
     let allocations_before = allocations(&mut a).await;
     // another wallet saves, so IndexedDB refuses the writes of `a`
-    Wallet::restore(a.get_wallet_data(), a.get_keys())
+    Wallet::new(a.get_wallet_data(), a.get_keys())
         .await
         .unwrap()
         .flush()
@@ -372,7 +372,7 @@ async fn color_psbt_and_consume_restores_the_stock_when_its_save_fails() {
         .await
         .unwrap();
     a.flush().await.unwrap();
-    let mut a2 = Wallet::restore(a.get_wallet_data(), a.get_keys())
+    let mut a2 = Wallet::new(a.get_wallet_data(), a.get_keys())
         .await
         .unwrap();
     assert_eq!(allocations(&mut a2).await, allocations_before);
@@ -491,7 +491,7 @@ async fn donation_send_end_reports_a_failed_save() {
     let rid = invoice(&mut r, &r_on, Assignment::Fungible(50), &[PROXY_URL]).await;
     let (signed, _) = begin(&mut a, &a_on, &asset_id, &rid, 50, PROXY_URL, true).await;
     // another wallet saves, so IndexedDB refuses the writes of `a`
-    Wallet::restore(a.get_wallet_data(), a.get_keys())
+    Wallet::new(a.get_wallet_data(), a.get_keys())
         .await
         .unwrap()
         .flush()
@@ -861,7 +861,7 @@ async fn receive_settles_after_reload() {
             .is_none()
     );
 
-    let mut r = Wallet::restore(r.get_wallet_data(), r.get_keys())
+    let mut r = Wallet::new(r.get_wallet_data(), r.get_keys())
         .await
         .unwrap();
     let r_on = r.go_online(go_online_options(false)).await.unwrap();
@@ -1279,7 +1279,7 @@ async fn extra_allocations_share_one_builder() {
 
 /// A funded wallet with no UTXOs.
 async fn noutxo_wallet((wd, keys): (WalletData, SinglesigKeys)) -> (Wallet, Online) {
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+    let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let online = wallet.go_online(go_online_options(false)).await.unwrap();
     fund_and_sync(&mut wallet, &online, "1.0").await;
     (wallet, online)
@@ -1632,7 +1632,7 @@ async fn spv_proofs() {
     assert_eq!(res.err(), Some(Error::Aborted));
     assert_eq!(state(&a), before);
     a.flush().await.unwrap();
-    let mut a2 = Wallet::restore(a.get_wallet_data(), a.get_keys())
+    let mut a2 = Wallet::new(a.get_wallet_data(), a.get_keys())
         .await
         .unwrap();
     assert_eq!(allocations(&mut a2).await, allocations_before);
@@ -1952,7 +1952,7 @@ async fn send_and_refresh_are_atomic() {
     // after a reload the history witness has an SPV proof, and the retry completes with the
     // posted consignment
     refuse_tx_lookups(&[]);
-    let mut a = Wallet::restore(a.get_wallet_data(), a.get_keys())
+    let mut a = Wallet::new(a.get_wallet_data(), a.get_keys())
         .await
         .unwrap();
     let a_on = a.go_online(go_online_options(false)).await.unwrap();
@@ -1986,7 +1986,7 @@ async fn send_end_save_failure_is_not_saved_again() {
         a.send_end(a_on.clone(), signed).await,
         Err(Error::Persistence { .. })
     ));
-    let saved = Wallet::restore(a.get_wallet_data(), a.get_keys())
+    let saved = Wallet::new(a.get_wallet_data(), a.get_keys())
         .await
         .unwrap();
     assert_eq!(sent(&saved, &txid).status, TransferStatus::Initiated);

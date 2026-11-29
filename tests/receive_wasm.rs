@@ -51,7 +51,7 @@ async fn create_utxos(wallet: &mut Wallet, online: &Online, num: u8) {
 
 async fn new_wallet() -> (Wallet, Online) {
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia]);
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+    let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let online = wallet.go_online(go_online_options(false)).await.unwrap();
     (wallet, online)
 }
