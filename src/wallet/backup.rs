@@ -299,11 +299,12 @@ use std::rc::Rc;
 
 use bdk_wallet::bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
 
+use super::backup_store::BackupStoreInfo;
 use super::backup_store::{
     BACKUP_NAMESPACE, BackupTarget, KvStore, backup_key, check_new_version, decode_backup_blob,
     encode_backup_blob, store_label,
 };
-use super::vss::{VssBackupConfig, VssBackupInfo, VssStore};
+use super::vss::{VssBackupConfig, VssStore};
 
 impl super::Wallet {
     fn set_backup_target(&mut self, store: Box<dyn KvStore>, id: String, key: SecretKey) {
@@ -338,7 +339,7 @@ impl super::Wallet {
     }
 
     /// Disable the backup store.
-    pub fn disable_vss_backup(&mut self) {
+    pub fn disable_backup_store(&mut self) {
         self.backup_store = None;
     }
 
@@ -357,7 +358,7 @@ impl super::Wallet {
 
     /// Upload an encrypted backup to the configured backup store. Return the store version.
     /// A write over a version that this wallet did not see fails with a conflict.
-    pub async fn vss_backup(&self) -> Result<i64, Error> {
+    pub async fn backup_to_store(&self) -> Result<i64, Error> {
         let target = self.backup_target()?;
         let _guard = target.lock.lock().await;
 
@@ -407,20 +408,20 @@ impl super::Wallet {
     }
 
     /// Upload a backup if the wallet has no backup record or has changes not yet backed up. Call after
-    /// `configure_vss_backup` so enabling backups never leaves an empty store.
+    /// `configure_vss_backup` or `configure_backup_store`, so the store is not left empty.
     /// Returns the new server version, or `None` when no upload was needed.
     pub async fn ensure_initial_backup(&self) -> Result<Option<i64>, Error> {
         self.backup_target()?;
         if self.database.get_backup_info()?.is_some() && !self.backup_info()? {
             return Ok(None);
         }
-        self.vss_backup().await.map(Some)
+        self.backup_to_store().await.map(Some)
     }
 
     /// Download and restore wallet state from the configured backup store.
     /// A restore that fails changes nothing. When only the save fails, the restored state stays in memory and the call returns a persistence error.
     /// A backup of another network gives [`Error::BackupNetworkMismatch`].
-    pub async fn vss_restore_backup(&mut self) -> Result<(), Error> {
+    pub async fn restore_from_store(&mut self) -> Result<(), Error> {
         let target = self.backup_target()?;
         let _guard = target.lock.lock().await;
 
@@ -445,7 +446,7 @@ impl super::Wallet {
     }
 
     /// Query the backup status of the configured backup store.
-    pub async fn vss_backup_info(&self) -> Result<VssBackupInfo, Error> {
+    pub async fn backup_store_info(&self) -> Result<BackupStoreInfo, Error> {
         let target = self.backup_target()?;
         let _guard = target.lock.lock().await;
         let key = self.store_key();
@@ -456,7 +457,7 @@ impl super::Wallet {
             .map(|r| r.version);
         let backup_required = self.backup_info()?;
 
-        Ok(VssBackupInfo {
+        Ok(BackupStoreInfo {
             backup_exists: server_version.is_some(),
             server_version,
             backup_required,
@@ -488,7 +489,7 @@ impl super::Wallet {
             received_signed_txs: self.received_signed_txs.clone(),
             received_mints: self.received_mints.clone(),
             pending_mint_locks: self.pending_mint_locks.clone(),
-            media: self.media.clone(),
+            media: self.media.borrow().clone(),
             manifest: super::WalletManifest::new(&self.wallet_data, &self.keys),
         };
 
@@ -777,7 +778,7 @@ mod tests {
             txid.to_string(),
             TransferArtifacts {
                 signed_tx: Some(vec![1]),
-                consignment_bytes: crate::HashMap::from([(asset_id.to_string(), bytes)]),
+                consignment_bytes: crate::HashMap::from([(asset_id.to_string(), bytes)]).into(),
                 ..Default::default()
             },
         );
@@ -1062,7 +1063,7 @@ mod tests {
     // the data of the proxy v1 flow.
     #[test]
     fn vss_restore_payload_keeps_transfer_artifacts() {
-        // vss_restore_backup uses restore_payload, so this covers the VSS path.
+        // restore_from_store uses restore_payload, so this covers the VSS path.
         use crate::BTreeSet;
         use crate::keys::generate_keys;
         use crate::utils::MemStock;
@@ -1107,7 +1108,7 @@ mod tests {
         sender
             .pending_mint_locks
             .insert(s!("recipient"), pml.clone());
-        sender.media.insert(s!("digest"), vec![7, 8]);
+        sender.media.borrow_mut().insert(s!("digest"), vec![7, 8]);
         let payload_json = sender.serialize_backup_payload().unwrap();
 
         let mut restored = make_test_wallet_with_keys(keys.clone());
@@ -1140,7 +1141,7 @@ mod tests {
                 Some(&vec![4, 5, 6])
             );
             assert_eq!(restored.pending_mint_locks.get("recipient"), Some(&pml));
-            assert_eq!(restored.media.get("digest"), Some(&vec![7, 8]));
+            assert_eq!(restored.media.borrow().get("digest"), Some(&vec![7, 8]));
         }
     }
 
@@ -1371,19 +1372,19 @@ mod tests {
 
         let keys = crate::keys::generate_keys(Regtest, crate::WitnessVersion::Taproot);
         let store = MemKvStore::default();
-        let mut r = wallet_on(&keys, Regtest, &store);
-        r.media.insert(s!("regtest"), vec![1]);
+        let r = wallet_on(&keys, Regtest, &store);
+        r.media.borrow_mut().insert(s!("regtest"), vec![1]);
         r.update_backup_info(false).unwrap();
-        block_on(r.vss_backup()).unwrap();
+        block_on(r.backup_to_store()).unwrap();
 
         let mut s = wallet_on(&keys, Signet, &store);
-        assert!(!block_on(s.vss_backup_info()).unwrap().backup_exists);
+        assert!(!block_on(s.backup_store_info()).unwrap().backup_exists);
         assert!(matches!(
-            block_on(s.vss_restore_backup()),
+            block_on(s.restore_from_store()),
             Err(Error::VssBackupNotFound)
         ));
-        s.media.insert(s!("signet"), vec![2]);
-        block_on(s.vss_backup()).unwrap();
+        s.media.borrow_mut().insert(s!("signet"), vec![2]);
+        block_on(s.backup_to_store()).unwrap();
 
         let fp = &keys.master_fingerprint;
         assert_eq!(
@@ -1398,10 +1399,10 @@ mod tests {
             (Signet, "signet", "regtest"),
         ] {
             let mut w = wallet_on(&keys, network, &store);
-            block_on(w.vss_restore_backup()).unwrap();
+            block_on(w.restore_from_store()).unwrap();
             assert!(!w.backup_info().unwrap(), "{network}");
-            assert!(w.media.contains_key(own), "{network}");
-            assert!(!w.media.contains_key(other), "{network}");
+            assert!(w.media.borrow().contains_key(own), "{network}");
+            assert!(!w.media.borrow().contains_key(other), "{network}");
         }
     }
 
@@ -1413,9 +1414,9 @@ mod tests {
 
         let keys = crate::keys::generate_keys(Regtest, crate::WitnessVersion::Taproot);
         let store = MemKvStore::default();
-        block_on(wallet_on(&keys, Regtest, &store).vss_backup()).unwrap();
+        block_on(wallet_on(&keys, Regtest, &store).backup_to_store()).unwrap();
         let mut s = wallet_on(&keys, Signet, &store);
-        block_on(s.vss_backup()).unwrap();
+        block_on(s.backup_to_store()).unwrap();
         {
             let fp = &keys.master_fingerprint;
             let mut data = store.0.borrow_mut();
@@ -1429,7 +1430,7 @@ mod tests {
         let before = s.serialize_backup_payload().unwrap();
         let versions = s.backup_versions.borrow().clone();
 
-        let err = block_on(s.vss_restore_backup()).unwrap_err();
+        let err = block_on(s.restore_from_store()).unwrap_err();
 
         assert!(
             matches!(
@@ -1462,7 +1463,7 @@ mod tests {
         );
         let store = MemKvStore::default();
         let w = wallet_on(&keys, crate::BitcoinNetwork::Regtest, &store);
-        block_on(w.vss_backup()).unwrap();
+        block_on(w.backup_to_store()).unwrap();
         let done = w.database.get_backup_info().unwrap().unwrap();
         for stored in store.0.borrow_mut().values_mut() {
             stored.version += 1;
@@ -1476,7 +1477,7 @@ mod tests {
         use crate::api::evm::tests::block_on;
 
         let (w, done) = wallet_after_upload();
-        assert!(block_on(w.vss_backup()).is_err());
+        assert!(block_on(w.backup_to_store()).is_err());
         assert_eq!(w.database.get_backup_info().unwrap().unwrap(), done);
         assert!(!w.backup_info().unwrap());
     }
@@ -1488,7 +1489,7 @@ mod tests {
 
         let (w, done) = wallet_after_upload();
         w.update_backup_info(false).unwrap();
-        assert!(block_on(w.vss_backup()).is_err());
+        assert!(block_on(w.backup_to_store()).is_err());
         assert!(w.backup_info().unwrap());
         assert_eq!(
             w.database
@@ -1530,10 +1531,10 @@ mod tests {
 
         // VSS, after a good upload
         let w = wallet_on(&keys, regtest, &MemKvStore::default());
-        block_on(w.vss_backup()).unwrap();
+        block_on(w.backup_to_store()).unwrap();
         let done = w.database.get_backup_info().unwrap();
         *w.rgb_stock.borrow_mut() = None;
-        assert!(block_on(w.vss_backup()).is_err());
+        assert!(block_on(w.backup_to_store()).is_err());
         assert_eq!(w.database.get_backup_info().unwrap(), done);
         assert!(!w.backup_info().unwrap());
     }

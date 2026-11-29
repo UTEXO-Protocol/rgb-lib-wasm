@@ -316,6 +316,16 @@ async fn save_new_asset_reads_arguments() {
         .await
         .unwrap_err());
     assert!(e.starts_with("Invalid Online object:"), "{e}");
+    let online = serde_wasm_bindgen::to_value(&rgb_lib_wasm::wallet::Online {
+        id: 1,
+        indexer_url: "http://127.0.0.1:1".to_string(),
+    })
+    .unwrap();
+    let e = err(wallet
+        .save_new_asset(online, &[0u8; 4], &txid)
+        .await
+        .unwrap_err());
+    assert_eq!(e, rgb_lib_wasm::Error::InvalidConsignment.to_string());
 }
 
 #[wasm_bindgen_test]

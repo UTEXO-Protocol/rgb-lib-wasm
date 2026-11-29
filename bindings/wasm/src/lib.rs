@@ -7,10 +7,10 @@ use std::collections::HashMap;
 use std::panic;
 use wasm_bindgen::prelude::*;
 
-use rgb_lib_wasm::Wallet;
 use rgb_lib_wasm::wallet::{
     Online, OnlineOptions, Recipient, RefreshFilter, SinglesigKeys, SyncOptions, WalletData,
 };
+use rgb_lib_wasm::{FileContent, RgbTransfer, Wallet};
 
 /// Serialize to JsValue using BigInt for u64/i64 values that exceed Number.MAX_SAFE_INTEGER.
 fn to_js<T: Serialize>(val: &T) -> Result<JsValue, JsValue> {
@@ -1172,9 +1172,11 @@ impl WasmWallet {
     ) -> Result<(), JsValue> {
         let online: Online = serde_wasm_bindgen::from_value(online_js)
             .map_err(|e| JsValue::from_str(&format!("Invalid Online object: {e}")))?;
+        let consignment = RgbTransfer::load(consignment_bytes)
+            .map_err(|_| JsValue::from_str(&rgb_lib_wasm::Error::InvalidConsignment.to_string()))?;
         let wallet = self.inner.borrow();
         wallet
-            .save_new_asset(online, consignment_bytes, txid)
+            .save_new_asset(online, consignment, txid.to_string())
             .await
             .map_err(|e| JsValue::from_str(&e.to_string()))
     }
@@ -1694,7 +1696,7 @@ impl WasmWallet {
     /// Disable the configured backup store (VSS or the app's).
     #[wasm_bindgen(js_name = "disableVssBackup")]
     pub fn disable_vss_backup(&self) {
-        self.inner.borrow_mut().disable_vss_backup();
+        self.inner.borrow_mut().disable_backup_store();
     }
 
     /// Upload an encrypted backup to the configured backup store (VSS or the app's).
@@ -1703,7 +1705,7 @@ impl WasmWallet {
     pub async fn vss_backup(&self) -> Result<JsValue, JsValue> {
         let wallet = self.inner.borrow();
         let version = wallet
-            .vss_backup()
+            .backup_to_store()
             .await
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         Ok(JsValue::from_f64(version as f64))
@@ -1726,7 +1728,7 @@ impl WasmWallet {
     pub async fn vss_restore_backup(&self) -> Result<(), JsValue> {
         self.inner
             .borrow_mut()
-            .vss_restore_backup()
+            .restore_from_store()
             .await
             .map_err(|e| JsValue::from_str(&e.to_string()))
     }
@@ -1737,7 +1739,7 @@ impl WasmWallet {
     pub async fn vss_backup_info(&self) -> Result<JsValue, JsValue> {
         let wallet = self.inner.borrow();
         let info = wallet
-            .vss_backup_info()
+            .backup_store_info()
             .await
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         to_js(&info)

@@ -15,6 +15,19 @@ use super::vss::{
 };
 use crate::{BitcoinNetwork, Error};
 
+/// Info returned by `backup_store_info()`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupStoreInfo {
+    /// Whether the store holds a backup
+    pub backup_exists: bool,
+    /// Version of the stored backup
+    pub server_version: Option<i64>,
+    /// Whether the wallet has changes not yet backed up
+    pub backup_required: bool,
+    /// Error of the most recent failed backup upload, cleared on success
+    pub last_backup_error: Option<String>,
+}
+
 /// Namespace of the wallet backup.
 pub const BACKUP_NAMESPACE: &str = "backup";
 /// Maximum size, in bytes, of a backup blob.

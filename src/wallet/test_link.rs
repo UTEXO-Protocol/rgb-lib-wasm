@@ -3,6 +3,7 @@ use wasm_bindgen_test::*;
 use super::test_bfa::utils::*;
 use super::test_bfa::*;
 use super::test_burn::*;
+use super::test_send::consignment;
 use crate::database::enums::RecipientTypeFull;
 use crate::no_wallet::recipient_id_from_script_buf;
 use crate::wallet::offline::MOCK_IFA_LINK_RIGHT;
@@ -61,11 +62,6 @@ fn receive_assignments(wallet: &Wallet, asset_id: &str, kind: TransferKind) -> V
         .find(|t| t.kind == kind)
         .unwrap()
         .assignments
-}
-
-fn consignment(wallet: &Wallet, asset_id: &str, txid: &str) -> RgbTransfer {
-    let bytes = &wallet.transfer_artifacts[txid].consignment_bytes[asset_id];
-    RgbTransfer::load(&bytes[..]).unwrap()
 }
 
 async fn link_recipient(receiver: &mut Wallet, receiver_online: &Online) -> Recipient {

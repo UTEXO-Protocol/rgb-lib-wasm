@@ -440,16 +440,6 @@ impl VssBackupConfig {
     }
 }
 
-/// Info returned by vss_backup_info().
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VssBackupInfo {
-    pub backup_exists: bool,
-    pub server_version: Option<i64>,
-    pub backup_required: bool,
-    /// Error of the most recent failed backup upload, cleared on success
-    pub last_backup_error: Option<String>,
-}
-
 /// The VSS adapter of [`KvStore`]. It stores `namespace/key` in one VSS store.
 pub struct VssStore {
     client: WasmVssClient,

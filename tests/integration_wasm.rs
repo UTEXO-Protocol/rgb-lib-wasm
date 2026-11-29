@@ -1392,20 +1392,20 @@ async fn test_full_wallet_flow() {
 
     // Check info before backup
     wallet.get_address().unwrap();
-    let info_before = wallet.vss_backup_info().await.unwrap();
+    let info_before = wallet.backup_store_info().await.unwrap();
     assert!(!info_before.backup_exists, "No backup should exist yet");
     assert!(info_before.backup_required, "Backup should be required");
 
     // Upload backup
-    let version = wallet.vss_backup().await.unwrap();
+    let version = wallet.backup_to_store().await.unwrap();
     assert!(version > 0, "Backup version should be positive");
-    // vss_backup saves its time
+    // backup_to_store saves its time
     let (saved, _) = saved_wallet(&wallet).await;
     assert!(!saved.backup_info().unwrap());
     drop(saved);
 
     // Check info after backup
-    let info_after = wallet.vss_backup_info().await.unwrap();
+    let info_after = wallet.backup_store_info().await.unwrap();
     assert!(info_after.backup_exists, "Backup should exist after upload");
     assert!(info_after.server_version.is_some());
 
@@ -1442,7 +1442,7 @@ async fn test_full_wallet_flow() {
     )
     .call0(&wasm_bindgen::JsValue::NULL)
     .unwrap();
-    vss_restored.vss_restore_backup().await.unwrap();
+    vss_restored.restore_from_store().await.unwrap();
     let persist_calls = js_sys::Reflect::get(&js_sys::global(), &"__persistCalls".into())
         .unwrap()
         .as_f64()
@@ -1452,7 +1452,7 @@ async fn test_full_wallet_flow() {
         .unwrap();
     assert_eq!(
         persist_calls, 1.0,
-        "vss_restore_backup should request persistent storage"
+        "restore_from_store should request persistent storage"
     );
 
     assert!(
@@ -1472,7 +1472,7 @@ async fn test_full_wallet_flow() {
         wrong_key,
     );
     wallet.configure_vss_backup(&wrong_config);
-    let wrong_restore = wallet.vss_restore_backup().await;
+    let wrong_restore = wallet.restore_from_store().await;
     assert!(
         wrong_restore.is_err(),
         "Wrong signing key should fail decryption"
@@ -1502,7 +1502,7 @@ async fn test_full_wallet_flow() {
         "ensure_initial_backup must no-op right after a backup"
     );
 
-    // A failed upload is recorded and surfaces in vss_backup_info; the next
+    // A failed upload is recorded and surfaces in backup_store_info; the next
     // successful one clears it.
     let dead_config = VssBackupConfig::new(
         "http://127.0.0.1:9/vss".to_string(),
@@ -1510,26 +1510,26 @@ async fn test_full_wallet_flow() {
         signing_key,
     );
     wallet.configure_vss_backup(&dead_config);
-    assert!(wallet.vss_backup().await.is_err());
+    assert!(wallet.backup_to_store().await.is_err());
     // a failed upload saves its backup times
     let (saved, _) = saved_wallet(&wallet).await;
     assert_eq!(saved.backup_info(), wallet.backup_info());
     drop(saved);
     wallet.configure_vss_backup(&vss_config);
-    let info_err = wallet.vss_backup_info().await.unwrap();
+    let info_err = wallet.backup_store_info().await.unwrap();
     assert!(
         info_err.last_backup_error.is_some(),
-        "failed upload must be visible in vss_backup_info"
+        "failed upload must be visible in backup_store_info"
     );
-    let _ = wallet.vss_backup().await.unwrap();
-    let info_ok = wallet.vss_backup_info().await.unwrap();
+    let _ = wallet.backup_to_store().await.unwrap();
+    let info_ok = wallet.backup_store_info().await.unwrap();
     assert!(
         info_ok.last_backup_error.is_none(),
         "successful upload must clear the recorded error"
     );
 
-    // disable_vss_backup: verify it doesn't crash
-    wallet.disable_vss_backup();
+    // disable_backup_store: verify it doesn't crash
+    wallet.disable_backup_store();
 
     // Receive API tests (after send, since blind_receive locks NIA UTXO)
     let blind_exp = default_rcv_expiration();

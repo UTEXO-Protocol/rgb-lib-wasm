@@ -390,11 +390,13 @@ async fn bfa_mint_settles_and_is_spendable() {
     let mut d1 = Wallet::new(d1_wd, d1_keys).await.unwrap();
     let d1_online = d1.go_online(go_online_options(false)).await.unwrap();
     assert!(matches!(
-        d1.save_new_asset(d1_online.clone(), &bytes, &txid).await,
+        d1.save_new_asset(d1_online.clone(), consignment.clone(), txid.clone())
+            .await,
         Err(Error::NoEvmRpcUrl { chain_id: CHAIN_ID })
     ));
     assert!(matches!(
-        d1.save_new_asset(d1_online, &bytes, &"00".repeat(32)).await,
+        d1.save_new_asset(d1_online, consignment.clone(), "00".repeat(32))
+            .await,
         Err(Error::NoEvmRpcUrl { chain_id: CHAIN_ID })
     ));
     let (d2_wd, d2_keys) = wallet_data(vec![AssetSchema::Bfa]);
@@ -478,13 +480,15 @@ async fn bfa_mint_settles_and_is_spendable() {
             matches!(result, Err(Error::MintLockNotFound { ref opid }) if *opid == res.details.opid),
             "{result:?}"
         );
-        let result = d2.save_new_asset(d2_online.clone(), &bytes, &txid).await;
+        let result = d2
+            .save_new_asset(d2_online.clone(), consignment.clone(), txid.clone())
+            .await;
         assert!(
             matches!(result, Err(Error::MintLockNotFound { ref opid }) if *opid == res.details.opid),
             "{result:?}"
         );
         let result = d2
-            .save_new_asset(d2_online.clone(), &bytes, &"00".repeat(32))
+            .save_new_asset(d2_online.clone(), consignment.clone(), "00".repeat(32))
             .await;
         assert!(
             matches!(result, Err(Error::MintLockNotFound { ref opid }) if *opid == res.details.opid),
@@ -526,14 +530,18 @@ async fn bfa_mint_settles_and_is_spendable() {
         "eth_chainId",
         &format!("return {{ ...res, result: '0x{:x}' }}", CHAIN_ID + 1),
     );
-    let result = d2.save_new_asset(d2_online.clone(), &bytes, &txid).await;
+    let result = d2
+        .save_new_asset(d2_online.clone(), consignment.clone(), txid.clone())
+        .await;
     clear_rpc_hooks();
     assert!(
         matches!(result, Err(Error::EvmChainIdMismatch { expected: CHAIN_ID, actual }) if actual == CHAIN_ID + 1),
         "{result:?}"
     );
     assert!(d2.rgb_contract_ids().unwrap().is_empty());
-    d2.save_new_asset(d2_online, &bytes, &txid).await.unwrap();
+    d2.save_new_asset(d2_online, consignment, txid.clone())
+        .await
+        .unwrap();
     let listed = d2.list_assets(vec![AssetSchema::Bfa]).unwrap().bfa.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].asset_id, asset_id);
@@ -547,7 +555,10 @@ async fn bfa_mint_settles_and_is_spendable() {
     );
 
     // only an online check can accept a consignment that holds a mint
-    let bytes = &a.transfer_artifacts[&minted.txid].consignment_bytes[&asset_id];
+    let bytes = &a.transfer_artifacts[&minted.txid]
+        .consignment_bytes
+        .borrow()[&asset_id]
+        .clone();
     let validated =
         validate_consignment_offchain(bytes, &minted.txid, BitcoinNetwork::Regtest).unwrap();
     assert!(!validated.valid);
@@ -1993,7 +2004,7 @@ async fn bfa_mint_is_atomic() {
     .await
     .unwrap();
     let old = ("11".repeat(32), b"old".to_vec());
-    b.media.insert(old.0.clone(), old.1.clone());
+    b.media.borrow_mut().insert(old.0.clone(), old.1.clone());
     serve_media("media");
     // a failed refresh forgets the mint it checked and the media it stored
     assert_no_partial_change(&mut b, "refresh", 0, async |w| {
@@ -2005,14 +2016,14 @@ async fn bfa_mint_is_atomic() {
             .unwrap()
             .is_empty()
     );
-    assert_eq!(b.media, HashMap::from([old.clone()]));
+    assert_eq!(*b.media.borrow(), HashMap::from([old.clone()]));
     b.refresh(b_online.clone(), None, vec![], false)
         .await
         .unwrap();
     clear_rpc_hooks();
     assert!(b.get_received_mint(rcv.recipient_id.clone()).unwrap().len() == 1);
     let stored = (hex::encode(sha256_digest(b"media")), b"media".to_vec());
-    assert_eq!(b.media, HashMap::from([old, stored]));
+    assert_eq!(*b.media.borrow(), HashMap::from([old, stored]));
     lock_mint(&bridge, &res, MINT_AMOUNT).await;
     // the supply is read before the broadcast
     spy_rpc();
@@ -2244,7 +2255,7 @@ async fn bfa_mint_media_mismatch_not_imported() {
             .len(),
         1
     );
-    b.media.clear();
+    b.media.get_mut().clear();
     let (rcv, res) = mint(&mut b).await;
     lock_mint(&bridge, &checked_res, MINT_AMOUNT).await;
     lock_mint(&bridge, &res, MINT_AMOUNT).await;
@@ -2704,7 +2715,7 @@ async fn bfa_mint_posts_stored_media() {
     clear_rpc_hooks();
     settle_both(&mut a, &a_online, &mut b, &b_online).await;
     let digest = hex::encode(sha256_digest(b"media"));
-    assert_eq!(b.media.get(&digest), Some(&b"media".to_vec()));
+    assert_eq!(b.media.borrow().get(&digest), Some(&b"media".to_vec()));
     assert_eq!(mint_rights(&mut b, &asset_id).await, 2);
 
     // no hook: c gets the media that b posted
@@ -2719,7 +2730,7 @@ async fn bfa_mint_posts_stored_media() {
         MINT_AMOUNT,
     )
     .await;
-    assert_eq!(c.media.get(&digest), Some(&b"media".to_vec()));
+    assert_eq!(c.media.borrow().get(&digest), Some(&b"media".to_vec()));
     assert_eq!(c.list_asset_media(asset_id.clone()).unwrap().len(), 1);
 }
 

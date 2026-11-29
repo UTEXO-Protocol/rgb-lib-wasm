@@ -1371,7 +1371,7 @@ pub struct Wallet {
     /// Received mints, as checked. Key: receive dir of the transfer
     pub(crate) received_mints: HashMap<String, ReceivedMint>,
     /// Media bytes keyed by hex digest (replaces the media directory on wasm32).
-    pub(crate) media: HashMap<String, Vec<u8>>,
+    pub(crate) media: std::cell::RefCell<HashMap<String, Vec<u8>>>,
     /// Mint locks a received consignment waits for. Key: receive dir of the transfer
     pub(crate) pending_mint_locks: HashMap<String, PendingMintLocks>,
     /// TXs this wallet broadcast in the running operation. A failed operation keeps them in BDK.
@@ -1557,7 +1557,7 @@ impl Wallet {
             #[cfg(feature = "esplora")]
             received_signed_txs: HashMap::new(),
             received_mints: HashMap::new(),
-            media: HashMap::new(),
+            media: HashMap::new().into(),
             pending_mint_locks: HashMap::new(),
             #[cfg(feature = "esplora")]
             broadcast_txs: Vec::new(),
@@ -3325,8 +3325,7 @@ impl Wallet {
                 batch_transfer
                     .txid
                     .and_then(|txid| self.transfer_artifacts.get(&txid))
-                    .and_then(|a| a.consignment_bytes.get(&asset_id))
-                    .cloned()
+                    .and_then(|a| a.consignment_bytes.borrow().get(&asset_id).cloned())
             }
             TransferKind::ReceiveBlind | TransferKind::ReceiveWitness => {
                 let bytes = self
@@ -3425,7 +3424,7 @@ impl Wallet {
             .into_iter()
             .map(|a| {
                 let digest = hex::encode(a.digest);
-                self.media.get(&digest).cloned().ok_or(Error::IO {
+                self.media.borrow().get(&digest).cloned().ok_or(Error::IO {
                     details: format!("media {digest} not found"),
                 })
             })
@@ -3443,13 +3442,28 @@ impl Wallet {
     ///
     /// Media come from the wallet, or else from `media`. A refused import changes nothing.
     /// [`flush`](Wallet::flush) makes an import durable.
-    pub fn import_contract(&mut self, contract: &[u8], media: Vec<Vec<u8>>) -> Result<(), Error> {
-        let cp = self.checkpoint("import_contract");
-        let res = self._import_contract(contract, media);
-        self.commit_queued(cp, res)
+    pub fn import_contract(&self, contract: &[u8], media: Vec<Vec<u8>>) -> Result<(), Error> {
+        let cp = self.shared_checkpoint("import_contract");
+        let res = self
+            ._import_contract(contract, media)
+            .and_then(|m| fault_point("import_contract").map(|()| m));
+        match res {
+            Ok(new_media) => {
+                self.media.borrow_mut().extend(new_media);
+                self.queue_save()
+            }
+            Err(e) => {
+                self.rollback_shared(cp);
+                Err(e)
+            }
+        }
     }
 
-    fn _import_contract(&mut self, contract: &[u8], media: Vec<Vec<u8>>) -> Result<(), Error> {
+    fn _import_contract(
+        &self,
+        contract: &[u8],
+        media: Vec<Vec<u8>>,
+    ) -> Result<HashMap<String, Vec<u8>>, Error> {
         info!(self.logger, "Importing contract...");
         if contract.len() as u64 > MAX_CONTRACT_SIZE {
             return Err(Error::FileTooLarge {
@@ -3489,9 +3503,10 @@ impl Wallet {
             .into_iter()
             .map(|m| (hex::encode(sha256_digest(&m)), m))
             .collect();
+        let mut new_media = HashMap::new();
         for attachment in attachments {
             let digest = hex::encode(attachment.digest);
-            if self.media.contains_key(&digest) {
+            if self.media.borrow().contains_key(&digest) || new_media.contains_key(&digest) {
                 continue;
             }
             let Some(bytes) = provided.remove(&digest) else {
@@ -3499,13 +3514,13 @@ impl Wallet {
                     details: s!("media defined by the contract was not provided"),
                 });
             };
-            self.media.insert(digest, bytes);
+            new_media.insert(digest, bytes);
         }
         self.save_new_asset_internal(&mut runtime, asset_schema, valid_contract, None)?;
         drop(runtime);
         self.update_backup_info(false)?;
         info!(self.logger, "Import contract '{}' completed", asset_id);
-        Ok(())
+        Ok(new_media)
     }
 
     /// Return the [`Balance`] for the RGB asset with the given ID.
@@ -5015,7 +5030,7 @@ impl Wallet {
             received_consignment_meta: self.received_consignment_meta.clone(),
             received_signed_txs: self.received_signed_txs.clone(),
             received_mints: self.received_mints.clone(),
-            media: self.media.clone(),
+            media: self.media.borrow().clone(),
             pending_mint_locks: self.pending_mint_locks.clone(),
             rgb_store,
             manifest: WalletManifest::new(&self.wallet_data, &self.keys),
@@ -5076,7 +5091,7 @@ impl Wallet {
         self.received_consignment_meta = snapshot.received_consignment_meta;
         self.received_signed_txs = snapshot.received_signed_txs;
         self.received_mints = snapshot.received_mints;
-        self.media = snapshot.media;
+        self.media = snapshot.media.into();
         self.pending_mint_locks = snapshot.pending_mint_locks;
 
         *self.rgb_stock.borrow_mut() = Some(stock);
@@ -5159,7 +5174,7 @@ impl Wallet {
             #[cfg(feature = "esplora")]
             received_signed_txs: self.received_signed_txs.clone(),
             received_mints: self.received_mints.clone(),
-            media: self.media.clone(),
+            media: self.media.borrow().clone(),
             pending_mint_locks: self.pending_mint_locks.clone(),
         }
     }
@@ -5180,7 +5195,7 @@ impl Wallet {
             self.received_signed_txs = cp.received_signed_txs;
         }
         self.received_mints = cp.received_mints;
-        self.media = cp.media;
+        self.media = cp.media.into();
         self.pending_mint_locks = cp.pending_mint_locks;
         #[cfg(feature = "esplora")]
         if !self.broadcast_txs.is_empty() {
@@ -5384,7 +5399,7 @@ pub(crate) mod test_wallet {
             #[cfg(feature = "esplora")]
             received_signed_txs: HashMap::new(),
             received_mints: HashMap::new(),
-            media: HashMap::new(),
+            media: HashMap::new().into(),
             pending_mint_locks: HashMap::new(),
             #[cfg(feature = "esplora")]
             broadcast_txs: Vec::new(),
@@ -5428,7 +5443,7 @@ pub(crate) mod test_wallet {
     pub(crate) fn set_media(wallet: &mut Wallet, data: &[u8]) -> String {
         MOCK_ISSUE_MEDIA.set(Some(media_attachment(data)));
         let digest = hex::encode(sha256_digest(data));
-        wallet.media.insert(digest.clone(), data.to_vec());
+        wallet.media.get_mut().insert(digest.clone(), data.to_vec());
         digest
     }
 
@@ -6602,6 +6617,23 @@ pub(crate) mod export_contract_tests {
             contract.genesis.timestamp
         );
         exported
+    }
+
+    #[test]
+    fn is_asset_known_success() {
+        let wallet = exporting_wallet();
+        let asset_id = wallet
+            .issue_asset_nia(s!("NIA"), s!("Nia"), 0, vec![100])
+            .unwrap()
+            .asset_id;
+        assert_eq!(
+            wallet.is_asset_known(ContractId::from_str(&asset_id).unwrap()),
+            Ok(true)
+        );
+        assert_eq!(
+            wallet.is_asset_known(ContractId::from([1u8; 32])),
+            Ok(false)
+        );
     }
 
     #[test]

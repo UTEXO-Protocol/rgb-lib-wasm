@@ -12,8 +12,8 @@ use crate::wallet::{
     WalletData,
 };
 use crate::{
-    AssetSchema, Assignment, BitcoinNetwork, Error, OS_ASSET, TransferKind, TransferStatus,
-    WitnessVersion, generate_keys,
+    AssetSchema, Assignment, BitcoinNetwork, Error, FileContent, OS_ASSET, RgbTransfer,
+    TransferKind, TransferStatus, WitnessVersion, generate_keys,
 };
 use amplify::{ByteArray, Wrapper};
 use bdk_wallet::bitcoin::OutPoint;
@@ -795,7 +795,13 @@ async fn bfa_receive_refuses_rejected_allocation() {
     .await;
     deploy_reject_list(&reject_list, &[(opid, 0)]).await;
     let bytes = a.send_consignment_bytes(&txid, &asset_id).unwrap();
-    let result = b.save_new_asset(b_online.clone(), &bytes, &txid).await;
+    let result = b
+        .save_new_asset(
+            b_online.clone(),
+            RgbTransfer::load(&bytes[..]).unwrap(),
+            txid.clone(),
+        )
+        .await;
     assert!(
         matches!(result, Err(Error::ConsignmentRejected { .. })),
         "{result:?}"
