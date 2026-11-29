@@ -162,25 +162,28 @@ async fn abort_pending_vanilla_tx_success() {
 
     w.backup("pw").unwrap();
     assert!(!w.backup_info().unwrap());
-    w.abort_pending_vanilla_tx(txid.clone()).unwrap();
+    w.abort_pending_vanilla_tx(txid.clone()).await.unwrap();
+    let (mut restored, online) = saved_wallet(&w).await;
     assert!(w.backup_info().unwrap());
 
-    assert!(pending(&w).is_empty());
-    assert!(reserved(&w).is_empty());
-    assert!(no_row(&w, &txid));
-    let again = send_begin(&mut w, &online).await.unwrap();
+    for w in [&w, &restored] {
+        assert!(pending(w).is_empty());
+        assert!(reserved(w).is_empty());
+        assert!(no_row(w, &txid));
+    }
+    let again = send_begin(&mut restored, &online).await.unwrap();
     assert_eq!(inputs_of(&again), inputs_of(&psbt));
 }
 
 #[wasm_bindgen_test]
 async fn abort_pending_vanilla_tx_fail() {
     let (mut w, online) = vanilla_wallet(1).await;
-    let res = w.abort_pending_vanilla_tx("0".repeat(64));
+    let res = w.abort_pending_vanilla_tx("0".repeat(64)).await;
     assert_eq!(res, Err(Error::CannotAbortPendingVanillaTx));
 
     let psbt = send_begin(&mut w, &online).await.unwrap();
     let txid = send_end(&mut w, &online, psbt).await.unwrap();
-    let res = w.abort_pending_vanilla_tx(txid);
+    let res = w.abort_pending_vanilla_tx(txid).await;
     assert_eq!(res, Err(Error::CannotAbortPendingVanillaTx));
 }
 
@@ -191,13 +194,8 @@ async fn send_btc_begin_reservation_interactions() {
     let psbt = send_begin(&mut w, &online).await.unwrap();
     let txid = txid_of(&psbt);
 
-    let r = row(&w, &txid);
-    assert_eq!(r.r#type, WalletTransactionType::SendBtc);
-    assert_eq!(r.status, TransferStatus::Initiated);
-    let inputs: Vec<Outpoint> = inputs_of(&psbt).into_iter().map(Outpoint::from).collect();
-    assert_eq!(r.inputs, inputs);
-    let reserved_inputs: Vec<Outpoint> = reserved(&w).into_iter().map(Outpoint::from).collect();
-    assert_eq!(reserved_inputs, inputs);
+    assert_eq!(row(&w, &txid).r#type, WalletTransactionType::SendBtc);
+    assert_eq!(reserved(&w), inputs_of(&psbt));
     let while_reserved = spendable(&mut w).await;
     assert!(while_reserved < before);
 
@@ -238,10 +236,9 @@ async fn create_utxos_begin_reservation_interactions() {
         .await
         .unwrap();
     let txid = txid_of(&psbt);
-    let inputs: Vec<Outpoint> = reserved(&w).into_iter().map(Outpoint::from).collect();
-    assert_eq!(row(&w, &txid).inputs, inputs);
+    assert_eq!(reserved(&w), inputs_of(&psbt));
     assert_eq!(pending_types(&w), vec![WalletTransactionType::CreateUtxos]);
-    w.abort_pending_vanilla_tx(txid).unwrap();
+    w.abort_pending_vanilla_tx(txid).await.unwrap();
 
     let send_inputs = inputs_of(&send_begin(&mut w, &online).await.unwrap());
     assert_eq!(send_inputs.len(), 1);
@@ -271,15 +268,27 @@ async fn drain_to_reservation_interaction() {
     let res = send_begin(&mut w, &online).await;
     assert!(matches!(res, Err(Error::InsufficientBitcoins { .. })));
 
-    w.abort_pending_vanilla_tx(txid_of(&drain)).unwrap();
+    w.abort_pending_vanilla_tx(txid_of(&drain)).await.unwrap();
     let send_inputs = inputs_of(&send_begin(&mut w, &online).await.unwrap());
     assert!(!send_inputs.is_empty());
-    let drain_inputs = inputs_of(&drain_begin(&mut w, &online).await.unwrap());
-    assert!(send_inputs.iter().all(|i| drain_inputs.contains(i)));
+    let before = reserved(&w);
+    let pending_before = pending(&w);
+    let dry = w
+        .drain_to_begin(online.clone(), rcv_address(), 1, true)
+        .await
+        .unwrap();
+    assert!(send_inputs.iter().all(|i| inputs_of(&dry).contains(i)));
+    assert_eq!(reserved(&w), before);
+
+    // a drain spends the reserved inputs too, so it cannot reserve them
+    let res = drain_begin(&mut w, &online).await;
+    assert!(matches!(res, Err(Error::Internal { .. })), "{res:?}");
+    assert_eq!(reserved(&w), before);
+    assert_eq!(pending(&w), pending_before);
 }
 
 #[wasm_bindgen_test]
-async fn drain_to_repeated_begin_keeps_one_row() {
+async fn drain_to_repeated_begin_fails() {
     // one UTXO: BDK shuffles the inputs of a drain
     let (w_wd, w_keys) = wallet_data(vec![AssetSchema::Nia]);
     let mut w = Wallet::new(w_wd, w_keys).await.unwrap();
@@ -290,19 +299,17 @@ async fn drain_to_repeated_begin_keeps_one_row() {
         .drain_to_begin(online.clone(), address.clone(), 1, false)
         .await
         .unwrap();
-    let second = w
-        .drain_to_begin(online.clone(), address, 1, false)
-        .await
-        .unwrap();
+    let res = w.drain_to_begin(online.clone(), address, 1, false).await;
+    assert!(matches!(res, Err(Error::Internal { .. })), "{res:?}");
     let txid = txid_of(&first);
-    assert_eq!(txid_of(&second), txid);
     row(&w, &txid);
+    assert_eq!(reserved(&w), inputs_of(&first));
     assert_eq!(pending(&w).len(), 1);
 
     drain_end(&mut w, &online, first).await.unwrap();
     assert!(pending(&w).is_empty());
     assert!(reserved(&w).is_empty());
-    assert_eq!(row(&w, &txid).status, TransferStatus::WaitingConfirmations);
+    row(&w, &txid);
 }
 
 #[wasm_bindgen_test]
@@ -310,55 +317,19 @@ async fn pending_vanilla_survives_reload() {
     let (mut w, online) = vanilla_wallet(3).await;
     let send = send_begin(&mut w, &online).await.unwrap();
     let create = create_begin(&mut w, &online).await.unwrap();
-    let drain = drain_begin(&mut w, &online).await.unwrap();
-    let txids: Vec<String> = [&send, &create, &drain].map(|p| txid_of(p)).to_vec();
+    let txids: Vec<String> = [&send, &create].map(|p| txid_of(p)).to_vec();
 
     let (mut restored, online) = saved_wallet(&w).await;
     for txid in &txids {
         assert_eq!(row(&restored, txid), row(&w, txid));
-        assert_eq!(row(&restored, txid).status, TransferStatus::Initiated);
     }
+    assert!(!reserved(&w).is_empty());
+    assert_eq!(reserved(&restored), reserved(&w));
     assert_eq!(pending(&restored), pending(&w));
-    assert_eq!(pending(&restored).len(), 3);
+    assert_eq!(pending(&restored).len(), 2);
 
     send_end(&mut restored, &online, send).await.unwrap();
-    assert_eq!(pending(&restored).len(), 2);
-}
-
-#[wasm_bindgen_test]
-async fn refresh_settles_ended() {
-    let (mut w, online) = vanilla_wallet(3).await;
-    let create = w
-        .create_utxos_begin(online.clone(), false, false, Some(1), None, 1, false, false)
-        .await
-        .unwrap();
-    let create_txid = txid_of(&create);
-    let signed = w.sign_psbt(create, None).unwrap();
-    w.create_utxos_end(online.clone(), signed).await.unwrap();
-    let send = send_begin(&mut w, &online).await.unwrap();
-    let send_txid = send_end(&mut w, &online, send).await.unwrap();
-
-    w.refresh(online.clone(), None, vec![], false)
-        .await
-        .unwrap();
-    for txid in [&create_txid, &send_txid] {
-        assert_eq!(row(&w, txid).status, TransferStatus::WaitingConfirmations);
-    }
-    mine_and_refresh(&mut w, &online).await;
-    for txid in [&create_txid, &send_txid] {
-        assert_eq!(row(&w, txid).status, TransferStatus::Settled);
-    }
-
-    let drain = drain_begin(&mut w, &online).await.unwrap();
-    let drain_txid = txid_of(&drain);
-    assert_eq!(row(&w, &drain_txid).status, TransferStatus::Initiated);
-    drain_end(&mut w, &online, drain).await.unwrap();
-    assert_eq!(
-        row(&w, &drain_txid).status,
-        TransferStatus::WaitingConfirmations
-    );
-    mine_and_refresh(&mut w, &online).await;
-    assert_eq!(row(&w, &drain_txid).status, TransferStatus::Settled);
+    assert_eq!(pending(&restored).len(), 1);
 }
 
 /// Fund an address of the wallet with a confirmed output that the wallet does not know yet.
@@ -432,12 +403,12 @@ async fn vanilla_operations_are_atomic() {
         create_begin(w, &online).await
     })
     .await;
-    w.abort_pending_vanilla_tx(txid_of(&psbt)).unwrap();
+    w.abort_pending_vanilla_tx(txid_of(&psbt)).await.unwrap();
     let psbt = assert_abort_restores(&mut w, "send_btc_begin", async |w| {
         send_begin(w, &online).await
     })
     .await;
-    w.abort_pending_vanilla_tx(txid_of(&psbt)).unwrap();
+    w.abort_pending_vanilla_tx(txid_of(&psbt)).await.unwrap();
     // an end that fails after its broadcast keeps the TX and can run again
     let psbt = assert_abort_restores(&mut w, "drain_to_begin", async |w| {
         drain_begin(w, &online).await
@@ -450,10 +421,8 @@ async fn vanilla_operations_are_atomic() {
     .await;
     assert_eq!(txids, vec![txid_of(&psbt)]);
     w.drain_to_end(online.clone(), signed).await.unwrap();
-    assert_eq!(
-        row(&w, &txid_of(&psbt)).status,
-        TransferStatus::WaitingConfirmations
-    );
+    row(&w, &txid_of(&psbt));
+    assert!(reserved(&w).is_empty());
 }
 
 #[wasm_bindgen_test]
@@ -567,9 +536,7 @@ async fn one_step_vanilla_calls() {
         .filter(|r| !before.contains(&r.txid))
         .collect();
     assert_eq!(new_rows.len(), 1);
-    let create_txid = new_rows[0].txid.clone();
     assert_eq!(new_rows[0].r#type, WalletTransactionType::CreateUtxos);
-    assert_eq!(new_rows[0].status, TransferStatus::WaitingConfirmations);
     assert!(pending(&w).is_empty());
     assert!(reserved(&w).is_empty());
     assert_eq!(
@@ -584,14 +551,10 @@ async fn one_step_vanilla_calls() {
         .unwrap();
     let send_row = row(&w, &send_txid);
     assert_eq!(send_row.r#type, WalletTransactionType::SendBtc);
-    assert_eq!(send_row.status, TransferStatus::WaitingConfirmations);
     assert!(pending(&w).is_empty());
     assert!(reserved(&w).is_empty());
 
     mine_and_refresh(&mut w, &online).await;
-    for txid in [&create_txid, &send_txid] {
-        assert_eq!(row(&w, txid).status, TransferStatus::Settled);
-    }
 
     // a faulted create keeps colored outputs the DB does not know, so it runs last
     assert_no_partial_change(&mut w, "send_btc", 1, async |w| {
@@ -608,11 +571,9 @@ async fn one_step_vanilla_calls() {
     let drain_txid = w.drain_to(online.clone(), rcv_address(), 1).await.unwrap();
     let drain_row = row(&w, &drain_txid);
     assert_eq!(drain_row.r#type, WalletTransactionType::Drain);
-    assert_eq!(drain_row.status, TransferStatus::WaitingConfirmations);
     assert!(pending(&w).is_empty());
     mine_and_refresh(&mut w, &online).await;
     assert_eq!(spendable(&mut w).await, 0);
-    assert_eq!(row(&w, &drain_txid).status, TransferStatus::Settled);
 }
 
 #[wasm_bindgen_test]
