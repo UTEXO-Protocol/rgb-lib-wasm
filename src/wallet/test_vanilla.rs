@@ -38,7 +38,7 @@ async fn vanilla_wallet(utxos: u8) -> (Wallet, Online) {
 
 fn rcv_address() -> String {
     let (wd, keys) = wallet_data(vec![AssetSchema::Nia]);
-    Wallet::new(wd, keys).unwrap().get_address().unwrap()
+    Wallet::build(wd, keys).unwrap().get_address().unwrap()
 }
 
 fn txid_of(psbt: &str) -> String {
@@ -282,7 +282,7 @@ async fn drain_to_reservation_interaction() {
 async fn drain_to_repeated_begin_keeps_one_row() {
     // one UTXO: BDK shuffles the inputs of a drain
     let (w_wd, w_keys) = wallet_data(vec![AssetSchema::Nia]);
-    let mut w = Wallet::new(w_wd, w_keys).unwrap();
+    let mut w = Wallet::new(w_wd, w_keys).await.unwrap();
     let online = w.go_online(go_online_options(false)).await.unwrap();
     fund_and_sync(&mut w, &online, "1.0").await;
     let address = rcv_address();
@@ -459,7 +459,7 @@ async fn vanilla_operations_are_atomic() {
 #[wasm_bindgen_test]
 async fn operation_after_a_later_backup_time_needs_backup() {
     let (w_wd, w_keys) = wallet_data(vec![AssetSchema::Nia]);
-    let w = Wallet::new(w_wd, w_keys).unwrap();
+    let w = Wallet::new(w_wd, w_keys).await.unwrap();
     // a saved backup time one hour after the clock
     let ahead = (js_sys::Date::now() as i128 + 3_600_000) * 1_000_000;
     w.database
@@ -484,7 +484,7 @@ async fn operation_after_a_later_backup_time_needs_backup() {
 #[wasm_bindgen_test]
 async fn ensure_initial_backup_uploads_without_record() {
     let (w_wd, w_keys) = wallet_data(vec![AssetSchema::Nia]);
-    let mut w = Wallet::new(w_wd, w_keys).unwrap();
+    let mut w = Wallet::new(w_wd, w_keys).await.unwrap();
     w.configure_vss_backup(&VssBackupConfig::new(
         "http://127.0.0.1:9/vss".to_string(),
         "store".to_string(),
@@ -492,8 +492,8 @@ async fn ensure_initial_backup_uploads_without_record() {
     ));
     assert!(w.database.get_backup_info().unwrap().is_none());
     assert!(w.ensure_initial_backup().await.is_err());
-    // the wallet tried an upload
-    assert!(w.database.get_backup_info().unwrap().is_some());
+    // the failed upload leaves no record
+    assert!(w.database.get_backup_info().unwrap().is_none());
 }
 
 #[wasm_bindgen_test]
@@ -629,7 +629,7 @@ async fn drain_to_one_step_is_atomic() {
 async fn send_btc_reports_a_failed_save() {
     let (mut w, online) = vanilla_wallet(3).await;
     // another wallet saves, so IndexedDB refuses the writes of `w`
-    Wallet::restore(w.get_wallet_data(), w.get_keys())
+    Wallet::new(w.get_wallet_data(), w.get_keys())
         .await
         .unwrap()
         .flush()

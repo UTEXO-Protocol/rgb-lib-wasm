@@ -773,6 +773,11 @@ impl InMemoryDb {
         Ok(idx)
     }
 
+    /// Replace the backup record, or remove it with `None`.
+    pub(crate) fn replace_backup_info(&self, b: Option<DbBackupInfo>) {
+        *self.backup_info.borrow_mut() = b;
+    }
+
     pub(crate) fn set_batch_transfer(
         &self,
         b: DbBatchTransferActMod,

@@ -100,7 +100,7 @@ const walletKeys = {
   vanillaKeychain: null,
 };
 
-// create() restores state from IndexedDB if available
+// create() opens the wallet stored under <dataDir>/<masterFingerprint>, or creates one
 const wallet = await WasmWallet.create(JSON.stringify(walletData), JSON.stringify(walletKeys));
 
 // Await durable IndexedDB commit before persisting dependent application state.
@@ -118,13 +118,14 @@ The field is optional and defaults to `false`. Other networks allow every schema
 - Both fields are optional and default to `false`. Reuse links the wallet's payments on-chain.
 - They are fixed when the wallet is created. A snapshot or backup with another value fails with the Rust error `WalletSettingMismatch`.
   In JavaScript, `create` and `vssRestoreBackup` reject with a message that starts with `Wallet setting '<setting>' cannot be changed`.
-  `restoreBackup` is synchronous and throws that message.
 
 ### Persistence ordering
 
-`WasmWallet.create()` and Rust `Wallet::restore()` finish IndexedDB restoration
+`WasmWallet.create()` and Rust `Wallet::new()` open the wallet stored under
+`<dataDir>/<masterFingerprint>`, or create one. They finish IndexedDB restoration
 before returning. They return an error instead of silently starting from fresh
-state when a stored snapshot cannot be read or decoded.
+state when a stored snapshot cannot be read or decoded. A stored wallet of
+another network gives `BitcoinNetworkMismatch`.
 
 Rust `Wallet::flush()` and JavaScript `wallet.flush()` resolve only after the
 IndexedDB read-write transaction commits. Persist dependent application state,
@@ -132,16 +133,13 @@ acknowledge accepted RGB funding, or broadcast a transaction that depends on an
 RGB mutation only after the flush succeeds. A failed flush leaves the current
 in-memory wallet state intact and can be retried. A flush that writes nothing
 fails. A wallet saves over a stored snapshot only if it loaded that snapshot
-through `create()`, `Wallet::restore()` or `Wallet::load()`, or wrote it itself. A wallet built with
-`new` on a data directory that holds a snapshot cannot save: its saves fail and
-its calls return a persistence error.
+or wrote it itself.
 
 Every save and backup stores the wallet settings and public keys, without the
-mnemonic. `create`, `restore`, `restoreBackup` and `vssRestoreBackup` refuse a
+mnemonic. `create` and `vssRestoreBackup` refuse a
 changed vanilla keychain, account xpub, `addressReuseVanilla` or
-`addressReuseColoredAuto` with `WalletSettingMismatch`, and `restoreBackup` also
-refuses a changed fingerprint with it.
-`restoreBackup` and `vssRestoreBackup` refuse a backup of another network with
+`addressReuseColoredAuto` with `WalletSettingMismatch`.
+`vssRestoreBackup` refuses a backup of another network with
 `BackupNetworkMismatch`, which names both networks.
 Other settings changed in `create` are stored with the next save.
 
@@ -151,7 +149,7 @@ persistence error if the save fails. `sync`, the listing calls that sync, `refre
 `fail_transfers` and the begins that sync first also save when they keep a
 change and then fail. `backup` and `vss_backup` save the backup time. A sync call
 (`issue_asset_*`, `get_address`, `delete_transfers`,
-`abort_pending_vanilla_tx`, `restore_backup`) queues its save
+`abort_pending_vanilla_tx`) queues its save
 and returns before the write. It returns a persistence error when an earlier save
 failed and no save since has committed. Its change stays in memory and its save
 is queued again. Await `flush()` to know that the state is stored.
@@ -325,8 +323,10 @@ const bytes = wallet.backup('my-password');
 // Check if backup is needed
 const needed = wallet.backupInfo(); // true if wallet changed since last backup
 
-// Restore (create the wallet with create() and the same mnemonic)
-wallet.restoreBackup(backupBytes, 'my-password');
+// Restore into a data directory that holds no wallet of this fingerprint,
+// then open it. A directory that holds one gives WalletDirAlreadyExists.
+await restoreBackup(backupBytes, 'my-password', dataDir);
+const restored = await WasmWallet.load(dataDir, masterFingerprint, mnemonic);
 ```
 
 ### VSS cloud backup
@@ -461,6 +461,7 @@ To protect a wallet:
 | `generateKeys(network, witnessVersion)` | Generate a new BIP39 mnemonic and derive xpubs; `witnessVersion` is `'Taproot'` (BIP86, P2TR) or `'SegWitV0'` (BIP84, P2WPKH) |
 | `maxExpirationSecs()` | Maximum seconds in the future an expiration can be |
 | `restoreKeys(network, mnemonic, witnessVersion)` | Restore xpubs from a mnemonic |
+| `restoreBackup(bytes, password, dataDir)` | Restore an encrypted backup into `dataDir` (async); open it with `WasmWallet.load` |
 | `checkProxyUrl(url)` | Validate an RGB proxy server URL |
 | `checkIndexerUrl(url, network)` | Validate an indexer URL for the network and return its protocol ('Esplora') |
 | `validateConsignmentOffchain(bytes, txid, network)` | Validate an RGB consignment using bundled witness data |
@@ -480,9 +481,8 @@ To protect a wallet:
 
 | Method | Async | Description |
 |--------|-------|-------------|
-| `new(walletDataJson, keysJson)` | no | Create wallet (no IndexedDB restore) |
-| `create(walletDataJson, keysJson)` | yes | Create wallet with IndexedDB restore; fails if restore fails |
-| `load(dataDir, network, masterFingerprint, mnemonic?)` | yes | Load a saved wallet with its saved settings; `mnemonic` null loads it watch-only |
+| `create(walletDataJson, keysJson)` | yes | Open the stored wallet or create one; fails if restore fails |
+| `load(dataDir, masterFingerprint, mnemonic?)` | yes | Load a saved wallet with its saved settings; `mnemonic` null loads it watch-only |
 | `flush()` | yes | Durably commit current wallet state to IndexedDB |
 | `getWalletData()` | no | Return WalletData as JS object |
 | `getKeys()` | no | Return SinglesigKeys; `mnemonic` is null |
@@ -543,7 +543,6 @@ To protect a wallet:
 | `inspectPsbt(psbt)` | no | Inspect a PSBT: inputs, outputs, totals, fee, signature count and size, with the wallet's own ones marked. In JS, the amounts, totals, fee and size are BigInt |
 | `inspectFascia(psbt, fascia, entropy?, maxFasciaSize, maxBundles)` | no | Check that a PSBT commits to the fascia this wallet built and inspect the operation, with spent allocations and the wallet's outputs. `entropy` is a BigInt. Refuses a fascia larger than `maxFasciaSize` bytes (BigInt) or with more than `maxBundles` bundles |
 | `backup(password)` | no | Create encrypted backup (returns bytes) |
-| `restoreBackup(bytes, password)` | no | Restore from encrypted backup |
 | `backupInfo()` | no | Check if backup is needed |
 | `configureVssBackup(url, storeId, keyHex)` | no | Configure VSS cloud backup |
 | `configureBackupStore(store, storeId, keyHex)` | no | Configure an own backup store |

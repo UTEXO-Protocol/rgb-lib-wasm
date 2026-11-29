@@ -217,8 +217,7 @@ pub(crate) fn deserialize_stock(store_b64: &str) -> Result<MemStock, String> {
     Ok(Stock::with(MemRgbStore::from_bytes(&bytes)?))
 }
 
-/// Load a wallet snapshot from IndexedDB for the given key.
-pub async fn load_snapshot(key: &str) -> Result<Option<WalletSnapshot>, String> {
+async fn load_value(key: &str) -> Result<Option<JsValue>, String> {
     let db = open_db().await?;
     let tx = db
         .transaction(&[STORE_NAME], idb::TransactionMode::ReadOnly)
@@ -228,13 +227,16 @@ pub async fn load_snapshot(key: &str) -> Result<Option<WalletSnapshot>, String> 
         .map_err(|e| format!("IndexedDB store error: {e:?}"))?;
 
     let js_key = JsValue::from_str(key);
-    let result = store
+    store
         .get(js_key)
         .map_err(|e| format!("IndexedDB get error: {e:?}"))?
         .await
-        .map_err(|e| format!("IndexedDB get error: {e:?}"))?;
+        .map_err(|e| format!("IndexedDB get error: {e:?}"))
+}
 
-    match result {
+/// Load a wallet snapshot from IndexedDB for the given key.
+pub async fn load_snapshot(key: &str) -> Result<Option<WalletSnapshot>, String> {
+    match load_value(key).await? {
         Some(js_val) => {
             let json_str = js_val
                 .as_string()
@@ -245,6 +247,11 @@ pub async fn load_snapshot(key: &str) -> Result<Option<WalletSnapshot>, String> 
         }
         None => Ok(None),
     }
+}
+
+/// Return true when the key holds a value. It does not decode the value.
+pub(crate) async fn snapshot_exists(key: &str) -> Result<bool, String> {
+    Ok(load_value(key).await?.is_some())
 }
 
 #[cfg(test)]

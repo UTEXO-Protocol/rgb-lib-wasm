@@ -12,12 +12,15 @@ use rgb_lib_wasm::wallet::rust_only::{ValidateConsignmentResult, validate_consig
 use rgb_lib_wasm::wallet::vss::{VssBackupConfig, VssStore};
 use rgb_lib_wasm::wallet::{
     AssetFilter, DatabaseType, IndexerConfig, Invoice, OnlineOptions, SinglesigKeys, TransferScope,
-    Wallet, WalletData,
+    Wallet, WalletData, restore_backup,
 };
 use rgb_lib_wasm::{
     AssetSchema, Assignment, BitcoinNetwork, Error, TransferStatus, WitnessVersion, generate_keys,
 };
-use utils::{PROXY_URL, VSS_SERVER_URL, go_online_options, run_js, transport_endpoint, within};
+use utils::{
+    PROXY_URL, VSS_SERVER_URL, go_online_options, put_raw_value, raw_value, restore_and_load,
+    run_js, transport_endpoint, within,
+};
 
 fn test_wallet_data(schemas: Vec<AssetSchema>) -> (WalletData, SinglesigKeys) {
     let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
@@ -37,13 +40,13 @@ fn test_wallet_data(schemas: Vec<AssetSchema>) -> (WalletData, SinglesigKeys) {
 }
 
 #[wasm_bindgen_test]
-fn test_wallet_new_signing() {
+async fn test_wallet_new_signing() {
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia]);
-    assert!(Wallet::new(wd, keys).is_ok());
+    assert!(Wallet::new(wd, keys).await.is_ok());
 }
 
 #[wasm_bindgen_test]
-fn test_wallet_new_watch_only() {
+async fn test_wallet_new_watch_only() {
     let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
     let wd = WalletData {
         data_dir: "/tmp/rgb_test_wo".to_string(),
@@ -56,11 +59,11 @@ fn test_wallet_new_watch_only() {
         address_reuse_colored_auto: false,
     };
     let keys = SinglesigKeys::from_keys_no_mnemonic(&keys, None);
-    assert!(Wallet::new(wd, keys).is_ok());
+    assert!(Wallet::new(wd, keys).await.is_ok());
 }
 
 #[wasm_bindgen_test]
-fn test_wallet_new_fingerprint_mismatch() {
+async fn test_wallet_new_fingerprint_mismatch() {
     let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
     let wd = WalletData {
         data_dir: "/tmp/rgb_test_fp".to_string(),
@@ -76,7 +79,7 @@ fn test_wallet_new_fingerprint_mismatch() {
         master_fingerprint: "deadbeef".to_string(),
         ..SinglesigKeys::from_keys(&keys, None)
     };
-    let result = Wallet::new(wd, keys);
+    let result = Wallet::new(wd, keys).await;
     assert!(result.is_err());
     let err = format!("{:?}", result.err().unwrap());
     assert!(err.contains("FingerprintMismatch"));
@@ -87,7 +90,7 @@ fn test_wallet_new_fingerprint_mismatch() {
 #[wasm_bindgen_test]
 async fn test_wallet_queries_fresh() {
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]);
-    let mut wallet = Wallet::new(wd.clone(), keys.clone()).unwrap();
+    let mut wallet = Wallet::new(wd.clone(), keys.clone()).await.unwrap();
 
     // get_address: two calls return different regtest addresses
     let addr1 = wallet.get_address().unwrap();
@@ -159,7 +162,7 @@ fn rcv_expiration() -> u64 {
 #[wasm_bindgen_test]
 async fn test_receive_and_transfers() {
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia]);
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+    let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let online = wallet.go_online(go_online_options(true)).await.unwrap();
 
     // witness_receive: success
@@ -330,7 +333,7 @@ fn public_api_exports() {
 #[wasm_bindgen_test]
 async fn test_errors_and_backup() {
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia]);
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+    let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let online = wallet.go_online(go_online_options(true)).await.unwrap();
 
     // sign_psbt: invalid PSBT
@@ -377,14 +380,15 @@ async fn test_errors_and_backup() {
     let backup_bytes = wallet.backup(password).unwrap();
     assert!(!backup_bytes.is_empty());
 
+    let dir = format!("{}-restored", wallet.get_wallet_data().data_dir);
     // Wrong password fails
-    assert!(wallet.restore_backup(&backup_bytes, "wrong").is_err());
+    assert!(restore_backup(&backup_bytes, "wrong", &dir).await.is_err());
 
     // Correct password restores
-    wallet.restore_backup(&backup_bytes, password).unwrap();
+    let restored = restore_and_load(&backup_bytes, password, &dir, &wallet.get_keys()).await;
 
     // State survives: transfer still exists
-    let transfers = wallet
+    let transfers = restored
         .list_transfers(AssetFilter::None, TransferScope::All)
         .unwrap();
     assert!(
@@ -394,11 +398,9 @@ async fn test_errors_and_backup() {
 }
 
 #[wasm_bindgen_test]
-fn test_restore_backup_wrapping_length_fails() {
-    let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia]);
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+async fn test_restore_backup_wrapping_length_fails() {
     assert!(matches!(
-        wallet.restore_backup(&[0xff, 0xff, 0xff, 0xff, 1, 2, 3, 4], "pw"),
+        restore_backup(&[0xff, 0xff, 0xff, 0xff, 1, 2, 3, 4], "pw", "/tmp/rgb_test").await,
         Err(Error::InvalidBackup)
     ));
 }
@@ -438,7 +440,7 @@ async fn test_save_uses_strict_durability() {
         };",
     );
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia]);
-    let wallet = Wallet::new(wd, keys).unwrap();
+    let wallet = Wallet::new(wd, keys).await.unwrap();
     let flushed = wallet.flush().await;
     let transactions: Vec<String> = js_sys::Array::from(&run_js(
         "IDBDatabase.prototype.transaction = globalThis.__idbTransactionOriginal;
@@ -474,10 +476,11 @@ async fn test_create_and_restore_request_persistent_storage() {
             .unwrap()
     };
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia]);
-    let mut wallet = Wallet::restore(wd, keys).await.unwrap();
+    let wallet = Wallet::new(wd.clone(), keys).await.unwrap();
     let after_create = persist_calls();
     let backup = wallet.backup("password").unwrap();
-    let restored = wallet.restore_backup(&backup, "password");
+    let dir = format!("{}-restored-{}", wd.data_dir, js_sys::Date::now());
+    let restored = restore_backup(&backup, "password", &dir).await;
     let after_restore = persist_calls();
     run_js("delete navigator.storage.persist;");
     assert!(restored.is_ok(), "{restored:?}");
@@ -531,7 +534,7 @@ impl VssFixture {
 
 async fn wallet_with_vss_backup() -> (Wallet, VssFixture) {
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia]);
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+    let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let store = VssFixture::new();
     wallet.configure_vss_backup(&store.config);
     wallet.vss_backup().await.unwrap();
@@ -637,7 +640,7 @@ async fn test_stalled_indexer_and_vss_time_out() {
         };",
     );
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia]);
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+    let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let options = OnlineOptions {
         indexer_config: IndexerConfig::Esplora {
             url: "http://STALL.invalid:80/indexer".to_string(),
@@ -701,7 +704,7 @@ async fn test_busy_indexer_retried_after_pauses() {
         };",
     );
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia]);
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+    let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let options = OnlineOptions {
         indexer_config: IndexerConfig::Esplora {
             url: "http://busy.invalid/indexer".to_string(),
@@ -761,6 +764,7 @@ fn mnemonic(keys: &rgb_lib_wasm::keys::Keys) -> Option<String> {
 
 async fn saved(wd: &WalletData, keys: SinglesigKeys) {
     Wallet::new(wd.clone(), keys)
+        .await
         .unwrap()
         .flush()
         .await
@@ -786,19 +790,14 @@ async fn config_load_success() {
         ..config_data("load", Signet)
     };
     let sk = SinglesigKeys::from_keys(&keys, Some(2));
-    let wallet = Wallet::new(wd.clone(), sk.clone()).unwrap();
+    let wallet = Wallet::new(wd.clone(), sk.clone()).await.unwrap();
     wallet.flush().await.unwrap();
     let descriptors = wallet.get_descriptors();
     drop(wallet);
 
-    let mut loaded = Wallet::load(
-        &wd.data_dir,
-        Signet,
-        &keys.master_fingerprint,
-        mnemonic(&keys),
-    )
-    .await
-    .unwrap();
+    let mut loaded = Wallet::load(&wd.data_dir, &keys.master_fingerprint, mnemonic(&keys))
+        .await
+        .unwrap();
     assert_eq!(loaded.get_descriptors(), descriptors);
     assert_eq!(to_json(&loaded.get_wallet_data()), to_json(&wd));
     assert_eq!(to_json(&loaded.get_keys()), to_json(&sk));
@@ -814,7 +813,7 @@ async fn config_restore_updates_saved_settings() {
         ..config_data("update", Regtest)
     };
     saved(&wd, SinglesigKeys::from_keys(&keys, None)).await;
-    let load = || Wallet::load(&wd.data_dir, Regtest, &keys.master_fingerprint, None);
+    let load = || Wallet::load(&wd.data_dir, &keys.master_fingerprint, None);
     assert_eq!(
         load()
             .await
@@ -829,7 +828,7 @@ async fn config_restore_updates_saved_settings() {
         supported_schemas: vec![Nia, Ifa],
         ..wd.clone()
     };
-    let wallet = Wallet::restore(changed, SinglesigKeys::from_keys_no_mnemonic(&keys, None))
+    let wallet = Wallet::new(changed, SinglesigKeys::from_keys_no_mnemonic(&keys, None))
         .await
         .unwrap();
     wallet.flush().await.unwrap();
@@ -845,7 +844,7 @@ async fn config_restore_refuses_fixed_settings() {
     let wd = config_data("fixed", Regtest);
     saved(&wd, SinglesigKeys::from_keys(&keys, None)).await;
 
-    let err = Wallet::restore(wd.clone(), SinglesigKeys::from_keys(&keys, Some(2)))
+    let err = Wallet::new(wd.clone(), SinglesigKeys::from_keys(&keys, Some(2)))
         .await
         .err()
         .unwrap();
@@ -858,22 +857,23 @@ async fn config_watch_only_toggle_success() {
     let fp = &keys.master_fingerprint;
     let wd = config_data("toggle", Regtest);
     saved(&wd, SinglesigKeys::from_keys(&keys, None)).await;
-    let loaded = Wallet::load(&wd.data_dir, Regtest, fp, None).await.unwrap();
+    let loaded = Wallet::load(&wd.data_dir, fp, None).await.unwrap();
     assert!(loaded.get_keys().mnemonic.is_none());
     let watch_only = Wallet::new(
         wd.clone(),
         SinglesigKeys::from_keys_no_mnemonic(&keys, None),
     )
+    .await
     .unwrap();
     assert_eq!(loaded.get_descriptors(), watch_only.get_descriptors());
-    let loaded = Wallet::load(&wd.data_dir, Regtest, fp, mnemonic(&keys))
+    let loaded = Wallet::load(&wd.data_dir, fp, mnemonic(&keys))
         .await
         .unwrap();
     assert_eq!(loaded.get_keys().mnemonic, Some(keys.mnemonic.clone()));
 
     let wd = config_data("toggle-watch-only", Regtest);
     saved(&wd, SinglesigKeys::from_keys_no_mnemonic(&keys, None)).await;
-    let loaded = Wallet::load(&wd.data_dir, Regtest, fp, mnemonic(&keys))
+    let loaded = Wallet::load(&wd.data_dir, fp, mnemonic(&keys))
         .await
         .unwrap();
     assert_eq!(loaded.get_keys().mnemonic, Some(keys.mnemonic.clone()));
@@ -883,8 +883,10 @@ async fn config_watch_only_toggle_success() {
 async fn config_load_inexistent_manifest_fail() {
     let keys = generate_keys(Regtest, WitnessVersion::Taproot);
     let wd = config_data("inexistent", Regtest);
-    let wallet = Wallet::new(wd.clone(), SinglesigKeys::from_keys(&keys, None)).unwrap();
-    let load = || Wallet::load(&wd.data_dir, Regtest, &keys.master_fingerprint, None);
+    let wallet = Wallet::new(wd.clone(), SinglesigKeys::from_keys(&keys, None))
+        .await
+        .unwrap();
+    let load = || Wallet::load(&wd.data_dir, &keys.master_fingerprint, None);
     let err = load().await.err().unwrap();
     assert!(
         matches!(&err, Error::InexistentWalletManifest { path } if *path == wallet.idb_key()),
@@ -901,15 +903,19 @@ async fn config_load_fingerprint_mismatch_fail() {
         generate_keys(Regtest, WitnessVersion::Taproot),
         generate_keys(Regtest, WitnessVersion::Taproot),
     );
-    let wallet_1 = Wallet::new(wd.clone(), SinglesigKeys::from_keys(&keys_1, None)).unwrap();
+    let wallet_1 = Wallet::new(wd.clone(), SinglesigKeys::from_keys(&keys_1, None))
+        .await
+        .unwrap();
     wallet_1.flush().await.unwrap();
-    let wallet_2 = Wallet::new(wd.clone(), SinglesigKeys::from_keys(&keys_2, None)).unwrap();
+    let wallet_2 = Wallet::new(wd.clone(), SinglesigKeys::from_keys(&keys_2, None))
+        .await
+        .unwrap();
     let snapshot = load_snapshot(&wallet_1.idb_key()).await.unwrap().unwrap();
     save_snapshot(&wallet_2.idb_key(), &snapshot, None)
         .await
         .unwrap();
 
-    let err = Wallet::load(&wd.data_dir, Regtest, &keys_2.master_fingerprint, None)
+    let err = Wallet::load(&wd.data_dir, &keys_2.master_fingerprint, None)
         .await
         .err()
         .unwrap();
@@ -922,15 +928,10 @@ async fn config_load_wrong_mnemonic_fail() {
     let wd = config_data("wrong-mnemonic", Regtest);
     saved(&wd, SinglesigKeys::from_keys(&keys, None)).await;
     let other = generate_keys(Regtest, WitnessVersion::Taproot);
-    let err = Wallet::load(
-        &wd.data_dir,
-        Regtest,
-        &keys.master_fingerprint,
-        mnemonic(&other),
-    )
-    .await
-    .err()
-    .unwrap();
+    let err = Wallet::load(&wd.data_dir, &keys.master_fingerprint, mnemonic(&other))
+        .await
+        .err()
+        .unwrap();
     assert!(matches!(err, Error::InvalidBitcoinKeys), "{err:?}");
 }
 
@@ -941,28 +942,82 @@ async fn config_load_after_backup_restore_success() {
         max_allocations_per_utxo: 1,
         ..config_data("backup-a", Regtest)
     };
-    let source = Wallet::new(wd_a, SinglesigKeys::from_keys(&keys, None)).unwrap();
+    let mut source = Wallet::new(wd_a, SinglesigKeys::from_keys(&keys, None))
+        .await
+        .unwrap();
+    source.get_address().unwrap();
     let backup = source.backup("password").unwrap();
 
-    let wd_b = WalletData {
-        max_allocations_per_utxo: 3,
-        ..config_data("backup-b", Regtest)
-    };
-    let mut wallet = Wallet::new(wd_b.clone(), SinglesigKeys::from_keys(&keys, None)).unwrap();
-    wallet.restore_backup(&backup, "password").unwrap();
-    wallet.flush().await.unwrap();
-    drop(wallet);
+    let wd_b = config_data("backup-b", Regtest);
+    restore_backup(&backup, "password", &wd_b.data_dir)
+        .await
+        .unwrap();
 
-    let loaded = Wallet::load(
-        &wd_b.data_dir,
-        Regtest,
-        &keys.master_fingerprint,
-        mnemonic(&keys),
-    )
-    .await
-    .unwrap();
+    let loaded = Wallet::load(&wd_b.data_dir, &keys.master_fingerprint, mnemonic(&keys))
+        .await
+        .unwrap();
     assert_eq!(loaded.get_descriptors(), source.get_descriptors());
     let got = loaded.get_wallet_data();
     assert_eq!(got.data_dir, wd_b.data_dir);
-    assert_eq!(got.max_allocations_per_utxo, 3);
+    assert_eq!(got.max_allocations_per_utxo, 1);
+    assert!(!loaded.backup_info().unwrap());
+}
+
+#[wasm_bindgen_test]
+async fn restore_reports_failed_save() {
+    let keys = generate_keys(Regtest, WitnessVersion::Taproot);
+    let wd = config_data("restore-save", Regtest);
+    let sk = SinglesigKeys::from_keys(&keys, None);
+    let w = Wallet::new(wd.clone(), sk).await.unwrap();
+    let bytes = w.backup("pw").unwrap();
+    w.flush().await.unwrap();
+    let dir = format!("{}-restored", wd.data_dir);
+    let key = format!("{dir}/{}", keys.master_fingerprint);
+
+    run_js(
+        "globalThis.__put = IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put = function () {
+            throw new DOMException('put rejected', 'UnknownError');
+        };",
+    );
+    let res = restore_backup(&bytes, "pw", &dir).await;
+    run_js("IDBObjectStore.prototype.put = globalThis.__put;");
+    assert!(matches!(res, Err(Error::Persistence { .. })), "{res:?}");
+    assert_eq!(raw_value(&key).await, None);
+}
+
+#[wasm_bindgen_test]
+async fn restore_over_stored_wallet_refuses() {
+    let keys = generate_keys(Regtest, WitnessVersion::Taproot);
+    let wd = config_data("over", Regtest);
+    let mut w = Wallet::new(wd.clone(), SinglesigKeys::from_keys(&keys, None))
+        .await
+        .unwrap();
+    w.get_address().unwrap();
+    let bytes = w.backup("pw").unwrap();
+    w.flush().await.unwrap();
+    let key = w.idb_key();
+
+    // a key with a wallet, then with a damaged value
+    for damaged in [false, true] {
+        if damaged {
+            put_raw_value(&key, "not a snapshot").await;
+        }
+        let before = raw_value(&key).await;
+        assert!(before.is_some());
+        let res = restore_backup(&bytes, "pw", &wd.data_dir).await;
+        assert!(
+            matches!(&res, Err(Error::WalletDirAlreadyExists { path }) if *path == key),
+            "{res:?}"
+        );
+        assert_eq!(raw_value(&key).await, before);
+    }
+
+    // the allocation limit is checked before the stored value is read
+    let wd = WalletData {
+        max_allocations_per_utxo: 0,
+        ..wd
+    };
+    let res = Wallet::new(wd, SinglesigKeys::from_keys(&keys, None)).await;
+    assert!(matches!(res, Err(Error::NoMaxAllocationsPerUtxo)));
 }

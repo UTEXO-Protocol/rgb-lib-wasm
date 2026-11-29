@@ -23,7 +23,7 @@ use rgb_lib_wasm::wallet::{
 };
 use rgb_lib_wasm::{
     AssetSchema, Assignment, BitcoinNetwork, Encryption, Error, TransferStatus, WitnessVersion,
-    generate_keys,
+    generate_keys, restore_keys,
 };
 use utils::*;
 
@@ -76,30 +76,7 @@ async fn simulate_reload(wallet: Wallet, wd: &WalletData) -> Wallet {
     let keys = wallet.get_keys();
     wallet.flush().await.unwrap();
     drop(wallet);
-    Wallet::restore(wd.clone(), keys).await.unwrap()
-}
-
-async fn flushed_wallet_with_asset(name: &str) -> (WalletData, SinglesigKeys, String) {
-    let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
-    let (wd, sk) = test_wallet_data(
-        &keys,
-        vec![AssetSchema::Nia],
-        &format!("/tmp/{name}-{}", js_sys::Date::now()),
-    );
-    let mut wallet = Wallet::new(wd.clone(), sk.clone()).unwrap();
-    let online = wallet.go_online(go_online_options(false)).await.unwrap();
-    fund_and_sync(&mut wallet, &online, "1.0").await;
-    create_utxos(&mut wallet, &online, 1).await;
-    let asset = wallet
-        .issue_asset_nia("STAY".into(), "Stay".into(), 0, vec![1000])
-        .unwrap();
-    wallet.flush().await.unwrap();
-    drop(wallet);
-    (wd, sk, asset.asset_id)
-}
-
-async fn stored_sequence(key: &str) -> u64 {
-    load_snapshot(key).await.unwrap().unwrap().sequence
+    Wallet::new(wd.clone(), keys).await.unwrap()
 }
 
 async fn flushed_empty_wallet(name: &str) -> (WalletData, SinglesigKeys) {
@@ -109,53 +86,16 @@ async fn flushed_empty_wallet(name: &str) -> (WalletData, SinglesigKeys) {
         vec![AssetSchema::Nia],
         &format!("/tmp/{name}-{}", js_sys::Date::now()),
     );
-    let wallet = Wallet::new(wd.clone(), sk.clone()).unwrap();
+    let wallet = Wallet::new(wd.clone(), sk.clone()).await.unwrap();
     wallet.flush().await.unwrap();
     (wd, sk)
-}
-
-/// Test: flush fails when it does not write the snapshot.
-#[wasm_bindgen_test]
-async fn test_flush_errors_when_snapshot_not_written() {
-    let (wd, sk, _) = flushed_wallet_with_asset("flush-unwritten").await;
-    let second = Wallet::new(wd.clone(), sk.clone()).unwrap();
-    let key = second.idb_key();
-    let before = stored_sequence(&key).await;
-    let result = second.flush().await;
-    assert_eq!(stored_sequence(&key).await, before);
-    assert!(
-        matches!(result, Err(Error::Persistence { .. })),
-        "flush returned {result:?} but wrote nothing"
-    );
-}
-
-/// Test: a wallet that did not load the snapshot cannot overwrite it.
-#[wasm_bindgen_test]
-async fn test_unloaded_wallet_cannot_overwrite_snapshot() {
-    let (wd, sk, asset_id) = flushed_wallet_with_asset("flush-overwrite").await;
-    let second = Wallet::new(wd.clone(), sk.clone()).unwrap();
-    let stored = stored_sequence(&second.idb_key()).await;
-    for _ in 0..=stored {
-        let _ = second.flush().await;
-    }
-    drop(second);
-    let restored = Wallet::restore(wd, sk).await.unwrap();
-    let nia = restored
-        .list_assets(vec![AssetSchema::Nia])
-        .unwrap()
-        .nia
-        .unwrap_or_default();
-    assert!(
-        nia.iter().any(|a| a.asset_id == asset_id),
-        "a wallet that did not load the snapshot overwrote it"
-    );
 }
 
 /// Test: a save at or below the stored sequence fails and keeps the snapshot.
 #[wasm_bindgen_test]
 async fn test_stale_save_errors_and_keeps_snapshot() {
     let (wd, sk) = flushed_empty_wallet("flush-stale").await;
-    let key = Wallet::new(wd, sk).unwrap().idb_key();
+    let key = Wallet::new(wd, sk).await.unwrap().idb_key();
     let mut s = load_snapshot(&key).await.unwrap().unwrap();
     let (w, seq) = (s.writer, s.sequence);
     assert!(save_snapshot(&key, &s, Some((w, seq))).await.is_err());
@@ -169,8 +109,8 @@ async fn test_stale_save_errors_and_keeps_snapshot() {
 #[wasm_bindgen_test]
 async fn test_second_loader_cannot_overwrite_winner() {
     let (wd, sk) = flushed_empty_wallet("flush-two-loaders").await;
-    let first = Wallet::restore(wd.clone(), sk.clone()).await.unwrap();
-    let second = Wallet::restore(wd, sk).await.unwrap();
+    let first = Wallet::new(wd.clone(), sk.clone()).await.unwrap();
+    let second = Wallet::new(wd, sk).await.unwrap();
     first.flush().await.unwrap();
     let won = load_snapshot(&first.idb_key()).await.unwrap().unwrap();
     let (ww, ws) = (won.writer, won.sequence);
@@ -190,9 +130,9 @@ async fn test_second_loader_cannot_overwrite_winner() {
         vec![AssetSchema::Nia],
         &format!("/tmp/flush-writer-again-{}", js_sys::Date::now()),
     );
-    let writer = Wallet::new(wd.clone(), sk.clone()).unwrap();
+    let writer = Wallet::new(wd.clone(), sk.clone()).await.unwrap();
     writer.flush().await.unwrap();
-    let loader = Wallet::restore(wd, sk).await.unwrap();
+    let loader = Wallet::new(wd, sk).await.unwrap();
     writer.flush().await.unwrap();
     let newer = load_snapshot(&writer.idb_key()).await.unwrap().unwrap();
     let (nw, ns) = (newer.writer, newer.sequence);
@@ -206,9 +146,9 @@ async fn test_second_loader_cannot_overwrite_winner() {
     assert_eq!((after.writer, after.sequence), (nw, ns));
 }
 
-/// Test: one seed keeps a wallet on each network in one data directory.
+/// Test: `load` needs no network, and `new` with another network on the same key refuses.
 #[wasm_bindgen_test]
-async fn test_one_seed_on_two_networks_in_one_data_dir() {
+async fn new_on_other_network_refuses() {
     let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
     let (regtest, sk) = test_wallet_data(
         &keys,
@@ -217,44 +157,48 @@ async fn test_one_seed_on_two_networks_in_one_data_dir() {
     );
     let testnet = WalletData {
         bitcoin_network: BitcoinNetwork::Testnet,
-        max_allocations_per_utxo: 3,
         ..regtest.clone()
     };
     let fp = &keys.master_fingerprint;
 
-    let mut wallet = Wallet::new(regtest.clone(), sk.clone()).unwrap();
-    let regtest_addr = wallet.get_address().unwrap();
-    assert!(regtest_addr.starts_with("bcrt1"));
+    let mut wallet = Wallet::new(regtest.clone(), sk.clone()).await.unwrap();
+    wallet.get_address().unwrap();
     wallet.flush().await.unwrap();
+    let key = format!("{}/{fp}", regtest.data_dir);
     drop(wallet);
-    let load = Wallet::load(&regtest.data_dir, BitcoinNetwork::Testnet, fp, None).await;
-    assert!(
-        matches!(load, Err(Error::InexistentWalletManifest { .. })),
-        "{:?}",
-        load.err()
+    let stored = |s: rgb_lib_wasm::wallet::idb_store::WalletSnapshot| (s.writer, s.sequence);
+    let before = stored(load_snapshot(&key).await.unwrap().unwrap());
+
+    let loaded = Wallet::load(&regtest.data_dir, fp, None).await.unwrap();
+    assert_eq!(
+        loaded.get_wallet_data().bitcoin_network,
+        BitcoinNetwork::Regtest
     );
+    drop(loaded);
 
-    let mut wallet = Wallet::restore(testnet.clone(), sk.clone()).await.unwrap();
-    let testnet_addr = wallet.get_address().unwrap();
-    assert!(testnet_addr.starts_with("tb1"));
-    wallet.flush().await.unwrap();
-    drop(wallet);
+    // the same mnemonic on mainnet has the same key, and IFA is not allowed there
+    let mainnet = WalletData {
+        bitcoin_network: BitcoinNetwork::Mainnet,
+        supported_schemas: vec![AssetSchema::Nia, AssetSchema::Ifa],
+        ..regtest.clone()
+    };
+    let mainnet_keys = restore_keys(
+        BitcoinNetwork::Mainnet,
+        keys.mnemonic.to_string(),
+        WitnessVersion::Taproot,
+    )
+    .unwrap();
+    let mainnet_sk = SinglesigKeys::from_keys(&mainnet_keys, None);
 
-    let mut wallet = Wallet::restore(testnet, sk.clone()).await.unwrap();
-    let addr = wallet.get_address().unwrap();
-    assert!(addr.starts_with("tb1") && addr != testnet_addr);
-    drop(wallet);
-    let mut wallet = Wallet::restore(regtest.clone(), sk).await.unwrap();
-    let addr = wallet.get_address().unwrap();
-    assert!(addr.starts_with("bcrt1") && addr != regtest_addr);
-    drop(wallet);
-
-    for (network, max) in [(BitcoinNetwork::Regtest, 5), (BitcoinNetwork::Testnet, 3)] {
-        let wallet = Wallet::load(&regtest.data_dir, network, fp, None).await;
-        let data = wallet.unwrap().get_wallet_data();
-        assert_eq!(data.bitcoin_network, network);
-        assert_eq!(data.max_allocations_per_utxo, max);
+    for (wd, sk) in [(testnet, sk), (mainnet, mainnet_sk)] {
+        let res = Wallet::new(wd, sk).await;
+        assert!(
+            matches!(res, Err(Error::BitcoinNetworkMismatch)),
+            "{:?}",
+            res.err()
+        );
     }
+    assert_eq!(stored(load_snapshot(&key).await.unwrap().unwrap()), before);
 }
 
 /// A wallet restored with a thin BDK state (no revealed SPKs) cannot recover its BTC balance
@@ -270,7 +214,7 @@ async fn test_btc_balance_recovers_via_full_scan_after_thin_restore() {
         vec![AssetSchema::Nia],
         &format!("/tmp/fullscan-funded-{unique}"),
     );
-    let mut funded = Wallet::new(wd1.clone(), sk1.clone()).unwrap();
+    let mut funded = Wallet::new(wd1.clone(), sk1.clone()).await.unwrap();
     let funded_online = funded.go_online(go_online_options(false)).await.unwrap();
     let addr = funded.get_address().unwrap();
     fund_address(&addr, "1.0").await;
@@ -286,7 +230,7 @@ async fn test_btc_balance_recovers_via_full_scan_after_thin_restore() {
         vec![AssetSchema::Nia],
         &format!("/tmp/fullscan-thin-{unique}"),
     );
-    let mut thin = Wallet::new(wd2, sk2).unwrap();
+    let mut thin = Wallet::new(wd2, sk2).await.unwrap();
     // no scan: keep the thin state
     let online = thin.go_online(go_online_options(true)).await.unwrap();
 
@@ -325,7 +269,7 @@ async fn test_btc_balance_recovers_via_full_scan_after_thin_restore() {
         vec![AssetSchema::Nia],
         &format!("/tmp/fullscan-checked-{unique}"),
     );
-    let mut checked = Wallet::new(wd3, sk3).unwrap();
+    let mut checked = Wallet::new(wd3, sk3).await.unwrap();
     checked.go_online(go_online_options(false)).await.unwrap();
     assert_eq!(
         checked.get_btc_balance(None, true).await.unwrap(),
@@ -344,7 +288,7 @@ async fn test_persistence_across_reload() {
     let keys_a = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
     let keys_b = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
     let (wd_a, sk_a) = test_wallet_data(&keys_a, vec![AssetSchema::Nia], "/tmp/persist_a");
-    let mut wallet = Wallet::new(wd_a.clone(), sk_a.clone()).unwrap();
+    let mut wallet = Wallet::new(wd_a.clone(), sk_a.clone()).await.unwrap();
     let online = wallet.go_online(go_online_options(false)).await.unwrap();
 
     // Fund, create UTXOs, and issue asset — all in one session
@@ -392,7 +336,7 @@ async fn test_persistence_across_reload() {
 
     // send_begin: Stock should have the contract (this was Bug 2)
     let (wd_b, sk_b) = test_wallet_data(&keys_b, vec![AssetSchema::Nia], "/tmp/persist_b");
-    let mut wallet_b = Wallet::new(wd_b, sk_b).unwrap();
+    let mut wallet_b = Wallet::new(wd_b, sk_b).await.unwrap();
     let online_b = wallet_b.go_online(go_online_options(false)).await.unwrap();
     fund_and_sync(&mut wallet_b, &online_b, "1.0").await;
     create_utxos(&mut wallet_b, &online_b, 5).await;
@@ -453,7 +397,7 @@ async fn test_persistence_across_reload() {
     // === Section 3: Signed PSBT survives reload during send ===
     // Reload wallet A after send_end but before refresh, with no flush
     drop(wallet);
-    let mut wallet = Wallet::restore(wd_a.clone(), sk_a.clone()).await.unwrap();
+    let mut wallet = Wallet::new(wd_a.clone(), sk_a.clone()).await.unwrap();
     let online = wallet.go_online(go_online_options(true)).await.unwrap();
     full_sync(&mut wallet, &online).await;
 
@@ -506,51 +450,37 @@ async fn test_persistence_across_reload() {
     .unwrap();
 
     // Backup
+    let transfers = |w: &Wallet| {
+        serde_json::to_value(
+            w.list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let expected = transfers(&wallet);
     let btc_balance = wallet.get_btc_balance(None, true).await.unwrap();
+    let asset_balance = wallet.get_asset_balance(asset_id.clone()).unwrap();
     let password = "persist_test_pw";
     let backup_bytes = wallet.backup(password).unwrap();
     assert!(!backup_bytes.is_empty());
 
-    // Restore into a wallet with the same keys and an empty data directory
-    let (wd_restored, sk_restored) =
-        test_wallet_data(&keys_a, vec![AssetSchema::Nia], "/tmp/persist_a_restored");
-    let mut fresh_wallet = Wallet::new(wd_restored.clone(), sk_restored.clone()).unwrap();
-    fresh_wallet
-        .go_online(go_online_options(true))
-        .await
-        .unwrap();
-    fresh_wallet
-        .restore_backup(&backup_bytes, password)
-        .unwrap();
+    // Restore into an empty data directory, then load it as a page reload does
+    let mut reloaded = restore_and_load(
+        &backup_bytes,
+        password,
+        &format!("/tmp/persist_a_restored-{}", js_sys::Date::now()),
+        &wallet.get_keys(),
+    )
+    .await;
+    assert_eq!(transfers(&reloaded), expected);
     // No sync yet, so the balance comes from the BDK changeset only
     assert_eq!(
-        fresh_wallet.get_btc_balance(None, true).await.unwrap(),
+        reloaded.get_btc_balance(None, true).await.unwrap(),
         btc_balance
     );
-
-    // Verify restore worked in memory
-    let transfers_after_restore = fresh_wallet
-        .list_transfers(AssetFilter::None, TransferScope::All)
-        .unwrap();
-    assert!(
-        !transfers_after_restore.is_empty(),
-        "Transfers should exist after backup restore"
-    );
-
-    // Reload again with no flush: restore_backup saves the state
-    sleep_ms(3000).await;
-    drop(fresh_wallet);
-    let mut reloaded = Wallet::restore(wd_restored.clone(), sk_restored.clone())
-        .await
-        .unwrap();
-    reloaded.go_online(go_online_options(true)).await.unwrap();
-
-    let transfers_after_reload = reloaded
-        .list_transfers(AssetFilter::None, TransferScope::All)
-        .unwrap();
-    assert!(
-        !transfers_after_reload.is_empty(),
-        "Transfers should survive reload after backup restore"
+    assert_eq!(
+        reloaded.get_asset_balance(asset_id.clone()).unwrap(),
+        asset_balance
     );
 
     let assets_after_reload = reloaded.list_assets(vec![AssetSchema::Nia]).unwrap();
@@ -572,8 +502,8 @@ async fn test_received_contract_survives_reload() {
     let keys_b = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
     let (wd_a, sk_a) = test_wallet_data(&keys_a, vec![AssetSchema::Nia], "/tmp/persist_accept_a");
     let (wd_b, sk_b) = test_wallet_data(&keys_b, vec![AssetSchema::Nia], "/tmp/persist_accept_b");
-    let mut wallet_a = Wallet::new(wd_a, sk_a).unwrap();
-    let mut wallet_b = Wallet::new(wd_b.clone(), sk_b.clone()).unwrap();
+    let mut wallet_a = Wallet::new(wd_a, sk_a).await.unwrap();
+    let mut wallet_b = Wallet::new(wd_b.clone(), sk_b.clone()).await.unwrap();
     let online_a = wallet_a.go_online(go_online_options(false)).await.unwrap();
     let online_b = wallet_b.go_online(go_online_options(false)).await.unwrap();
 
@@ -634,7 +564,7 @@ async fn test_received_contract_survives_reload() {
     drop(wallet_b);
 
     // after a reload the cached consignment completes the receive, with no download
-    let mut wallet_b = Wallet::restore(wd_b.clone(), sk_b.clone()).await.unwrap();
+    let mut wallet_b = Wallet::new(wd_b.clone(), sk_b.clone()).await.unwrap();
     let online_b = wallet_b.go_online(go_online_options(false)).await.unwrap();
     rpc_fail(PROXY_URL, "consignment.get");
     let refresh = wallet_b
@@ -653,7 +583,7 @@ async fn test_received_contract_survives_reload() {
 
     wallet_b.flush().await.unwrap();
     drop(wallet_b);
-    let restored = Wallet::restore(wd_b, sk_b).await.unwrap();
+    let restored = Wallet::new(wd_b, sk_b).await.unwrap();
     assert_eq!(restored.rgb_contract_ids().unwrap(), contract_ids);
 }
 
@@ -673,8 +603,8 @@ async fn test_initiated_send_completes_after_reload() {
         vec![AssetSchema::Nia],
         &format!("/tmp/persist-initiated-b-{unique}"),
     );
-    let mut wallet_a = Wallet::new(wd_a.clone(), sk_a.clone()).unwrap();
-    let mut wallet_b = Wallet::new(wd_b, sk_b).unwrap();
+    let mut wallet_a = Wallet::new(wd_a.clone(), sk_a.clone()).await.unwrap();
+    let mut wallet_b = Wallet::new(wd_b, sk_b).await.unwrap();
     let online_a = wallet_a.go_online(go_online_options(false)).await.unwrap();
     let online_b = wallet_b.go_online(go_online_options(false)).await.unwrap();
 
@@ -769,8 +699,8 @@ async fn incoming_nia(case: &str) -> (Wallet, Online, String, String) {
         vec![AssetSchema::Nia],
         &format!("/tmp/persist-{case}-b-{now}"),
     );
-    let mut a = Wallet::new(wd_a, sk_a).unwrap();
-    let mut b = Wallet::new(wd_b, sk_b).unwrap();
+    let mut a = Wallet::new(wd_a, sk_a).await.unwrap();
+    let mut b = Wallet::new(wd_b, sk_b).await.unwrap();
     let online_a = a.go_online(go_online_options(false)).await.unwrap();
     let online_b = b.go_online(go_online_options(false)).await.unwrap();
     fund_and_sync(&mut a, &online_a, "1.0").await;
@@ -822,7 +752,7 @@ async fn test_issue_after_issue_is_saved() {
         vec![AssetSchema::Nia],
         &format!("/tmp/persist-issues-{}", js_sys::Date::now()),
     );
-    let mut wallet = Wallet::new(wd, sk).unwrap();
+    let mut wallet = Wallet::new(wd, sk).await.unwrap();
     let online = wallet.go_online(go_online_options(false)).await.unwrap();
     fund_and_sync(&mut wallet, &online, "1.0").await;
     create_utxos(&mut wallet, &online, 2).await;
@@ -859,7 +789,7 @@ async fn test_synced_balance_is_saved() {
         vec![AssetSchema::Nia],
         &format!("/tmp/persist-sync-{}", js_sys::Date::now()),
     );
-    let mut wallet = Wallet::new(wd, sk).unwrap();
+    let mut wallet = Wallet::new(wd, sk).await.unwrap();
     let online = wallet.go_online(go_online_options(false)).await.unwrap();
     fund_and_sync(&mut wallet, &online, "1.0").await;
     let live = wallet.get_btc_balance(None, true).await.unwrap();
@@ -911,8 +841,14 @@ async fn test_transfer_progressed_by_refused_fail_is_saved() {
 #[wasm_bindgen_test]
 async fn test_failed_queued_save_is_an_error() {
     let (wd, sk) = flushed_empty_wallet("persist-qfail").await;
-    // this wallet did not load the snapshot, so IndexedDB refuses its writes
-    let mut second = Wallet::new(wd, sk).unwrap();
+    let mut second = Wallet::new(wd.clone(), sk.clone()).await.unwrap();
+    // another wallet saves, so IndexedDB refuses the writes of this one
+    Wallet::new(wd.clone(), sk.clone())
+        .await
+        .unwrap()
+        .flush()
+        .await
+        .unwrap();
     second.get_address().unwrap();
     sleep_ms(3000).await;
     let res = second.get_address();
@@ -931,17 +867,12 @@ async fn test_backup_returns_bytes_when_save_fails() {
         vec![AssetSchema::Nia],
         &format!("/tmp/persist-bfail-{}", js_sys::Date::now()),
     );
-    let mut wallet = Wallet::new(wd.clone(), sk.clone()).unwrap();
+    let mut wallet = Wallet::new(wd.clone(), sk.clone()).await.unwrap();
     wallet.flush().await.unwrap();
     let key = wallet.idb_key();
     let mut own = load_snapshot(&key).await.unwrap().unwrap();
     // another wallet saves, so IndexedDB refuses the writes of this one
-    Wallet::restore(wd, sk)
-        .await
-        .unwrap()
-        .flush()
-        .await
-        .unwrap();
+    Wallet::new(wd, sk).await.unwrap().flush().await.unwrap();
     wallet.get_address().unwrap();
     sleep_ms(3000).await;
     let res = wallet.backup("pw");
@@ -971,8 +902,14 @@ async fn test_backup_returns_bytes_when_save_fails() {
 #[wasm_bindgen_test]
 async fn test_failed_save_of_an_async_call_is_an_error() {
     let (wd, sk) = flushed_empty_wallet("persist-afail").await;
-    // this wallet did not load the snapshot, so IndexedDB refuses its writes
-    let mut second = Wallet::new(wd, sk).unwrap();
+    let mut second = Wallet::new(wd.clone(), sk.clone()).await.unwrap();
+    // another wallet saves, so IndexedDB refuses the writes of this one
+    Wallet::new(wd.clone(), sk.clone())
+        .await
+        .unwrap()
+        .flush()
+        .await
+        .unwrap();
     // no check: its save fails here
     let online = second.go_online(go_online_options(true)).await.unwrap();
     let res = second

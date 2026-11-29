@@ -79,7 +79,7 @@ async fn new_wallet() -> (Wallet, Online) {
 
 async fn new_wallet_as(witness_version: WitnessVersion) -> (Wallet, Online) {
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia], witness_version);
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+    let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let online = wallet.go_online(go_online_options(false)).await.unwrap();
     (wallet, online)
 }
@@ -1300,7 +1300,7 @@ async fn invoice_not_reserved_fail() {
 #[wasm_bindgen_test]
 async fn proxy_auth() {
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia], WitnessVersion::Taproot);
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+    let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let endpoint = transport_endpoint(PROXY_AUTH_URL);
     let mut options = go_online_options(false);
     let online = wallet.go_online(options.clone()).await.unwrap();

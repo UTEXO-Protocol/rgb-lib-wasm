@@ -385,10 +385,15 @@ async fn ifa_burn_with_and_without_reason_settles() {
     // a reload and a restore keep the burns
     wallet.flush().await.unwrap();
     drop(wallet);
-    let wallet = Wallet::restore(wd.clone(), keys.clone()).await.unwrap();
+    let wallet = Wallet::new(wd.clone(), keys.clone()).await.unwrap();
     let backup = wallet.backup("password").unwrap();
-    let mut restored = Wallet::new(wd, keys).unwrap();
-    restored.restore_backup(&backup, "password").unwrap();
+    let restored = restore_and_load(
+        &backup,
+        "password",
+        &format!("{}-restored", wd.data_dir),
+        &keys,
+    )
+    .await;
     let expected = vec![
         (TransferKind::Burn, Some(reason())),
         (TransferKind::Burn, None),
@@ -585,7 +590,7 @@ async fn burn_end_refuses_failed_ended_and_other_operations() {
 
     // a burn of another wallet
     let (other_wd, other_keys) = wallet_data(vec![AssetSchema::Ifa]);
-    let mut other = Wallet::new(other_wd, other_keys).unwrap();
+    let mut other = Wallet::new(other_wd, other_keys).await.unwrap();
     let other_online = other.go_online(go_online_options(false)).await.unwrap();
     assert!(matches!(
         other.burn_end(other_online, signed).await,

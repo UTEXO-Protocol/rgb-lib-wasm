@@ -310,7 +310,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       initWasm, state, log, json,
       showResult, showJson, showError,
       requireWallet, enableBtns, copyOutput,
-      generateKeys, restoreKeys, checkProxyUrl,
+      generateKeys, restoreKeys, restoreBackup, checkProxyUrl,
       validateConsignmentOffchain,
       WasmWallet,
       fillWalletData,
@@ -470,10 +470,19 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
         const arrayBuffer = await file.arrayBuffer();
         const bytes = new Uint8Array(arrayBuffer);
         log('Restoring backup (' + bytes.length + ' bytes)...', 'log-info');
-        state.wallet.restoreBackup(bytes, password);
+        const sk = JSON.parse(document.getElementById('wallet-keys').value);
+        const dir = state.wallet.getWalletData().dataDir + '-restored-' + Date.now();
+        await restoreBackup(bytes, password, dir);
+        try {
+          state.wallet = await WasmWallet.load(dir, sk.masterFingerprint, sk.mnemonic ?? null);
+        } catch (e) {
+          showError('backup-output', 'backup-result',
+            'Restored into ' + dir + '. Load it with the fingerprint of the wallet that made the backup.', e);
+          return;
+        }
         showResult('backup-output', 'backup-result',
-          'Backup restored successfully from "' + file.name + '" (' + bytes.length + ' bytes)');
-        log('Backup restored from "' + file.name + '"', 'log-ok');
+          'Backup restored from "' + file.name + '" (' + bytes.length + ' bytes) into ' + dir);
+        log('Backup restored from "' + file.name + '" into ' + dir, 'log-ok');
       } catch (e) {
         showError('backup-output', 'backup-result', 'Restore failed', e);
       }

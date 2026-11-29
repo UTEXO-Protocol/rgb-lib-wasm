@@ -264,13 +264,6 @@ jobs:
           WASM_BINDGEN_TEST_TIMEOUT: 3600
         run: 'wasm-pack test --headless --firefox --release --lib -- test_mint::'
 
-      # It replays the chain of the release fixtures, so it needs the stack before any other test
-      - name: Run released wallet tests
-        if: matrix.group == 'receive-check'
-        env:
-          WASM_BINDGEN_TEST_TIMEOUT: 1800
-        run: 'wasm-pack test --headless --firefox --release --lib -- test_released:: --include-ignored'
-
       - name: Run receive check tests
         if: matrix.group == 'receive-check'
         env:

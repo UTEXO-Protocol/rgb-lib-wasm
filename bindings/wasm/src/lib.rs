@@ -300,6 +300,18 @@ pub fn restore_keys(
     to_js(&keys)
 }
 
+/// Restore an encrypted backup into `dataDir`. Open the wallet with `WasmWallet.load`.
+#[wasm_bindgen(js_name = "restoreBackup")]
+pub async fn restore_backup(
+    backup_bytes: Vec<u8>,
+    password: String,
+    data_dir: String,
+) -> Result<(), JsValue> {
+    rgb_lib_wasm::wallet::restore_backup(&backup_bytes, &password, &data_dir)
+        .await
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
 #[wasm_bindgen]
 pub struct WasmWallet {
     inner: RefCell<Wallet>,
@@ -307,31 +319,15 @@ pub struct WasmWallet {
 
 #[wasm_bindgen]
 impl WasmWallet {
-    /// Create a new RGB wallet from a JSON-encoded WalletData and SinglesigKeys.
-    /// It does not load IndexedDB and cannot save over a stored snapshot; use `create()`.
-    #[wasm_bindgen(constructor)]
-    pub fn new(wallet_data_json: &str, keys_json: &str) -> Result<WasmWallet, JsValue> {
-        let wd: WalletData = serde_json::from_str(wallet_data_json)
-            .map_err(|e| JsValue::from_str(&format!("Invalid WalletData JSON: {e}")))?;
-        let keys: SinglesigKeys = serde_json::from_str(keys_json)
-            .map_err(|e| JsValue::from_str(&format!("Invalid SinglesigKeys JSON: {e}")))?;
-        let wallet = Wallet::new(wd, keys).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        Ok(WasmWallet {
-            inner: RefCell::new(wallet),
-        })
-    }
-
-    /// Create a new RGB wallet with IndexedDB state restoration.
-    ///
-    /// Like `new()`, but asynchronously checks IndexedDB for a previously saved
-    /// snapshot and restores it, so wallet state survives page refreshes.
+    /// Open the wallet stored under `<dataDir>/<masterFingerprint>`, or create one, from a
+    /// JSON-encoded WalletData and SinglesigKeys.
     #[wasm_bindgen(js_name = "create")]
     pub async fn create(wallet_data_json: &str, keys_json: &str) -> Result<WasmWallet, JsValue> {
         let wd: WalletData = serde_json::from_str(wallet_data_json)
             .map_err(|e| JsValue::from_str(&format!("Invalid WalletData JSON: {e}")))?;
         let keys: SinglesigKeys = serde_json::from_str(keys_json)
             .map_err(|e| JsValue::from_str(&format!("Invalid SinglesigKeys JSON: {e}")))?;
-        let wallet = Wallet::restore(wd, keys)
+        let wallet = Wallet::new(wd, keys)
             .await
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         Ok(WasmWallet {
@@ -344,14 +340,10 @@ impl WasmWallet {
     #[wasm_bindgen(js_name = "load")]
     pub async fn load(
         data_dir: &str,
-        bitcoin_network: &str,
         master_fingerprint: &str,
         mnemonic: Option<String>,
     ) -> Result<WasmWallet, JsValue> {
-        let bitcoin_network = bitcoin_network
-            .parse::<rgb_lib_wasm::BitcoinNetwork>()
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let wallet = Wallet::load(data_dir, bitcoin_network, master_fingerprint, mnemonic)
+        let wallet = Wallet::load(data_dir, master_fingerprint, mnemonic)
             .await
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         Ok(WasmWallet {
@@ -1637,15 +1629,6 @@ impl WasmWallet {
         self.inner
             .borrow()
             .backup(password)
-            .map_err(|e| JsValue::from_str(&e.to_string()))
-    }
-
-    /// Restore wallet state from an encrypted backup.
-    #[wasm_bindgen(js_name = "restoreBackup")]
-    pub fn restore_backup(&self, backup_bytes: &[u8], password: &str) -> Result<(), JsValue> {
-        self.inner
-            .borrow_mut()
-            .restore_backup(backup_bytes, password)
             .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 

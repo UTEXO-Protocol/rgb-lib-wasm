@@ -25,8 +25,6 @@ mod test_link;
 #[cfg(all(test, target_arch = "wasm32"))]
 mod test_mint;
 #[cfg(all(test, target_arch = "wasm32"))]
-mod test_released;
-#[cfg(all(test, target_arch = "wasm32"))]
 mod test_send;
 #[cfg(all(test, target_arch = "wasm32"))]
 mod test_vanilla;
@@ -35,6 +33,7 @@ pub mod vss;
 pub use crate::no_wallet::{
     Invoice, InvoiceData, Outpoint, RecipientInfo, RecipientType, TransportEndpoint,
 };
+pub use backup::restore_backup;
 pub use offline::*;
 #[cfg(feature = "esplora")]
 pub use online::*;

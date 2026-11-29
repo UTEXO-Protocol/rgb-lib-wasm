@@ -19,13 +19,13 @@ use rgb_lib_wasm_bindings::{
     fill_spv_proofs, inspect_consignment, inspect_fascia, max_expiration_secs,
 };
 
-fn wallet() -> WasmWallet {
-    wallet_with_schemas(vec![AssetSchema::Nia])
+async fn wallet() -> WasmWallet {
+    wallet_with_schemas(vec![AssetSchema::Nia]).await
 }
 
-fn wallet_with_schemas(supported_schemas: Vec<AssetSchema>) -> WasmWallet {
+async fn wallet_with_schemas(supported_schemas: Vec<AssetSchema>) -> WasmWallet {
     let (wd, keys) = wallet_json(supported_schemas);
-    WasmWallet::new(&wd, &keys).unwrap()
+    WasmWallet::create(&wd, &keys).await.unwrap()
 }
 
 fn wallet_json(supported_schemas: Vec<AssetSchema>) -> (String, String) {
@@ -84,7 +84,7 @@ async fn full_sync(wallet: &WasmWallet, online: &JsValue) {
 
 #[wasm_bindgen_test]
 async fn witness_receive_takes_number_bigint_and_string() {
-    let wallet = wallet();
+    let wallet = wallet().await;
     let online = online(&wallet).await;
     let exp = now_secs() + 100_000;
     for v in [
@@ -121,7 +121,7 @@ async fn witness_receive_takes_number_bigint_and_string() {
 
 #[wasm_bindgen_test]
 async fn receive_rejects_malformed_expiration() {
-    let wallet = wallet();
+    let wallet = wallet().await;
     let e = err(wallet
         .witness_receive(
             JsValue::NULL,
@@ -141,7 +141,7 @@ async fn receive_rejects_malformed_expiration() {
 
 #[wasm_bindgen_test]
 async fn receive_takes_an_optional_online_and_an_encryption() {
-    let wallet = wallet();
+    let wallet = wallet().await;
     let exp = JsValue::from_f64((now_secs() + 100_000) as f64);
     // the invoice is reserved on the proxy, so the wallet needs to be online
     for online in [JsValue::NULL, JsValue::UNDEFINED] {
@@ -232,13 +232,13 @@ async fn address_reuse_settings_and_parameter() {
     for setting in settings {
         wd.as_object_mut().unwrap().remove(setting);
     }
-    let wallet = WasmWallet::new(&wd.to_string(), &keys).unwrap();
+    let wallet = WasmWallet::create(&wd.to_string(), &keys).await.unwrap();
     let data = wallet.get_wallet_data().unwrap();
     for setting in settings {
         assert_eq!(prop(&data, setting).as_bool(), Some(false));
         wd[setting] = serde_json::Value::Bool(true);
     }
-    let wallet = WasmWallet::new(&wd.to_string(), &keys).unwrap();
+    let wallet = WasmWallet::create(&wd.to_string(), &keys).await.unwrap();
     let data = wallet.get_wallet_data().unwrap();
     for setting in settings {
         assert_eq!(prop(&data, setting).as_bool(), Some(true));
@@ -268,7 +268,7 @@ async fn address_reuse_settings_and_parameter() {
 
 #[wasm_bindgen_test]
 async fn go_online_reads_options_object() {
-    let wallet = wallet_with_schemas(vec![AssetSchema::Bfa]);
+    let wallet = wallet_with_schemas(vec![AssetSchema::Bfa]).await;
     let options = js_sys::JSON::parse(
         r#"{"indexerConfig":{"Esplora":{"url":"http://127.0.0.1:1"}},"skipConsistencyCheck":true,
         "proxyAuthKeys":{}}"#,
@@ -309,7 +309,7 @@ async fn go_online_reads_options_object() {
 
 #[wasm_bindgen_test]
 async fn save_new_asset_reads_arguments() {
-    let wallet = wallet();
+    let wallet = wallet().await;
     let txid = "00".repeat(32);
     let e = err(wallet
         .save_new_asset(JsValue::NULL, &[0u8; 4], &txid)
@@ -319,8 +319,9 @@ async fn save_new_asset_reads_arguments() {
 }
 
 #[wasm_bindgen_test]
-fn get_received_mint_is_empty_when_unknown() {
+async fn get_received_mint_is_empty_when_unknown() {
     let mints: js_sys::Array = wallet()
+        .await
         .get_received_mint("unknown")
         .unwrap()
         .dyn_into()
@@ -329,8 +330,8 @@ fn get_received_mint_is_empty_when_unknown() {
 }
 
 #[wasm_bindgen_test]
-fn get_consignment_fails_for_unknown_transfer() {
-    let e = err(wallet().get_consignment(999).unwrap_err());
+async fn get_consignment_fails_for_unknown_transfer() {
+    let e = err(wallet().await.get_consignment(999).unwrap_err());
     assert!(
         e.starts_with("Batch transfer with idx 999 not found"),
         "{e}"
@@ -338,20 +339,21 @@ fn get_consignment_fails_for_unknown_transfer() {
 }
 
 #[wasm_bindgen_test]
-fn list_asset_media_fails_for_unknown_asset() {
-    let e = err(wallet().list_asset_media("rgb:unknown").unwrap_err());
+async fn list_asset_media_fails_for_unknown_asset() {
+    let e = err(wallet().await.list_asset_media("rgb:unknown").unwrap_err());
     assert!(e.starts_with("Asset with id rgb:unknown not found"), "{e}");
 }
 
 #[wasm_bindgen_test]
-fn export_contract_fails_for_unknown_asset() {
-    let e = err(wallet().export_contract("rgb:unknown").unwrap_err());
+async fn export_contract_fails_for_unknown_asset() {
+    let e = err(wallet().await.export_contract("rgb:unknown").unwrap_err());
     assert!(e.starts_with("Asset with id rgb:unknown not found"), "{e}");
 }
 
 #[wasm_bindgen_test]
-fn import_contract_fails_for_invalid_bytes() {
+async fn import_contract_fails_for_invalid_bytes() {
     let e = err(wallet()
+        .await
         .import_contract(b"not a contract", vec![])
         .unwrap_err());
     assert_eq!(e, "Invalid contract");
@@ -382,11 +384,13 @@ fn exported_contract_to_js_gives_uint8_arrays() {
 }
 
 #[wasm_bindgen_test]
-fn get_keys_hides_mnemonic() {
+async fn get_keys_hides_mnemonic() {
     let (wd, keys) = wallet_json(vec![AssetSchema::Nia]);
     let mut keys: SinglesigKeys = serde_json::from_str(&keys).unwrap();
     keys.vanilla_keychain = Some(1);
-    let wallet = WasmWallet::new(&wd, &serde_json::to_string(&keys).unwrap()).unwrap();
+    let wallet = WasmWallet::create(&wd, &serde_json::to_string(&keys).unwrap())
+        .await
+        .unwrap();
     let data = wallet.get_keys().unwrap();
     let mnemonic = js_sys::Reflect::get(&data, &JsValue::from_str("mnemonic")).unwrap();
     assert!(mnemonic.is_null(), "getKeys returns the mnemonic");
@@ -418,15 +422,16 @@ fn keys_take_witness_version() {
 }
 
 #[wasm_bindgen_test]
-fn get_descriptors_match_rust() {
+async fn get_descriptors_match_rust() {
     let (wd, keys) = wallet_json(vec![AssetSchema::Nia]);
-    let wallet = WasmWallet::new(&wd, &keys).unwrap();
+    let wallet = WasmWallet::create(&wd, &keys).await.unwrap();
     let descriptors: WalletDescriptors =
         serde_wasm_bindgen::from_value(wallet.get_descriptors().unwrap()).unwrap();
     let rust = rgb_lib_wasm::Wallet::new(
         serde_json::from_str(&wd).unwrap(),
         serde_json::from_str(&keys).unwrap(),
     )
+    .await
     .unwrap();
     assert_eq!(descriptors, rust.get_descriptors());
 }
@@ -443,17 +448,31 @@ async fn load_restores_flushed_wallet() {
         .unwrap()
         .master_fingerprint;
 
-    let loaded = WasmWallet::load(&data.data_dir, "regtest", &fingerprint, None)
+    let loaded = WasmWallet::load(&data.data_dir, &fingerprint, None)
         .await
         .unwrap();
-    assert_eq!(
-        String::from(js_sys::JSON::stringify(&loaded.get_wallet_data().unwrap()).unwrap()),
-        wd
-    );
+    let stored = |w: &WasmWallet| {
+        String::from(js_sys::JSON::stringify(&w.get_wallet_data().unwrap()).unwrap())
+    };
+    assert_eq!(stored(&loaded), wd);
+
+    // a restore into another directory loads with the same data
+    let bytes = wallet.backup("pw").unwrap();
+    let dir2 = format!("{}-restored", data.data_dir);
+    rgb_lib_wasm_bindings::restore_backup(bytes, "pw".into(), dir2.clone())
+        .await
+        .unwrap();
+    let restored = WasmWallet::load(&dir2, &fingerprint, None).await.unwrap();
+    let expected = serde_json::to_string(&WalletData {
+        data_dir: dir2,
+        ..data
+    })
+    .unwrap();
+    assert_eq!(stored(&restored), expected);
 }
 
 #[wasm_bindgen_test]
-fn allow_reckless_schemas_opens_mainnet_ifa() {
+async fn allow_reckless_schemas_opens_mainnet_ifa() {
     let base: WalletData =
         serde_json::from_str(&wallet_json(vec![AssetSchema::Nia, AssetSchema::Ifa]).0).unwrap();
     let keys = generate_keys(BitcoinNetwork::Mainnet, WitnessVersion::Taproot);
@@ -468,16 +487,19 @@ fn allow_reckless_schemas_opens_mainnet_ifa() {
         .remove("allowRecklessSchemas")
         .unwrap();
     assert_eq!(
-        err(WasmWallet::new(&json.to_string(), &keys).err().unwrap()),
+        err(WasmWallet::create(&json.to_string(), &keys)
+            .await
+            .err()
+            .unwrap()),
         "Cannot use Ifa schema on mainnet"
     );
     json["allowRecklessSchemas"] = true.into();
-    assert!(WasmWallet::new(&json.to_string(), &keys).is_ok());
+    assert!(WasmWallet::create(&json.to_string(), &keys).await.is_ok());
 }
 
 #[wasm_bindgen_test]
-fn pending_vanilla_txs_list_and_abort() {
-    let wallet = wallet();
+async fn pending_vanilla_txs_list_and_abort() {
+    let wallet = wallet().await;
     let pending = js_sys::Array::from(&wallet.list_pending_vanilla_txs().unwrap());
     assert_eq!(pending.length(), 0);
     let e = err(wallet
@@ -514,27 +536,18 @@ async fn wallet_builds_after_trap() {
     assert!(trap.call0(&JsValue::NULL).is_err());
 
     let (json, keys) = wallet_json(vec![AssetSchema::Nia]);
-    let (json_new, keys_new) = (json.clone(), keys.clone());
-    let build: js_sys::Function =
-        Closure::once_into_js(move || WasmWallet::new(&json_new, &keys_new).is_ok())
-            .unchecked_into();
-    assert_eq!(
-        build.call0(&JsValue::NULL).ok().and_then(|v| v.as_bool()),
-        Some(true),
-        "no wallet after a trap"
-    );
     assert!(WasmWallet::create(&json, &keys).await.is_ok());
 }
 
 #[wasm_bindgen_test]
-fn sign_psbt_reads_sign_options() {
+async fn sign_psbt_reads_sign_options() {
     use rgb_lib_wasm::bitcoin::{
         Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid, absolute::LockTime,
         psbt::Psbt, transaction::Version,
     };
     use std::str::FromStr;
 
-    let w = wallet();
+    let w = wallet().await;
     let psbt = Psbt::from_unsigned_tx(Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
@@ -599,7 +612,7 @@ fn inspect_consignment_js() {
 }
 
 #[wasm_bindgen_test]
-fn inspect_fascia_js() {
+async fn inspect_fascia_js() {
     let psbt = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/fixtures/inspection/fascia_send.psbt"
@@ -641,7 +654,7 @@ fn inspect_fascia_js() {
         .contains("Invalid fascia")
     );
     assert!(inspect_fascia(psbt, fascia, None, u64::MAX, u32::MAX, "Bogus").is_err());
-    let w = wallet();
+    let w = wallet().await;
     let size = fascia.len() as u64;
     let too_large = format!("larger than the max allowed size of {} bytes", size - 1);
     assert!(
@@ -676,8 +689,8 @@ fn inspect_fascia_js() {
 }
 
 #[wasm_bindgen_test]
-fn inspect_psbt_js() {
-    let w = wallet();
+async fn inspect_psbt_js() {
+    let w = wallet().await;
     let psbt = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/fixtures/inspection/psbt_send.psbt"
@@ -737,7 +750,7 @@ fn prop(v: &JsValue, key: &str) -> JsValue {
 }
 
 async fn funded_wallet(supported_schemas: Vec<AssetSchema>) -> (WasmWallet, JsValue) {
-    let wallet = wallet_with_schemas(supported_schemas);
+    let wallet = wallet_with_schemas(supported_schemas).await;
     let online = online(&wallet).await;
     let address = wallet.get_address().unwrap();
     helper_post(
@@ -938,7 +951,7 @@ async fn inflate_begin_returns_result_object() {
 
 #[wasm_bindgen_test]
 async fn listing_sync_and_send_end_take_js_values() {
-    let wallet = wallet();
+    let wallet = wallet().await;
     let online = online(&wallet).await;
     let pay = async || {
         let address = wallet.get_address().unwrap();
@@ -1078,7 +1091,7 @@ async fn fill_spv_proofs_reads_arguments() {
 
 #[wasm_bindgen_test]
 async fn one_step_calls_need_online() {
-    let wallet = wallet();
+    let wallet = wallet().await;
     let online = || {
         serde_wasm_bindgen::to_value(&Online {
             id: 1,
@@ -1167,6 +1180,7 @@ async fn one_step_calls_return_results() {
         .drain_to(
             online.clone(),
             &wallet_with_schemas(vec![AssetSchema::Nia])
+                .await
                 .get_address()
                 .unwrap(),
             1,
@@ -1177,7 +1191,7 @@ async fn one_step_calls_return_results() {
 }
 
 async fn funded_with(btc: &str) -> (WasmWallet, JsValue) {
-    let wallet = wallet();
+    let wallet = wallet().await;
     let online = online(&wallet).await;
     let address = wallet.get_address().unwrap();
     helper_post(
@@ -1297,7 +1311,7 @@ async fn refresh_reports_proxy_failures_to_js() {
         }"#,
     )
     .unwrap();
-    let wallet = wallet();
+    let wallet = wallet().await;
     let online = online(&wallet).await;
     let mut idxs = vec![];
     for port in 1..=6 {
@@ -1445,7 +1459,7 @@ fn full_scan() -> JsValue {
 #[wasm_bindgen_test]
 async fn signal_abort_controller_stops_go_online_in_flight() {
     abort_stub(true);
-    let wallet = wallet();
+    let wallet = wallet().await;
     let signal = js_signal(
         "(() => { const c = new AbortController(); setTimeout(() => c.abort(), 300); \
          return c.signal; })()",
@@ -1466,7 +1480,7 @@ async fn signal_abort_controller_stops_go_online_in_flight() {
 #[wasm_bindgen_test]
 async fn signal_timeout_stops_sync() {
     abort_stub(false);
-    let wallet = wallet();
+    let wallet = wallet().await;
     let online = wallet.go_online(abort_options(), None).await.unwrap();
     stub_set_stall(true);
     let res = wallet
@@ -1487,7 +1501,7 @@ async fn signal_timeout_stops_sync() {
 async fn signal_already_aborted_stops_every_call() {
     use rgb_lib_wasm::{Encryption, wallet::Recipient};
     abort_stub(false);
-    let wallet = wallet();
+    let wallet = wallet().await;
     let online = serde_wasm_bindgen::to_value(&Online {
         id: 1,
         indexer_url: ABORT_URL.to_string(),
@@ -1569,7 +1583,7 @@ async fn signal_already_aborted_stops_every_call() {
 #[wasm_bindgen_test]
 async fn signal_refuses_a_fake_signal() {
     abort_stub(false);
-    let wallet = wallet();
+    let wallet = wallet().await;
     let online = wallet.go_online(abort_options(), None).await.unwrap();
     for fake in ["({})", "Object.create(AbortSignal.prototype)"] {
         let res = wallet
@@ -1900,8 +1914,8 @@ async fn backup_store_version_survives_reload() {
 }
 
 #[wasm_bindgen_test]
-fn backup_store_refuses_incomplete_store() {
-    let wallet = wallet();
+async fn backup_store_refuses_incomplete_store() {
+    let wallet = wallet().await;
     let key_hex = "11".repeat(32);
     assert!(
         wallet
@@ -1953,7 +1967,7 @@ async fn backup_store_calls_are_serialized() {
     let dest = Dest::new(true);
     let store = dest.memory.clone().unwrap();
     run_on(&store, "s.delayMs = 50;");
-    let wallet = std::rc::Rc::new(wallet());
+    let wallet = std::rc::Rc::new(wallet().await);
     dest.configure(&wallet);
     let w1 = wallet.clone();
     let backup = wasm_bindgen_futures::future_to_promise(async move { w1.vss_backup().await });
