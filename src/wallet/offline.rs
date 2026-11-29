@@ -11,8 +11,6 @@ pub(crate) const MEDIA_DIR: &str = "media_files";
 const TRANSFERS_DIR: &str = "transfers";
 const ASSETS_DIR: &str = "assets";
 
-const MIN_BTC_REQUIRED: u64 = 2000;
-
 /// Seconds a deadline must have passed on the local clock before the proxy deadline counts as
 /// passed. It matches the proxy's timestamp tolerance.
 #[cfg(feature = "esplora")]
@@ -1707,6 +1705,11 @@ impl Wallet {
         &self,
         transport_endpoints: &[String],
     ) -> Result<(), Error> {
+        if transport_endpoints.iter().any(String::is_empty) {
+            return Err(Error::InvalidTransportEndpoints {
+                details: s!("transport endpoints cannot be empty strings"),
+            });
+        }
         if transport_endpoints.is_empty() {
             return Err(Error::InvalidTransportEndpoints {
                 details: s!("must provide at least a transport endpoint"),
@@ -1734,13 +1737,6 @@ impl Wallet {
 
     pub(crate) fn internal_unspents(&self) -> impl Iterator<Item = LocalOutput> + '_ {
         self.filter_unspents(KeychainKind::Internal)
-    }
-
-    pub(crate) fn get_uncolorable_btc_sum(&self) -> Result<u64, Error> {
-        Ok(self
-            .internal_unspents()
-            .map(|u| u.txout.value.to_sat())
-            .sum())
     }
 
     /// The maximum number of allocations a UTXO can hold and still be spent.
@@ -1785,18 +1781,6 @@ impl Wallet {
             })
             .cloned()
             .collect())
-    }
-
-    pub(crate) fn detect_btc_unspendable_err(&self) -> Result<Error, Error> {
-        let available = self.get_uncolorable_btc_sum()?;
-        Ok(if available < MIN_BTC_REQUIRED {
-            Error::InsufficientBitcoins {
-                needed: MIN_BTC_REQUIRED,
-                available,
-            }
-        } else {
-            Error::InsufficientAllocationSlots
-        })
     }
 }
 
@@ -1879,7 +1863,7 @@ impl Wallet {
                 }
                 Ok(selected.clone().utxo)
             }
-            None => Err(self.detect_btc_unspendable_err()?),
+            None => Err(Error::InsufficientAllocationSlots),
         }
     }
 
@@ -1970,12 +1954,17 @@ impl Wallet {
     }
 
     fn _check_contract_address(&self, contract_address: String) -> Result<EvmAddress, Error> {
-        if !contract_address.starts_with("0x") {
-            return Err(Error::InvalidEvmContractAddress {
+        let hex_part = contract_address.strip_prefix("0x").ok_or_else(|| {
+            Error::InvalidEvmContractAddress {
                 details: s!("address must start with 0x"),
+            }
+        })?;
+        if hex_part.len() != 40 || !hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(Error::InvalidEvmContractAddress {
+                details: s!("address must be 20 hex-encoded bytes"),
             });
         }
-        EvmAddress::from_str(&contract_address).map_err(|e| Error::InvalidEvmContractAddress {
+        EvmAddress::from_str(hex_part).map_err(|e| Error::InvalidEvmContractAddress {
             details: e.to_string(),
         })
     }
@@ -2740,13 +2729,12 @@ impl Wallet {
         let text = RicardianContract::default();
         let terms = self.new_asset_terms(text, None);
         let bfa_ticker = self._check_unicode_ticker(ticker.clone())?;
-        let bfa_name = self._check_name(name.clone())?;
-        let bfa_precision = self._check_precision(precision)?;
-
         let bridge_location = BridgeLocation::Evm(EvmContract {
             chain_id,
             address: self._check_contract_address(contract_address)?,
         });
+        let bfa_name = self._check_name(name.clone())?;
+        let bfa_precision = self._check_precision(precision)?;
 
         let mut builder = ContractBuilder::with(
             Identity::default(),
@@ -4241,6 +4229,11 @@ impl Wallet {
         // A reused address is paid by the transfers of each invoice on it.
         // Each operation needs its own seal blinding.
         let reused_address = address.is_some();
+        if reused_address && recipient_type != RecipientType::Witness {
+            return Err(Error::UnsupportedAddressReuse {
+                details: s!("only witness receives can reuse an address"),
+            });
+        }
         if reused_address && transport_endpoints.is_empty() {
             return Err(Error::UnsupportedAddressReuse {
                 details: s!("a witness receive reusing an address requires transport endpoints"),
@@ -4405,7 +4398,9 @@ impl Wallet {
                 _ => return Err(Error::InvalidAssignment),
             };
             let created_at = now().unix_timestamp();
-            if expiration_timestamp < created_at {
+            if expiration_timestamp < created_at
+                || expiration_timestamp > created_at + i64::from(MAX_EXPIRATION_SECS)
+            {
                 return Err(Error::InvalidExpiration);
             }
             invoice_builder = invoice_builder.set_expiry_timestamp(expiration_timestamp);
@@ -6022,23 +6017,52 @@ mod receive_expiration_tests {
     }
 
     #[test]
-    fn receive_past_expiration_fails() {
+    fn receive_expiration_out_of_range_fails() {
         let mut wallet = make_test_wallet();
         let online = online(&mut wallet);
+        let (server, mocks) = proxy_with_quota(1, 100);
+        let now = now().unix_timestamp() as u64;
+        for expiration in [now - 1, now + MAX_EXPIRATION_SECS as u64 + 100] {
+            let result = crate::block_on(wallet.witness_receive(
+                Some(online.clone()),
+                None,
+                Assignment::Any,
+                expiration,
+                vec![format!("rpc://{}", server.host_with_port())],
+                1,
+                None,
+                None,
+                None,
+            ));
+            assert!(matches!(result, Err(Error::InvalidExpiration)));
+        }
+        assert!(!mocks[1].matched());
+        let db_data = wallet.database.get_db_data(false).unwrap();
+        assert!(db_data.batch_transfers.is_empty());
+    }
+
+    #[test]
+    fn receive_refuses_empty_endpoint() {
+        let mut wallet = make_test_wallet();
+        let online = online(&mut wallet);
+        // over the endpoint limit, with the empty string last
         let result = crate::block_on(wallet.witness_receive(
             Some(online),
             None,
             Assignment::Any,
-            now().unix_timestamp() as u64 - 1,
-            vec![s!("rpc://127.0.0.1")],
+            now().unix_timestamp() as u64 + 100_000,
+            vec![s!("rpc://a"), s!("rpc://b"), s!("rpc://c"), s!("")],
             1,
             None,
             None,
             None,
         ));
-        assert!(matches!(result, Err(Error::InvalidExpiration)));
-        let db_data = wallet.database.get_db_data(false).unwrap();
-        assert!(db_data.batch_transfers.is_empty());
+        match result {
+            Err(Error::InvalidTransportEndpoints { details }) => {
+                assert_eq!(details, "transport endpoints cannot be empty strings")
+            }
+            other => panic!("unexpected {:?}", other.err()),
+        }
     }
 
     #[test]
@@ -6257,6 +6281,13 @@ mod receive_expiration_tests {
         let witness = RecipientType::Witness;
         let d1 = receive_at(&mut wallet, endpoints.clone(), witness, None).unwrap();
         wallet.store_receive_transfer(&d1, 1).unwrap();
+        let blind = RecipientType::Blind;
+        match receive_at(&mut wallet, endpoints.clone(), blind, d1.address.clone()) {
+            Err(Error::UnsupportedAddressReuse { details }) => {
+                assert_eq!(details, "only witness receives can reuse an address")
+            }
+            other => panic!("unexpected {:?}", other.err()),
+        }
         match receive_at(&mut wallet, vec![], witness, d1.address) {
             Err(Error::UnsupportedAddressReuse { details }) => assert_eq!(
                 details,
@@ -6389,10 +6420,10 @@ mod receive_expiration_tests {
         for _ in 0..3 {
             blind_receive(&mut wallet, max - 1).unwrap();
         }
-        // No UTXO has room for 2. The wallet has no bitcoins to color a new one.
+        // No UTXO has room for 2.
         assert!(matches!(
             blind_receive(&mut wallet, 2),
-            Err(Error::InsufficientBitcoins { .. })
+            Err(Error::InsufficientAllocationSlots)
         ));
         blind_receive(&mut wallet, 1).unwrap();
     }
@@ -6554,12 +6585,12 @@ mod inspect_psbt_tests {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod export_contract_tests {
+pub(crate) mod export_contract_tests {
     use super::test_wallet::{add_fake_txos, media_attachment, set_media, state};
     use super::*;
     use crate::keys::generate_keys;
 
-    fn exporting_wallet() -> Wallet {
+    pub(crate) fn exporting_wallet() -> Wallet {
         let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
         let wd = WalletData {
             data_dir: s!(":memory:"),

@@ -544,8 +544,6 @@ async fn witness_receive_of_empty_recipient()
     let (wallet, online) = sender().await;
     let asset_id = issue(&wallet);
     let (mut rcv, rcv_online) = new_wallet().await;
-    // the vanilla funds make the wallet report the lack of allocation slots
-    fund_and_sync(&mut rcv, &rcv_online, "0.1").await;
     let data = witness_rcv(
         &mut rcv,
         &rcv_online,
