@@ -62,8 +62,12 @@ fn parse_block_number(hex_block: &str) -> Result<u64, Error> {
 fn abi_word(data: &str, index: usize) -> Result<[u8; 32], Error> {
     // slice bytes: a str slice can split a multi-byte char and panic
     let hex = strip_hex_prefix(data, "ABI data")?.as_bytes();
-    let start = index * 64;
-    let end = start + 64;
+    // the index can come from the data, as an array offset
+    let end = index
+        .checked_add(1)
+        .and_then(|words| words.checked_mul(64))
+        .ok_or_else(|| abi_error("word index out of range"))?;
+    let start = end - 64;
     if hex.len() < end {
         return Err(Error::Network {
             details: format!("ABI data too short: expected at least {end} hex chars"),
@@ -82,7 +86,7 @@ fn abi_word_u64(data: &str, index: usize) -> Result<Option<u64>, Error> {
     if word[..24].iter().any(|b| *b != 0) {
         return Ok(None);
     }
-    Ok(Some(u64::from_be_bytes(word[24..32].try_into().unwrap())))
+    Ok(word.last_chunk().copied().map(u64::from_be_bytes))
 }
 
 /// An entry of a reject list kept by an `IRgbRejectList` EVM contract (`IRgbRejectList.Entry`).
@@ -118,13 +122,23 @@ fn abi_word_u16(data: &str, index: usize) -> Result<u16, Error> {
 /// Decode the result of `entries(uint256,uint256)`, an ABI-encoded
 /// `(bytes32, uint16, uint16, bool)[]`: the array offset, its length, then four words per entry.
 fn decode_reject_list_entries(data: &str) -> Result<Vec<EvmRejectListEntry>, Error> {
-    let offset = abi_word_u64(data, 0)?
+    // check the offset and the length against the data size before they make an index
+    let words = strip_hex_prefix(data, "ABI data")?.len() / 64;
+    let len_index = abi_word_u64(data, 0)?
         .filter(|o| o % 32 == 0)
+        .and_then(|o| usize::try_from(o / 32).ok())
+        .filter(|i| *i < words)
         .ok_or_else(|| abi_error("bad array offset"))?;
-    let len_index = (offset / 32) as usize;
-    let len = abi_word_u64(data, len_index)?.ok_or_else(|| abi_error("bad array length"))?;
+    let len = abi_word_u64(data, len_index)?
+        .and_then(|l| usize::try_from(l).ok())
+        .filter(|l| {
+            l.checked_mul(4)
+                .and_then(|entry_words| entry_words.checked_add(len_index + 1))
+                .is_some_and(|end| end <= words)
+        })
+        .ok_or_else(|| abi_error("bad array length"))?;
     let mut entries = vec![];
-    for i in 0..len as usize {
+    for i in 0..len {
         let base = len_index + 1 + 4 * i;
         let opout = Opout {
             op: OpId::from(abi_word(data, base)?),
@@ -652,6 +666,24 @@ impl ResolveClaim for MintClaimResolver {
     }
 }
 
+/// Refuse an offset or a length past the data. It runs on wasm32 too, where `usize` is 32 bits.
+#[cfg(test)]
+pub(crate) fn check_abi_bounds() {
+    for offset in [1u64 << 63, u64::MAX - 31, 96] {
+        let bad_offset = format!("0x{offset:064x}{:064x}", 0);
+        assert!(
+            matches!(decode_reject_list_entries(&bad_offset), Err(Error::Network { ref details }) if details.contains("bad array offset"))
+        );
+    }
+    for len in [1u64 << 62, u64::MAX, 1] {
+        let bad_len = format!("0x{:064x}{len:064x}", 32);
+        assert!(
+            matches!(decode_reject_list_entries(&bad_len), Err(Error::Network { ref details }) if details.contains("bad array length"))
+        );
+    }
+    assert!(abi_word("0x", usize::MAX).is_err());
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod tests {
     use super::*;
@@ -775,6 +807,7 @@ pub(crate) mod tests {
         }
         // a truncated page
         assert!(decode_reject_list_entries(&page[..page.len() - 64]).is_err());
+        check_abi_bounds();
         // a multi-byte char across a word boundary
         let page = format!("0x{:063x}é{:063x}", 32, 0);
         assert!(decode_reject_list_entries(&page).is_err());

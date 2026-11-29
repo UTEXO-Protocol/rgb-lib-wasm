@@ -27,6 +27,17 @@ pub struct ColoringInfo {
 /// Map of contract ID and list of its beneficiaries
 pub type AssetBeneficiariesMap = BTreeMap<ContractId, Vec<BuilderSeal<GraphSeal>>>;
 
+/// Roll back to the checkpoint on drop, also when the caller drops the future.
+struct RollbackOnDrop<'a>(&'a Wallet, Option<SharedCheckpoint>);
+
+impl Drop for RollbackOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(cp) = self.1.take() {
+            self.0.rollback_shared(cp);
+        }
+    }
+}
+
 /// Result of consignment validation (offchain or indexer-based).
 #[cfg(feature = "esplora")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,7 +97,9 @@ impl Wallet {
             } else {
                 transaction.output.push(opreturn_output);
             }
-            *psbt = Psbt::from_unsigned_tx(transaction).unwrap();
+            *psbt = Psbt::from_unsigned_tx(transaction).map_err(|e| Error::InvalidPsbt {
+                details: e.to_string(),
+            })?;
         }
 
         let runtime = self.rgb_runtime()?;
@@ -103,33 +116,51 @@ impl Wallet {
         let assignment_name = FieldName::from(RGB_STATE_ASSET_OWNER);
 
         for (contract_id, asset_coloring_info) in coloring_info.asset_info_map.clone() {
-            let schema = AssetSchema::get_from_contract_id(contract_id, &runtime)?;
+            let schema =
+                AssetSchema::get_from_contract_id(contract_id, &runtime).map_err(|_| {
+                    Error::AssetNotFound {
+                        asset_id: contract_id.to_string(),
+                    }
+                })?;
 
             let mut asset_transition_builder =
                 runtime.transition_builder(contract_id, "transfer")?;
 
-            let mut asset_available_amt = 0;
+            let mut asset_available_amt: u64 = 0;
             for (_, opout_state_map) in
                 runtime.contract_assignments_for(contract_id, prev_outputs.iter().copied())?
             {
                 for (opout, state) in opout_state_map {
                     if let AllocatedState::Amount(amt) = &state {
-                        asset_available_amt += amt.as_u64();
+                        asset_available_amt = asset_available_amt
+                            .checked_add(amt.as_u64())
+                            .ok_or_else(|| Error::InvalidColoringInfo {
+                                details: s!("total asset amount in inputs exceeds u64::MAX"),
+                            })?;
                     }
                     asset_transition_builder = asset_transition_builder.add_input(opout, state)?;
                 }
             }
 
             let mut beneficiaries = vec![];
-            let mut sending_amt = 0;
+            let mut sending_amt: u64 = 0;
             for (mut vout, amount) in asset_coloring_info.output_map {
                 if amount == 0 {
                     continue;
                 }
                 if opreturn_first {
-                    vout += 1;
+                    vout = vout
+                        .checked_add(1)
+                        .ok_or_else(|| Error::InvalidColoringInfo {
+                            details: s!("vout in output_map is too large"),
+                        })?;
                 }
-                sending_amt += amount;
+                sending_amt =
+                    sending_amt
+                        .checked_add(amount)
+                        .ok_or_else(|| Error::InvalidColoringInfo {
+                            details: s!("total amount in output_map exceeds u64::MAX"),
+                        })?;
                 if vout as usize > psbt.outputs.len() {
                     return Err(Error::InvalidColoringInfo {
                         details: s!("invalid vout in output_map, does not exist in the given PSBT"),
@@ -176,9 +207,12 @@ impl Wallet {
             .iter()
             .enumerate()
             .find(|(_, o)| o.script_pubkey.is_op_return())
-            .expect("psbt should have an op_return output")
+            .ok_or(InternalError::Unexpected)?
             .0;
-        let opreturn_output = psbt.outputs.get_mut(opreturn_index).unwrap();
+        let opreturn_output = psbt
+            .outputs
+            .get_mut(opreturn_index)
+            .ok_or(InternalError::Unexpected)?;
         opreturn_output.set_opret_host();
         if let Some(blinding) = coloring_info.static_blinding {
             opreturn_output
@@ -218,8 +252,12 @@ impl Wallet {
 
         let witness_txid = psbt.get_txid();
 
+        // declare before the runtime: the runtime must hand its stock back first
+        let cp = self.shared_checkpoint("color_psbt_and_consume");
+        let mut rollback = RollbackOnDrop(self, Some(cp));
         let mut runtime = self.rgb_runtime()?;
         runtime.consume_fascia(fascia, None)?;
+        fault_point("color_psbt_and_consume")?;
 
         let mut transfers = vec![];
         for (contract_id, beneficiaries) in asset_beneficiaries {
@@ -249,7 +287,14 @@ impl Wallet {
             transfers.push(transfer);
         }
         drop(runtime);
-        self.flush().await?;
+        // a dropped save may have committed, so it keeps the state
+        let cp = rollback.1.take();
+        if let Err(e) = self.flush().await {
+            if let Some(cp) = cp {
+                self.rollback_shared(cp);
+            }
+            return Err(e);
+        }
 
         info!(self.logger, "Color PSBT and consume completed");
         Ok(transfers)
