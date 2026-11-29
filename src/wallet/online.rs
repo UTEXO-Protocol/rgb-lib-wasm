@@ -2777,7 +2777,7 @@ impl Wallet {
                         all_inputs.insert(a.utxo.into());
                         continue;
                     }
-                    return Err(self.detect_btc_unspendable_err()?);
+                    return Err(Error::InsufficientAllocationSlots);
                 }
                 Err(e) => return Err(e),
             };
@@ -3270,10 +3270,8 @@ impl Wallet {
 
     fn _get_transfer_begin_data(
         &mut self,
-        online: Online,
         fee_rate: u64,
     ) -> Result<(FeeRate, Vec<LocalUnspent>, Vec<LocalUnspent>, RgbRuntime), Error> {
-        self.check_online(online)?;
         let fee_rate_checked = self._check_fee_rate(fee_rate)?;
 
         let db_data = self.database.get_db_data(false)?;
@@ -3317,13 +3315,14 @@ impl Wallet {
         )
         .await?;
         indexer.populate_tx_cache(&self.bdk_wallet);
+        let evm_chains = self.check_evm_chains(online_options).await?;
         let online_data = OnlineData {
             id: online.id,
             indexer_config: online_options.indexer_config.clone(),
             indexer,
             proxy_auth_keys,
             failed_witness_receive_grace_secs: online_options.failed_witness_receive_grace_secs,
-            evm_chains: HashMap::new(),
+            evm_chains,
             vanilla_sync_lookback: online_options.vanilla_sync_lookback,
         };
         Ok((online, online_data))
@@ -3347,47 +3346,52 @@ impl Wallet {
         }
     }
 
+    async fn check_evm_chains(
+        &self,
+        online_options: &OnlineOptions,
+    ) -> Result<HashMap<u64, EvmChain>, Error> {
+        if !self.supports_schema(&AssetSchema::Bfa) {
+            return Ok(HashMap::new());
+        }
+        for (chain_id, evm_chain) in &online_options.evm_chains {
+            // with a higher minimum than maximum, no block could be committed to when minting
+            if evm_chain.min_mint_lock_blocks > evm_chain.max_mint_lock_blocks {
+                return Err(Error::InvalidEvmChain {
+                    details: format!(
+                        "chain ID {chain_id}: min_mint_lock_blocks ({}) is greater than \
+                         max_mint_lock_blocks ({})",
+                        evm_chain.min_mint_lock_blocks, evm_chain.max_mint_lock_blocks
+                    ),
+                });
+            }
+            let evm_client = EvmClient::new(&evm_chain.rpc_url);
+            let actual = evm_client
+                .chain_id()
+                .await
+                .map_err(|e| Error::InvalidEvmRpcUrl {
+                    details: e.to_string(),
+                })?;
+            if actual != *chain_id {
+                return Err(Error::EvmChainIdMismatch {
+                    expected: *chain_id,
+                    actual,
+                });
+            }
+            evm_client.check_mint_support().await?;
+            debug!(
+                self.logger,
+                "EVM RPC endpoint for chain ID {chain_id}: {}",
+                evm_client.endpoint()
+            );
+        }
+        Ok(online_options.evm_chains.clone())
+    }
+
     /// Return the existing or freshly generated set of wallet [`Online`] data (wasm32 async).
     ///
     /// See [`OnlineOptions`] for details on the available options.
     pub async fn go_online(&mut self, online_options: OnlineOptions) -> Result<Online, Error> {
         info!(self.logger, "Going online...");
-        let mut evm_chains = online_options.evm_chains.clone();
-        if self.supports_schema(&AssetSchema::Bfa) {
-            for (chain_id, evm_chain) in &evm_chains {
-                // with a higher minimum than maximum, no block could be committed to when minting
-                if evm_chain.min_mint_lock_blocks > evm_chain.max_mint_lock_blocks {
-                    return Err(Error::InvalidEvmChain {
-                        details: format!(
-                            "chain ID {chain_id}: min_mint_lock_blocks ({}) is greater than \
-                             max_mint_lock_blocks ({})",
-                            evm_chain.min_mint_lock_blocks, evm_chain.max_mint_lock_blocks
-                        ),
-                    });
-                }
-                let evm_client = EvmClient::new(&evm_chain.rpc_url);
-                let actual = evm_client
-                    .chain_id()
-                    .await
-                    .map_err(|e| Error::InvalidEvmRpcUrl {
-                        details: e.to_string(),
-                    })?;
-                if actual != *chain_id {
-                    return Err(Error::EvmChainIdMismatch {
-                        expected: *chain_id,
-                        actual,
-                    });
-                }
-                evm_client.check_mint_support().await?;
-                debug!(
-                    self.logger,
-                    "EVM RPC endpoint for chain ID {chain_id}: {}",
-                    evm_client.endpoint()
-                );
-            }
-        } else {
-            evm_chains.clear();
-        }
         let online = if let Some(online_data) = &self.online_data {
             let online = Online {
                 id: online_data.id,
@@ -3406,14 +3410,16 @@ impl Wallet {
                     skip_consistency_check: _, // checked below
                     failed_witness_receive_grace_secs,
                     proxy_auth_keys,
-                    evm_chains: _, // set below
+                    evm_chains: _, // checked below
                     vanilla_sync_lookback,
                 } = &online_options;
                 let proxy_auth_keys = parse_proxy_auth_keys(proxy_auth_keys)?;
+                let evm_chains = self.check_evm_chains(&online_options).await?;
                 let online_data = self.online_data.as_mut().unwrap();
                 online_data.proxy_auth_keys = proxy_auth_keys;
                 online_data.failed_witness_receive_grace_secs = *failed_witness_receive_grace_secs;
                 online_data.vanilla_sync_lookback = *vanilla_sync_lookback;
+                online_data.evm_chains = evm_chains;
                 online
             }
         } else {
@@ -3421,7 +3427,6 @@ impl Wallet {
             self.online_data = Some(online_data);
             online
         };
-        self.online_data.as_mut().unwrap().evm_chains = evm_chains;
         if !online_options.skip_consistency_check {
             let cp = self.checkpoint("go_online");
             let res = self._check_consistency().await;
@@ -8427,13 +8432,13 @@ impl Wallet {
         filter: Vec<RefreshFilter>,
         skip_sync: bool,
     ) -> Result<RefreshResult, Error> {
+        self.check_online(online)?;
         if let Some(aid) = asset_id.clone() {
             info!(self.logger, "Refreshing asset {}...", aid);
             self.database.check_asset_exists(aid)?;
         } else {
             info!(self.logger, "Refreshing assets...");
         }
-        self.check_online(online)?;
         let cp = self.checkpoint("refresh");
         let res = self._refresh(asset_id, filter, skip_sync).await;
         // an aborted refresh keeps what its writes did
@@ -9148,7 +9153,7 @@ impl Wallet {
             )
             .await?;
         let signed_psbt = self.sign_psbt(begin.psbt, None)?;
-        let res = self._send_end(online, signed_psbt).await?;
+        let res = self._send_end(online, signed_psbt, &mut None).await?;
         info!(self.logger, "Send completed");
         Ok(res)
     }
@@ -9216,6 +9221,7 @@ impl Wallet {
         dry_run: bool,
     ) -> Result<SendBeginResult, Error> {
         info!(self.logger, "Sending (begin) to: {:?}...", recipient_map);
+        self.check_online(online)?;
 
         if recipient_map.is_empty() || recipient_map.values().any(|v| v.is_empty()) {
             return Err(Error::InvalidRecipientMap);
@@ -9227,13 +9233,9 @@ impl Wallet {
         {
             return Err(Error::InvalidExpiration);
         }
-        // the recipients post their ACK to (and get the signed TX from) the sender proxy
-        let Some(sender_transport_endpoint) = sender_transport_endpoint else {
-            return Err(Error::InvalidTransportEndpoint {
-                details: s!("missing sender transport endpoint"),
-            });
-        };
-        self.convert_transport_endpoint_url(&sender_transport_endpoint)?;
+        if let Some(endpoint) = &sender_transport_endpoint {
+            self.convert_transport_endpoint_url(endpoint)?;
+        }
         let operation_sk = crate::encryption::gen_ed25519();
         let operation_secret_key = operation_sk.to_bytes().to_vec();
         let now_ts = now().unix_timestamp();
@@ -9241,7 +9243,7 @@ impl Wallet {
         let mut min_invoice_expiration: Option<i64> = None;
 
         let (fee_rate_checked, unspents, input_unspents, mut runtime) =
-            self._get_transfer_begin_data(online, fee_rate)?;
+            self._get_transfer_begin_data(fee_rate)?;
 
         let chainnet: ChainNet = self.bitcoin_network().into();
         let mut witness_recipients: Vec<(ScriptBuf, u64)> = vec![];
@@ -9256,6 +9258,13 @@ impl Wallet {
 
             let mut original_assignments_needed = AssignmentsCollection::default();
             for recipient in recipients.clone() {
+                // the recipients post their ACK to (and get the signed TX from) the sender proxy
+                if !recipient.transport_endpoints.is_empty() && sender_transport_endpoint.is_none()
+                {
+                    return Err(Error::InvalidTransportEndpoint {
+                        details: s!("missing sender transport endpoint"),
+                    });
+                }
                 let local_recipient = self._parse_recipient(
                     &recipient,
                     schema,
@@ -9388,10 +9397,12 @@ impl Wallet {
                         for lte in lr.transport_endpoints.iter().filter(|e| e.usable) {
                             // a proxy that cannot be asked is skipped, as another one may still
                             // have the invoice available
-                            let result = match ProxyClient::new(&lte.endpoint)?
-                                .check_invoices(std::slice::from_ref(&invoice_id))
-                                .await
-                            {
+                            let check = async {
+                                ProxyClient::new(&lte.endpoint)?
+                                    .check_invoices(std::slice::from_ref(&invoice_id))
+                                    .await
+                            };
+                            let result = match check.await {
                                 Ok(res) => res.result,
                                 Err(e) => {
                                     debug!(self.logger, "Invoice check error: {e}");
@@ -9433,7 +9444,7 @@ impl Wallet {
                     Some(expiration_timestamp as i64),
                     lock_time,
                     Some(operation_secret_key.clone()),
-                    Some(sender_transport_endpoint.clone()),
+                    sender_transport_endpoint.clone(),
                     &mut runtime,
                     &mut rejected,
                     &mut reject_lists,
@@ -9712,12 +9723,10 @@ impl Wallet {
         signed_psbt: String,
     ) -> Result<OperationResult, Error> {
         let cp = self.checkpoint("send_end");
-        let txid = Psbt::from_str(&signed_psbt)
-            .map(|psbt| psbt.unsigned_tx.compute_txid().to_string())
-            .ok();
-        let res = self._send_end(online, signed_psbt).await;
+        let mut data_txid = None;
+        let res = self._send_end(online, signed_psbt, &mut data_txid).await;
         // keep the consignments and used flags. A retry posts the same bytes and skips used endpoints.
-        let kept = match (&res, txid) {
+        let kept = match (&res, data_txid) {
             (Err(_), Some(txid)) => self
                 .transfer_artifacts
                 .get(&txid)
@@ -9739,6 +9748,7 @@ impl Wallet {
         &mut self,
         online: Online,
         signed_psbt: String,
+        data_txid: &mut Option<String>,
     ) -> Result<OperationResult, Error> {
         info!(self.logger, "Sending (end)...");
         self.check_online(online)?;
@@ -9756,10 +9766,17 @@ impl Wallet {
             return Err(Error::CannotEndTransfer { txid });
         }
 
-        let artifacts = self
-            .transfer_artifacts
-            .get(&txid)
-            .ok_or(Error::UnknownTransfer { txid: txid.clone() })?;
+        // extract the signed transaction (needed for its hash and, for donations, to embed it)
+        let tx = psbt.clone().extract_tx().map_err(InternalError::from)?;
+        // the transfer data uses the signed TXID, the DB rows use the unsigned one
+        let signed_txid = tx.compute_txid().to_string();
+        *data_txid = Some(signed_txid.clone());
+        let artifacts =
+            self.transfer_artifacts
+                .get(&signed_txid)
+                .ok_or_else(|| Error::UnknownTransfer {
+                    txid: signed_txid.clone(),
+                })?;
         if !artifacts.is_operation(|t| *t == TypeOfTransition::Transfer) {
             return Err(Error::WrongOperation { txid });
         }
@@ -9768,13 +9785,11 @@ impl Wallet {
         })?;
         let mut asset_infos = artifacts.asset_infos.clone();
 
-        // extract the signed transaction (needed for its hash and, for donations, to embed it)
-        let tx = psbt.clone().extract_tx().map_err(InternalError::from)?;
         let tx_bytes = bdk_wallet::bitcoin::consensus::encode::serialize(&tx);
         let signed_tx_hash_raw = sha256_digest(&tx_bytes);
         let signed_tx_hash = hex::encode(signed_tx_hash_raw);
 
-        let (fascia, consignment_bytes) = self._build_send_consignments(&txid, &tx).await?;
+        let (fascia, consignment_bytes) = self._build_send_consignments(&signed_txid, &tx).await?;
 
         // sender operation key (one per operation, shared across all recipients)
         let seed: [u8; 32] = info_contents
@@ -9912,7 +9927,7 @@ impl Wallet {
         // keep the used flags, so a retry doesn't post to the same endpoints again
         let artifacts = self
             .transfer_artifacts
-            .get_mut(&txid)
+            .get_mut(&signed_txid)
             .expect("artifacts checked above");
         artifacts.asset_infos = asset_infos.clone();
         post_result?;
@@ -9939,7 +9954,7 @@ impl Wallet {
             )?;
             self._broadcast_psbt(psbt).await?;
             Self::_consume_broadcast_fascia(&mut runtime, fascia)?;
-            self.keep_only_consignments(&txid);
+            self.keep_only_consignments(&signed_txid);
             idx
         } else {
             let idx = self._update_or_save_transfers(
@@ -10369,6 +10384,7 @@ impl Wallet {
             self.logger,
             "Inflating (begin) amounts: {:?}...", inflation_amounts
         );
+        self.check_online(online)?;
 
         let asset = self.database.check_asset_exists(asset_id.clone())?;
         let schema = asset.schema;
@@ -10391,7 +10407,7 @@ impl Wallet {
         }
 
         let (fee_rate_checked, unspents, input_unspents, mut runtime) =
-            self._get_transfer_begin_data(online, fee_rate)?;
+            self._get_transfer_begin_data(fee_rate)?;
 
         let assignments_needed = AssignmentsCollection {
             inflation,
@@ -10523,14 +10539,13 @@ impl Wallet {
         self.check_online(online)?;
 
         let psbt = Psbt::from_str(&signed_psbt)?;
+        self._check_end_initiated(&psbt.unsigned_tx.compute_txid().to_string())?;
         let txid = psbt
             .clone()
             .extract_tx()
             .map_err(InternalError::from)?
             .compute_txid()
             .to_string();
-
-        self._check_end_initiated(&txid)?;
 
         let artifacts = self
             .transfer_artifacts
@@ -10806,8 +10821,9 @@ impl Wallet {
         min_confirmations: u8,
         dry_run: bool,
     ) -> Result<BeginOperationData, Error> {
+        self.check_online(online)?;
         let (fee_rate_checked, unspents, input_unspents, mut runtime) =
-            self._get_transfer_begin_data(online, fee_rate)?;
+            self._get_transfer_begin_data(fee_rate)?;
 
         let asset_id = asset.id;
         let asset_spend = self._select_rgb_inputs(
@@ -11419,7 +11435,7 @@ impl Wallet {
         sender_transport_endpoint: String,
     ) -> Result<MintBeginResult, Error> {
         info!(self.logger, "Minting (begin) to: {:?}...", recipient);
-        self.check_online(online.clone())?;
+        self.check_online(online)?;
 
         let asset = self.database.check_asset_exists(asset_id.clone())?;
         let schema = asset.schema;
@@ -11430,15 +11446,13 @@ impl Wallet {
             });
         }
         match recipient.assignment {
-            Assignment::Fungible(0) => return Err(Error::InvalidAmountZero),
             Assignment::Fungible(_) => {}
             _ => return Err(Error::InvalidAssignment),
         }
-        TransportEndpoint::new(sender_transport_endpoint.clone())?;
         let operation_sk = crate::encryption::gen_ed25519();
 
         let (fee_rate_checked, unspents, input_unspents, mut runtime) =
-            self._get_transfer_begin_data(online, fee_rate)?;
+            self._get_transfer_begin_data(fee_rate)?;
 
         // refuse to spend the last mint right, so the wallet can still mint
         let mint_rights = input_unspents
@@ -11466,6 +11480,12 @@ impl Wallet {
             Self::max_input_allocations(&TypeOfTransition::Mint),
         )?;
 
+        // a mint recipient always uses a proxy
+        if recipient.transport_endpoints.is_empty() {
+            return Err(Error::InvalidTransportEndpoints {
+                details: s!("no valid transport endpoints"),
+            });
+        }
         let now_ts = now().unix_timestamp();
         let mut witness_recipients: Vec<(ScriptBuf, u64)> = vec![];
         let mut local_recipient = self._parse_recipient(
@@ -11738,8 +11758,9 @@ impl Wallet {
         before_block: u64,
     ) -> Result<(String, OpId), Error> {
         let asset = self.database.check_asset_exists(asset_id.clone())?;
+        self.check_online(online)?;
         let (fee_rate_checked, unspents, input_unspents, mut runtime) =
-            self._get_transfer_begin_data(online, 1)?;
+            self._get_transfer_begin_data(1)?;
         let assignments_needed = AssignmentsCollection {
             mint: 1,
             ..Default::default()
@@ -12168,6 +12189,19 @@ mod go_online_tests {
     fn go_online_rejects_invalid_proxy_auth_keys() {
         let mut wallet = make_test_wallet();
         let seed1 = "11".repeat(32);
+        // go_online checks the EVM chains after the proxy keys and the indexer
+        wallet.wallet_data.supported_schemas = vec![AssetSchema::Nia, AssetSchema::Bfa];
+        let bad_evm = |url: &str, keys: &[(&str, &str)]| OnlineOptions {
+            evm_chains: HashMap::from([(
+                31337,
+                EvmChain {
+                    rpc_url: s!("http://127.0.0.1:9"),
+                    min_mint_lock_blocks: 11,
+                    max_mint_lock_blocks: 10,
+                },
+            )]),
+            ..options(url, keys)
+        };
 
         let res = go_online(
             &mut wallet,
@@ -12180,9 +12214,11 @@ mod go_online_tests {
         );
         assert_eq!(res, Err(Error::UnsupportedTransportType));
         for seed in ["not hex", &seed1[..62], &format!("{seed1}00")] {
-            let res = go_online(&mut wallet, options(INDEXER_URL, &[(PROXY_ENDPOINT, seed)]));
+            let res = go_online(&mut wallet, bad_evm(INDEXER_URL, &[(PROXY_ENDPOINT, seed)]));
             assert!(matches!(res, Err(Error::InvalidProxyAuthKey { .. })));
         }
+        let res = go_online(&mut wallet, bad_evm(INDEXER_URL, &[]));
+        assert!(matches!(res, Err(Error::InvalidIndexer { .. })), "{res:?}");
         assert!(wallet.online_data.is_none());
 
         wallet.online_data = Some(OnlineData::for_test(INDEXER_URL));
@@ -12193,7 +12229,7 @@ mod go_online_tests {
         assert!(res.is_ok());
         let keys = HashMap::from([(PROXY_URL.to_string(), [0x11; 32])]);
         for url in [INDEXER_URL, "http://127.0.0.1:2"] {
-            let res = go_online(&mut wallet, options(url, &[(PROXY_ENDPOINT, "not hex")]));
+            let res = go_online(&mut wallet, bad_evm(url, &[(PROXY_ENDPOINT, "not hex")]));
             assert!(matches!(res, Err(Error::InvalidProxyAuthKey { .. })));
             let online_data = wallet.online_data.as_ref().unwrap();
             assert_eq!(online_data.id, 1);
@@ -12322,6 +12358,26 @@ mod separate_signer_tests {
         assert_eq!(outputs[1].script_pubkey, script);
         assert_eq!(outputs[2].script_pubkey, script);
         assert_eq!(btc_change.unwrap().vout, 2);
+    }
+
+    #[test]
+    fn try_prepare_psbt_without_free_utxo_needs_slots() {
+        let (mut wallet, _, outpoint) = funded_wallet_and_signer();
+        let script = wallet
+            ._get_new_address(KeychainKind::External)
+            .unwrap()
+            .script_pubkey();
+        let res = wallet._try_prepare_psbt(
+            &[],
+            &mut HashSet::from([outpoint]),
+            &vec![(script, 200_000)],
+            FeeRate::from_sat_per_vb(1).unwrap(),
+            None,
+        );
+        assert!(
+            matches!(res, Err(Error::InsufficientAllocationSlots)),
+            "{res:?}"
+        );
     }
 
     #[test]
@@ -12962,7 +13018,7 @@ mod send_end_tests {
 
     #[test]
     fn send_end_after_fail_or_end() {
-        let (psbt, txid) = dummy_psbt();
+        let (psbt, txid, _) = two_txid_psbt();
         for st in [
             TransferStatus::Failed,
             TransferStatus::WaitingConfirmations,
@@ -13807,7 +13863,7 @@ mod send_end_tests {
 
     #[test]
     fn inflate_end_after_fail_or_end() {
-        let (psbt, txid) = dummy_psbt();
+        let (psbt, txid, _) = two_txid_psbt();
         for st in [
             TransferStatus::Failed,
             TransferStatus::WaitingConfirmations,
@@ -13823,6 +13879,68 @@ mod send_end_tests {
             assert_eq!(status(&wallet, idx), st);
             assert!(wallet.transfer_artifacts.contains_key(&txid));
         }
+    }
+
+    // A PSBT that cannot be extracted, and its txid.
+    fn unextractable_psbt() -> (String, String) {
+        let (psbt, txid) = dummy_psbt();
+        let mut psbt = Psbt::from_str(&psbt).unwrap();
+        psbt.inputs[0].witness_utxo = None;
+        (psbt.to_string(), txid)
+    }
+
+    // A PSBT whose unsigned and signed txids differ, with both txids.
+    fn two_txid_psbt() -> (String, String, String) {
+        let (psbt, unsigned_txid) = dummy_psbt();
+        let mut psbt = Psbt::from_str(&psbt).unwrap();
+        psbt.inputs[0].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51]));
+        let signed_txid = psbt
+            .clone()
+            .extract_tx()
+            .unwrap()
+            .compute_txid()
+            .to_string();
+        assert_ne!(signed_txid, unsigned_txid);
+        (psbt.to_string(), unsigned_txid, signed_txid)
+    }
+
+    #[test]
+    fn send_end_txids_as_rgb_lib() {
+        let (psbt, _) = unextractable_psbt();
+        let (mut wallet, online) = setup();
+        let res = send_end_err(&mut wallet, &online, &psbt);
+        assert!(matches!(res, Error::Internal { .. }), "{res:?}");
+
+        // extract_tx panics on this PSBT, so the online check must come first
+        let (psbt, _) = unextractable_psbt();
+        let mut psbt = Psbt::from_str(&psbt).unwrap();
+        psbt.inputs[0].non_witness_utxo = Some(bdk_wallet::bitcoin::Transaction {
+            version: bdk_wallet::bitcoin::transaction::Version::TWO,
+            lock_time: bdk_wallet::bitcoin::absolute::LockTime::ZERO,
+            input: vec![],
+            output: vec![],
+        });
+        let other = Online {
+            id: online.id + 1,
+            ..online.clone()
+        };
+        let res = send_end_err(&mut wallet, &other, &psbt.to_string());
+        assert_eq!(res, Error::CannotChangeOnline);
+
+        // the status check comes before the extraction
+        let txid = psbt.unsigned_tx.compute_txid().to_string();
+        seed_batch(&wallet, &txid, TransferStatus::Failed, false, None);
+        let res = send_end_err(&mut wallet, &online, &psbt.to_string());
+        assert_eq!(res, Error::CannotEndTransfer { txid });
+    }
+
+    #[test]
+    fn inflate_end_txids_as_rgb_lib() {
+        let (psbt, txid) = unextractable_psbt();
+        let (mut wallet, online) = setup();
+        seed_batch(&wallet, &txid, TransferStatus::Failed, false, None);
+        let res = inflate_end_err(&mut wallet, &online, &psbt);
+        assert_eq!(res, Error::CannotEndTransfer { txid });
     }
 
     #[test]
@@ -13964,7 +14082,8 @@ mod send_end_tests {
 
     #[test]
     fn send_end_keeps_artifacts_when_a_post_fails() {
-        let (psbt, txid) = dummy_psbt();
+        // the transfer data uses the signed TXID
+        let (psbt, _, txid) = two_txid_psbt();
         let (mut wallet, online) = setup();
         seed_asset(&mut wallet, None);
         let mut server = mockito::Server::new();
@@ -14016,6 +14135,83 @@ mod send_end_tests {
         assert!(kept.batch_info.is_some());
         assert!(!kept.asset_infos["asset"].recipients[0].transport_endpoints[0].used);
         assert!(kept.signed_tx.is_none());
+    }
+
+    #[test]
+    fn mint_begin_refuses_invalid_sender_endpoint() {
+        use crate::api::evm::tests::mock_rpc;
+
+        let (mut wallet, online) = setup();
+        wallet.wallet_data.supported_schemas = vec![AssetSchema::Bfa];
+        // two UTXOs for the mint rights and one for the change
+        let scripts = [(); 3].map(|_| new_script(&mut wallet));
+        let funding = apply_tx_paying(&mut wallet, &scripts);
+        for vout in 0..3 {
+            seed_txo(&wallet, &funding, vout);
+        }
+        fund_vanilla(&mut wallet, 100_000);
+        AssetSchema::Bfa
+            .import_schema_definition(&mut wallet.rgb_runtime().unwrap())
+            .unwrap();
+        let asset = wallet
+            .issue_asset_bfa(
+                s!("BFA"),
+                s!("Name"),
+                0,
+                2,
+                31337,
+                s!("0x00000000000000000000000000000000000000b1"),
+                None,
+                false,
+                None,
+                false,
+            )
+            .unwrap();
+        let mut node = mockito::Server::new();
+        let block = mock_rpc(
+            &mut node,
+            r#"{"method":"eth_blockNumber"}"#,
+            r#""result":"0x1""#,
+        );
+        wallet.online_data.as_mut().unwrap().evm_chains = HashMap::from([(
+            31337,
+            EvmChain {
+                rpc_url: node.url(),
+                min_mint_lock_blocks: 1,
+                max_mint_lock_blocks: 100,
+            },
+        )]);
+        let mut proxy = mockito::Server::new();
+        let _info = rpc_mock(&mut proxy, "server.info", INFO_BODY);
+        let recipient = Recipient {
+            recipient_id: recipient_id_from_script_buf(
+                new_script(&mut wallet),
+                BitcoinNetwork::Regtest,
+            ),
+            witness_data: Some(WitnessData {
+                amount_sat: 1000,
+                blinding: None,
+            }),
+            assignment: Assignment::Fungible(10),
+            transport_endpoints: vec![format!("rpc://{}", proxy.host_with_port())],
+            public_key: Some(hex::encode(recipient_pubkey())),
+            encryption: Encryption::Required,
+            expiration_timestamp: None,
+        };
+        let res = block_on(wallet.mint_begin(
+            online,
+            asset.asset_id,
+            recipient,
+            50,
+            1,
+            1,
+            s!("not an endpoint"),
+        ));
+        assert!(
+            matches!(res, Err(Error::InvalidTransportEndpoint { .. })),
+            "{res:?}"
+        );
+        block.assert();
     }
 
     #[test]
@@ -15855,7 +16051,7 @@ mod send_end_tests {
 
     #[test]
     fn send_end_sets_broadcast_deadline() {
-        let (psbt, txid) = dummy_psbt();
+        let (psbt, unsigned_txid, txid) = two_txid_psbt();
         let (mut wallet, online) = setup();
         seed_asset(&mut wallet, None);
         let mut server = mockito::Server::new();
@@ -15884,15 +16080,19 @@ mod send_end_tests {
         artifact.asset_infos.get_mut("asset").unwrap().recipients[0].transport_endpoints[0]
             .endpoint = endpoint;
 
-        let signed_tx = raw_tx(&psbt);
-        block_on(wallet.send_end(online, psbt)).unwrap();
+        let signed_tx = bdk_wallet::bitcoin::consensus::serialize(
+            &Psbt::from_str(&psbt).unwrap().extract_tx().unwrap(),
+        );
+        let res = block_on(wallet.send_end(online, psbt)).unwrap();
+        // the result and the batch use the unsigned TXID, the signed TX uses the signed one
+        assert_eq!(res.txid, unsigned_txid);
         assert_eq!(wallet.transfer_artifacts[&txid].signed_tx, Some(signed_tx));
         let batch = wallet
             .database
             .iter_batch_transfers()
             .unwrap()
             .into_iter()
-            .find(|bt| bt.txid.as_deref() == Some(txid.as_str()))
+            .find(|bt| bt.txid.as_deref() == Some(unsigned_txid.as_str()))
             .unwrap();
         // the expiration plus the retention grace advertised by the sender proxy
         assert_eq!(batch.broadcast_deadline, Some(expiration + 100));
@@ -18992,68 +19192,288 @@ mod bfa_tests {
     #[test]
     fn mint_begin_refuses_invalid_input() {
         use crate::api::evm::tests::block_on;
-        use crate::database::memory_db::{ActiveValue, DbAssetActMod};
 
-        let mut wallet = crate::wallet::offline::test_wallet::make_test_wallet();
-        wallet.wallet_data.supported_schemas = vec![AssetSchema::Nia, AssetSchema::Bfa];
-        let url = "http://127.0.0.1:1";
-        wallet.online_data = Some(OnlineData::for_test(url));
-        let online = Online {
-            id: 1,
-            indexer_url: url.to_string(),
-        };
-        for (id, schema) in [("rgb:bfa", AssetSchema::Bfa), ("rgb:nia", AssetSchema::Nia)] {
-            wallet
-                .database
-                .set_asset(DbAssetActMod {
-                    id: ActiveValue::Set(id.to_string()),
-                    schema: ActiveValue::Set(schema),
-                    ..Default::default()
-                })
-                .unwrap();
-        }
+        let (mut wallet, online) =
+            order_wallet(&[("rgb:bfa", AssetSchema::Bfa), ("rgb:nia", AssetSchema::Nia)]);
         let endpoint = "rpc://127.0.0.1:3000/json-rpc";
-        let cases: [(&str, Assignment, &str, fn(&Error) -> bool); 4] = [
-            ("rgb:nia", Assignment::Fungible(10), endpoint, |e| {
+        let cases: [(&str, Assignment, &str, u64, fn(&Error) -> bool); 4] = [
+            ("rgb:nia", Assignment::Fungible(10), endpoint, 1, |e| {
                 *e == Error::UnsupportedMint {
                     asset_schema: AssetSchema::Nia,
                 }
             }),
-            ("rgb:bfa", Assignment::Fungible(0), endpoint, |e| {
-                *e == Error::InvalidAmountZero
+            ("rgb:bfa", Assignment::Fungible(0), endpoint, 0, |e| {
+                matches!(e, Error::InvalidFeeRate { .. })
             }),
-            ("rgb:bfa", Assignment::InflationRight(10), endpoint, |e| {
-                *e == Error::InvalidAssignment
-            }),
+            (
+                "rgb:bfa",
+                Assignment::InflationRight(10),
+                endpoint,
+                1,
+                |e| *e == Error::InvalidAssignment,
+            ),
             (
                 "rgb:bfa",
                 Assignment::Fungible(10),
                 "not an endpoint",
-                |e| matches!(e, Error::InvalidTransportEndpoint { .. }),
+                0,
+                |e| matches!(e, Error::InvalidFeeRate { .. }),
             ),
         ];
-        for (id, assignment, sender_endpoint, expected) in cases {
-            let recipient = Recipient {
-                recipient_id: s!("recipient"),
-                witness_data: None,
-                assignment,
-                transport_endpoints: vec![endpoint.to_string()],
-                public_key: None,
-                encryption: Encryption::Required,
-                expiration_timestamp: None,
-            };
+        for (id, assignment, sender_endpoint, fee_rate, expected) in cases {
+            let recipient = recipient(assignment, &[endpoint]);
             let err = block_on(wallet.mint_begin(
                 online.clone(),
                 id.to_string(),
                 recipient,
                 1000,
-                1,
+                fee_rate,
                 1,
                 sender_endpoint.to_string(),
             ))
             .unwrap_err();
             assert!(expected(&err), "{err:?}");
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn recipient(assignment: Assignment, endpoints: &[&str]) -> Recipient {
+        Recipient {
+            recipient_id: s!("recipient"),
+            witness_data: None,
+            assignment,
+            transport_endpoints: endpoints.iter().map(|e| e.to_string()).collect(),
+            public_key: None,
+            encryption: Encryption::Required,
+            expiration_timestamp: None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn order_wallet(assets: &[(&str, AssetSchema)]) -> (Wallet, Online) {
+        use crate::database::memory_db::{ActiveValue, DbAssetActMod};
+
+        let mut wallet = crate::wallet::offline::test_wallet::make_test_wallet();
+        wallet.wallet_data.supported_schemas =
+            vec![AssetSchema::Nia, AssetSchema::Ifa, AssetSchema::Bfa];
+        let url = "http://127.0.0.1:1";
+        wallet.online_data = Some(OnlineData::for_test(url));
+        for (id, schema) in assets {
+            wallet
+                .database
+                .set_asset(DbAssetActMod {
+                    id: ActiveValue::Set(id.to_string()),
+                    schema: ActiveValue::Set(*schema),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let online = Online {
+            id: 1,
+            indexer_url: url.to_string(),
+        };
+        (wallet, online)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn calls_check_online_first() {
+        use crate::api::evm::tests::block_on;
+
+        let endpoint = "rpc://127.0.0.1:3000/json-rpc";
+        let exp = now().unix_timestamp() as u64 + 100_000;
+        let unknown = s!("rgb:unknown");
+        let (mut wallet, online) = order_wallet(&[]);
+        let wrong = Online { id: 2, ..online };
+        let errors = [
+            block_on(wallet.blind_receive(
+                Some(wrong.clone()),
+                None,
+                Assignment::Any,
+                exp,
+                vec![s!("")],
+                1,
+                None,
+                None,
+            ))
+            .unwrap_err(),
+            block_on(wallet.witness_receive(
+                Some(wrong.clone()),
+                None,
+                Assignment::Any,
+                exp,
+                vec![s!("")],
+                1,
+                None,
+                None,
+                None,
+            ))
+            .unwrap_err(),
+            block_on(wallet.send_end(wrong.clone(), s!("bad"))).unwrap_err(),
+            block_on(wallet.inflate_end(wrong.clone(), s!("bad"))).unwrap_err(),
+            block_on(wallet.send_begin(
+                wrong.clone(),
+                HashMap::new(),
+                false,
+                1,
+                1,
+                exp,
+                Some(endpoint.to_string()),
+                None,
+                false,
+            ))
+            .unwrap_err(),
+            block_on(wallet.inflate_begin(wrong.clone(), unknown.clone(), vec![1], 1, 1, false))
+                .unwrap_err(),
+            block_on(wallet.refresh(wrong.clone(), Some(unknown.clone()), vec![], true))
+                .unwrap_err(),
+            block_on(wallet.mint_begin(
+                wrong,
+                unknown.clone(),
+                recipient(Assignment::Fungible(0), &[endpoint]),
+                1000,
+                0,
+                1,
+                endpoint.to_string(),
+            ))
+            .unwrap_err(),
+        ];
+        for err in errors {
+            assert_eq!(err, Error::CannotChangeOnline);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn send_begin_checks_sender_endpoint_per_recipient() {
+        use crate::api::evm::tests::block_on;
+
+        let endpoint = "rpc://127.0.0.1:3000/json-rpc";
+        let exp = now().unix_timestamp() as u64 + 100_000;
+        let (mut wallet, online) = order_wallet(&[("rgb:ifa", AssetSchema::Ifa)]);
+        let mut send = |asset_id: &str, fee_rate, endpoints: &[&str], sender: Option<&str>| {
+            let map = HashMap::from([(
+                asset_id.to_string(),
+                vec![recipient(Assignment::Fungible(1), endpoints)],
+            )]);
+            block_on(wallet.send_begin(
+                online.clone(),
+                map,
+                false,
+                fee_rate,
+                1,
+                exp,
+                sender.map(|e| e.to_string()),
+                None,
+                false,
+            ))
+            .unwrap_err()
+        };
+        let err = send("rgb:ifa", 0, &[endpoint], None);
+        assert!(matches!(err, Error::InvalidFeeRate { .. }), "{err:?}");
+        let err = send("rgb:unknown", 1, &[endpoint], None);
+        assert!(matches!(err, Error::AssetNotFound { .. }), "{err:?}");
+        assert_eq!(
+            send("rgb:ifa", 1, &[endpoint], None),
+            Error::InvalidTransportEndpoint {
+                details: s!("missing sender transport endpoint")
+            }
+        );
+        // a recipient with no endpoint needs no sender endpoint
+        let err = send("rgb:ifa", 1, &[], None);
+        assert!(matches!(err, Error::InvalidRecipientID), "{err:?}");
+        // send_begin checks a given sender endpoint before the fee rate
+        let err = send("rgb:ifa", 0, &[endpoint], Some("not an endpoint"));
+        assert!(
+            matches!(err, Error::InvalidTransportEndpoint { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mint_begin_checks_in_rgb_lib_order() {
+        use crate::api::evm::tests::block_on;
+
+        let endpoint = "rpc://127.0.0.1:3000/json-rpc";
+        // a wallet with a BFA asset that has `mint_rights` mint rights
+        let minter = |mint_rights| {
+            let mut wallet = crate::wallet::offline::export_contract_tests::exporting_wallet();
+            wallet.online_data = Some(OnlineData::for_test("http://127.0.0.1:1"));
+            let online = Online {
+                id: 1,
+                indexer_url: s!("http://127.0.0.1:1"),
+            };
+            let asset = wallet
+                .issue_asset_bfa(
+                    s!("BFA"),
+                    s!("Bfa"),
+                    0,
+                    mint_rights,
+                    31337,
+                    s!("0x00000000000000000000000000000000000000b1"),
+                    None,
+                    false,
+                    None,
+                    false,
+                )
+                .unwrap();
+            (wallet, online, asset.asset_id)
+        };
+        let mint = |mint_rights, endpoints: &[&str]| {
+            let (mut wallet, online, asset_id) = minter(mint_rights);
+            block_on(wallet.mint_begin(
+                online,
+                asset_id,
+                recipient(Assignment::Fungible(0), endpoints),
+                1000,
+                1,
+                1,
+                endpoint.to_string(),
+            ))
+            .unwrap_err()
+        };
+        assert_eq!(
+            mint(2, &[]),
+            Error::InvalidTransportEndpoints {
+                details: s!("no valid transport endpoints")
+            }
+        );
+        assert_eq!(mint(2, &[endpoint]), Error::InvalidAmountZero);
+        assert_eq!(mint(1, &[]), Error::LastMintRight);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn issue_bfa_checks_address_before_name() {
+        let (wallet, _) = order_wallet(&[]);
+        // the name and the precision are both invalid
+        let issue = |address: &str| {
+            wallet
+                .issue_asset_bfa(
+                    s!("BFA"),
+                    s!(""),
+                    19,
+                    1,
+                    31337,
+                    address.to_string(),
+                    None,
+                    false,
+                    None,
+                    false,
+                )
+                .unwrap_err()
+        };
+        for address in ["0x12", "0x000000000000000000000000000000000000000g"] {
+            assert_eq!(
+                issue(address),
+                Error::InvalidEvmContractAddress {
+                    details: s!("address must be 20 hex-encoded bytes")
+                }
+            );
+        }
+        let err = issue("0x00000000000000000000000000000000000000b1");
+        assert!(matches!(err, Error::InvalidName { .. }), "{err:?}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -19078,10 +19498,9 @@ mod bfa_tests {
         ];
         let mut wallet = crate::wallet::offline::test_wallet::make_test_wallet();
         wallet.wallet_data.supported_schemas = vec![AssetSchema::Nia, AssetSchema::Bfa];
+        let url = fake_esplora(|_: &str| ("200 OK", GENESIS_HASH.to_vec()));
         let result = block_on(wallet.go_online(OnlineOptions {
-            indexer_config: IndexerConfig::Esplora {
-                url: s!("http://127.0.0.1:1"),
-            },
+            indexer_config: IndexerConfig::Esplora { url },
             skip_consistency_check: false,
             failed_witness_receive_grace_secs: 604_800,
             proxy_auth_keys: HashMap::new(),
