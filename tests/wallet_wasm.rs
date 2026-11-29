@@ -537,7 +537,7 @@ async fn wallet_with_vss_backup() -> (Wallet, VssFixture) {
     let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let store = VssFixture::new();
     wallet.configure_vss_backup(&store.config);
-    wallet.vss_backup().await.unwrap();
+    wallet.backup_to_store().await.unwrap();
     (wallet, store)
 }
 
@@ -582,7 +582,7 @@ async fn test_vss_restore_refuses_other_wallet_state() {
     let blob = encode_backup_blob(&plain, &fingerprint, &store_a.key).unwrap();
     store_a.put(&fingerprint, blob).await;
 
-    let result = a.vss_restore_backup().await;
+    let result = a.restore_from_store().await;
     assert!(result.is_err(), "restore of a tampered store succeeded");
     assert!(has_transfer(&a, &recv_id));
 }
@@ -595,7 +595,7 @@ async fn test_vss_restore_refuses_unencrypted_data() {
     blob.extend([0; 51]);
     blob.extend(serde_json::to_vec(&payload).unwrap());
     store.put(&wallet.get_keys().master_fingerprint, blob).await;
-    let err = wallet.vss_restore_backup().await.unwrap_err();
+    let err = wallet.restore_from_store().await.unwrap_err();
     assert!(
         matches!(err, Error::VssError { .. } | Error::InvalidBackup),
         "{err:?}"
@@ -614,7 +614,7 @@ async fn test_vss_restore_refuses_other_fingerprint() {
             encode_backup_blob(&plain, &other, &store.key).unwrap(),
         )
         .await;
-    let err = wallet.vss_restore_backup().await.unwrap_err();
+    let err = wallet.restore_from_store().await.unwrap_err();
     assert!(matches!(err, Error::FingerprintMismatch), "{err:?}");
 }
 
@@ -657,7 +657,7 @@ async fn test_stalled_indexer_and_vss_time_out() {
         SecretKey::from_slice(&[1; 32]).unwrap(),
     ));
     let start = js_sys::Date::now();
-    let backup = within(15_000, wallet.vss_backup()).await;
+    let backup = within(15_000, wallet.backup_to_store()).await;
     let backup_ms = js_sys::Date::now() - start;
 
     let aborts = run_js(
@@ -676,10 +676,10 @@ async fn test_stalled_indexer_and_vss_time_out() {
     );
     assert!(
         matches!(backup, Some(Err(Error::VssError { .. }))),
-        "vss_backup after {backup_ms} ms: {backup:?}"
+        "backup_to_store after {backup_ms} ms: {backup:?}"
     );
     assert!(online_ms >= 9_000.0, "go_online after {online_ms} ms");
-    assert!(backup_ms >= 9_000.0, "vss_backup after {backup_ms} ms");
+    assert!(backup_ms >= 9_000.0, "backup_to_store after {backup_ms} ms");
     assert_eq!(aborts, 2.0);
 }
 

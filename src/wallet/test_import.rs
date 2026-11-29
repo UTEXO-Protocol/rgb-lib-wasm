@@ -48,22 +48,22 @@ async fn sent_consignment(
     asset_id: &str,
     c: &mut Wallet,
     c_on: &Online,
-) -> (Vec<u8>, String) {
+) -> (RgbTransfer, String) {
     let txid = send(a, a_on, c, c_on, asset_id, Assignment::Fungible(100)).await;
     let bytes = a.send_consignment_bytes(&txid, asset_id).unwrap();
     settle_both(a, a_on, c, c_on).await;
-    (bytes, txid)
+    (RgbTransfer::load(&bytes[..]).unwrap(), txid)
 }
 
-async fn nia_consignment() -> (Wallet, Online, String, Vec<u8>, String) {
+async fn nia_consignment() -> (Wallet, Online, String, RgbTransfer, String) {
     let (mut a, a_on) = funded_wallet(wallet_data(vec![AssetSchema::Nia]), 2).await;
     let (mut c, c_on) = funded_wallet(wallet_data(vec![AssetSchema::Nia]), 1).await;
     let asset_id = a
         .issue_asset_nia(s("NIA"), s("Fixed"), 0, vec![1000])
         .unwrap()
         .asset_id;
-    let (bytes, txid) = sent_consignment(&mut a, &a_on, &asset_id, &mut c, &c_on).await;
-    (a, a_on, asset_id, bytes, txid)
+    let (consignment, txid) = sent_consignment(&mut a, &a_on, &asset_id, &mut c, &c_on).await;
+    (a, a_on, asset_id, consignment, txid)
 }
 
 fn nia_listed(wallet: &Wallet) -> Vec<(String, Balance)> {
@@ -79,7 +79,7 @@ fn nia_listed(wallet: &Wallet) -> Vec<(String, Balance)> {
 
 #[wasm_bindgen_test]
 async fn import_contract_then_receive() {
-    let (mut a, a_on, asset_id, bytes, txid) = nia_consignment().await;
+    let (mut a, a_on, asset_id, consignment, txid) = nia_consignment().await;
     let (mut b, b_on) = online_wallet(vec![AssetSchema::Nia]).await;
     let endpoints = vec![transport_endpoint(PROXY_URL)];
 
@@ -95,25 +95,27 @@ async fn import_contract_then_receive() {
     assert!(matches!(unknown, Err(Error::AssetNotFound { .. })));
 
     assert_no_partial_change(&mut b, "save_new_asset", 0, async |w| {
-        w.save_new_asset(b_on.clone(), &bytes, &txid).await
+        w.save_new_asset(b_on.clone(), consignment.clone(), txid.clone())
+            .await
     })
     .await;
-    b.save_new_asset(b_on.clone(), &bytes, &txid).await.unwrap();
+    b.save_new_asset(b_on.clone(), consignment.clone(), txid.clone())
+        .await
+        .unwrap();
     assert_eq!(nia_listed(&b), vec![(asset_id.clone(), zero())]);
     // a second import validates, then fails on the known asset
     assert!(matches!(
-        b.save_new_asset(b_on.clone(), &bytes, &txid).await,
+        b.save_new_asset(b_on.clone(), consignment.clone(), txid.clone())
+            .await,
         Err(Error::Persistence { .. })
     ));
     assert_eq!(nia_listed(&b).len(), 1);
     assert_eq!(b.rgb_contract_ids().unwrap().len(), 1);
     // an invalid consignment of the known asset fails validation
-    let mut invalid = RgbTransfer::load(&bytes[..]).unwrap();
+    let mut invalid = consignment.clone();
     assert!(invalid.modify_bundle(RgbTxid::from_str(&txid).unwrap(), bump_nonce));
-    let mut invalid_bytes = vec![];
-    invalid.save(&mut invalid_bytes).unwrap();
     assert!(matches!(
-        b.save_new_asset(b_on.clone(), &invalid_bytes, &txid).await,
+        b.save_new_asset(b_on.clone(), invalid, txid.clone()).await,
         Err(Error::ConsignmentValidationFailed { .. })
     ));
 
@@ -193,30 +195,32 @@ async fn import_contract_then_receive() {
 
 #[wasm_bindgen_test]
 async fn import_contract_checks_and_blind_invoice() {
-    let (_a, _a_on, asset_id, bytes, txid) = nia_consignment().await;
+    let (_a, _a_on, asset_id, consignment, txid) = nia_consignment().await;
 
     let (d, d_on) = online_wallet(vec![AssetSchema::Ifa]).await;
     assert!(matches!(
-        d.save_new_asset(d_on, &bytes, &txid).await,
+        d.save_new_asset(d_on, consignment.clone(), txid.clone())
+            .await,
         Err(Error::UnsupportedSchema {
             asset_schema: AssetSchema::Nia
         })
     ));
     assert!(d.rgb_contract_ids().unwrap().is_empty());
 
-    let mut tampered = RgbTransfer::load(&bytes[..]).unwrap();
+    let mut tampered = consignment.clone();
     tampered.genesis.timestamp += 1;
-    let mut tampered_bytes = vec![];
-    tampered.save(&mut tampered_bytes).unwrap();
     let (mut e, e_on) = funded_wallet(wallet_data(vec![AssetSchema::Nia]), 1).await;
     assert!(matches!(
-        e.save_new_asset(e_on.clone(), &tampered_bytes, &txid).await,
+        e.save_new_asset(e_on.clone(), tampered.clone(), txid.clone())
+            .await,
         Err(Error::ConsignmentValidationFailed { .. })
     ));
     assert!(nia_listed(&e).is_empty());
     assert!(e.rgb_contract_ids().unwrap().is_empty());
 
-    e.save_new_asset(e_on.clone(), &bytes, &txid).await.unwrap();
+    e.save_new_asset(e_on.clone(), consignment.clone(), txid.clone())
+        .await
+        .unwrap();
     let receive = blind_rcv(
         &mut e,
         &e_on,
@@ -263,16 +267,19 @@ async fn import_contract_reject_list() {
             metadata.bridge_location,
         )
     };
-    let (bytes, txid) = sent_consignment(&mut a, &a_on, &asset_id, &mut c, &c_on).await;
+    let (consignment, txid) = sent_consignment(&mut a, &a_on, &asset_id, &mut c, &c_on).await;
     assert_eq!(reported(&a), (expected.clone(), expected.clone(), None));
 
-    let terminal = RgbTransfer::load(&bytes[..]).unwrap().terminal_ops();
+    let terminal = consignment.terminal_ops();
     assert_eq!(terminal.len(), 1);
     let opid = *terminal.iter().next().unwrap();
     let rejected = Opout::new(opid, OS_ASSET, 0).to_string();
     serve_reject_list(&url, &rejected);
     let (d, d_on) = online_wallet(schemas).await;
-    match d.save_new_asset(d_on.clone(), &bytes, &txid).await {
+    match d
+        .save_new_asset(d_on.clone(), consignment.clone(), txid.clone())
+        .await
+    {
         Err(Error::ConsignmentRejected { opouts }) => assert_eq!(opouts, vec![rejected]),
         res => panic!("unexpected result: {res:?}"),
     }
@@ -280,7 +287,9 @@ async fn import_contract_reject_list() {
     assert!(d.rgb_contract_ids().unwrap().is_empty());
 
     serve_reject_list(&url, "");
-    d.save_new_asset(d_on, &bytes, &txid).await.unwrap();
+    d.save_new_asset(d_on, consignment.clone(), txid.clone())
+        .await
+        .unwrap();
     let listed = ifa(&d);
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].asset_id, asset_id);
@@ -385,7 +394,7 @@ async fn import_contract_all_schemas() {
     let schemas = vec![AssetSchema::Nia, AssetSchema::Ifa, AssetSchema::Bfa];
     let a = offline_issuer(schemas.clone()).await;
     let (wd, keys) = wallet_data(schemas);
-    let mut b = Wallet::new(wd, keys).await.unwrap();
+    let b = Wallet::new(wd, keys).await.unwrap();
     for schema in AssetSchema::VALUES {
         // an exhaustive match: a new schema does not compile until it is added here
         let asset_id = match schema {
@@ -469,8 +478,12 @@ async fn import_contract_media_success() {
     // the wallet ignores the extra blob
     b.import_contract(&x_contract, vec![b"extra".to_vec(), b"nia media".to_vec()])
         .unwrap();
-    assert_eq!(b.media[&digest], b"nia media");
-    assert!(!b.media.contains_key(&hex::encode(sha256_digest(b"extra"))));
+    assert_eq!(b.media.borrow()[&digest], b"nia media");
+    assert!(
+        !b.media
+            .borrow()
+            .contains_key(&hex::encode(sha256_digest(b"extra")))
+    );
     assert_eq!(media_digests(&b, &x), HashSet::from([digest.clone()]));
     assert_same_metadata(&a, &b, &x);
 
@@ -604,7 +617,7 @@ async fn import_contract_persisted() {
         .asset_id;
     let exported = a.export_contract(asset_id.clone()).unwrap();
     let (wd, keys) = wallet_data(vec![AssetSchema::Nia]);
-    let mut b = Wallet::new(wd.clone(), keys.clone()).await.unwrap();
+    let b = Wallet::new(wd.clone(), keys.clone()).await.unwrap();
     b.import_contract(&exported.contract, exported.media)
         .unwrap();
     b.flush().await.unwrap();
@@ -628,7 +641,7 @@ async fn import_contract_after_failed_save() {
         .asset_id;
     let exported = a.export_contract(asset_id.clone()).unwrap();
     let (wd, keys) = wallet_data(vec![AssetSchema::Nia]);
-    let mut b = Wallet::new(wd.clone(), keys.clone()).await.unwrap();
+    let b = Wallet::new(wd.clone(), keys.clone()).await.unwrap();
     b.flush().await.unwrap();
     let key = b.idb_key();
     let mut own = load_snapshot(&key).await.unwrap().unwrap();

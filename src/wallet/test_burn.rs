@@ -428,7 +428,7 @@ async fn bfa_burn_settles_and_keeps_send_receive() {
     assert_eq!(burned.burn_reason, Some(reason()));
 
     // the history holds a mint, so only an online check can accept the consignment
-    let bytes = &a.transfer_artifacts[&res.txid].consignment_bytes[&asset_id];
+    let bytes = &a.transfer_artifacts[&res.txid].consignment_bytes.borrow()[&asset_id].clone();
     let validated =
         validate_consignment_offchain(bytes, &res.txid, BitcoinNetwork::Regtest).unwrap();
     assert!(!validated.valid);
@@ -703,7 +703,7 @@ async fn ifa_send_moves_inflation_rights() {
             .unwrap();
         let signed = a.sign_psbt(begin.psbt, None).unwrap();
         let txid = a.send_end(a_online.clone(), signed).await.unwrap().txid;
-        let bytes = &a.transfer_artifacts[&txid].consignment_bytes[&asset_id];
+        let bytes = &a.transfer_artifacts[&txid].consignment_bytes.borrow()[&asset_id].clone();
         let consignment = RgbTransfer::load(&bytes[..]).unwrap();
         let mut types: Vec<_> = known_transitions(&consignment, &txid)
             .iter()
@@ -833,7 +833,12 @@ pub(super) async fn inflate_and_settle(
         .compute_txid()
         .to_string();
     assert_eq!(witness_ords(b), ords);
-    assert!(b.transfer_artifacts[&txid].consignment_bytes.is_empty());
+    assert!(
+        b.transfer_artifacts[&txid]
+            .consignment_bytes
+            .borrow()
+            .is_empty()
+    );
     let signed = b.sign_psbt(unsigned, None).unwrap();
     let res = b.inflate_end(b_online.clone(), signed).await.unwrap();
     assert!(witness_ord(b, &txid).is_some());

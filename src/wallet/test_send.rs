@@ -33,7 +33,7 @@ use bdk_wallet::bitcoin::absolute::LockTime;
 use bdk_wallet::bitcoin::psbt::Psbt;
 use bdk_wallet::bitcoin::psbt::raw::ProprietaryKey;
 use bdk_wallet::bitcoin::{
-    Amount as BdkAmount, FeeRate, OutPoint, ScriptBuf, TxMerkleNode, hashes::Hash,
+    Amount as BdkAmount, FeeRate, OutPoint, ScriptBuf, TxMerkleNode, Txid, hashes::Hash,
 };
 use bdk_wallet::{KeychainKind, TxOrdering};
 use rgbstd::ContractId;
@@ -306,9 +306,28 @@ async fn color_psbt_strips_rgb_data() {
     let asset_id = issue(&a, vec![AMOUNT]);
     let mut psbt = psbt_to_color(&mut a, false).await;
 
-    a.color_psbt(&mut psbt, coloring_info(&asset_id, AMOUNT))
+    let (fascia, _) = a
+        .color_psbt(&mut psbt, coloring_info(&asset_id, AMOUNT))
         .unwrap();
     assert_no_rgb_data(&psbt);
+
+    // consume_fascia saves the stock before it returns
+    let id = fascia.witness_id().to_string();
+    let before = state(&a)["stock"].clone();
+    a.consume_fascia(fascia.clone(), Some(WitnessOrd::Tentative))
+        .await
+        .unwrap();
+    let b = Wallet::new(a.get_wallet_data(), a.get_keys())
+        .await
+        .unwrap();
+    assert_eq!(state(&b)["stock"], state(&a)["stock"]);
+    assert_ne!(state(&a)["stock"], before);
+    assert_eq!(witness_ord(&b, &id), Some(WitnessOrd::Tentative));
+
+    // b saves, so IndexedDB refuses the writes of `a` and consume_fascia returns the failed save
+    b.flush().await.unwrap();
+    let res = a.consume_fascia(fascia, Some(WitnessOrd::Tentative)).await;
+    assert!(matches!(res, Err(Error::Persistence { .. })), "{res:?}");
 }
 
 // a call dropped in its save keeps the consumed fascia, and the next save stores it
@@ -497,6 +516,16 @@ async fn donation_send_end_reports_a_failed_save() {
         .flush()
         .await
         .unwrap();
+    // the DB-only end with no consignments reports the failed save with its own error
+    let res = a
+        .send_end_db_update_only(a_on.clone(), signed.clone())
+        .await;
+    assert!(
+        matches!(res, Err(Error::Persistence { ref details })
+            if details.contains("IndexedDB keeps snapshot")
+                && details.contains("consignment for asset")),
+        "{res:?}"
+    );
     crate::utils::FAULT.with(|f| f.set(Some("after_broadcast")));
     let res = a.send_end(a_on.clone(), signed).await;
     crate::utils::FAULT.with(|f| f.set(None));
@@ -761,7 +790,7 @@ async fn receive_media_mismatch_retried() {
             TransferStatus::WaitingCounterparty
         );
         assert!(r.database.check_asset_exists(asset_id.clone()).is_err());
-        assert!(r.media.is_empty());
+        assert!(r.media.borrow().is_empty());
         assert!(
             r.list_unspents(None, false, true)
                 .await
@@ -788,7 +817,7 @@ async fn receive_media_mismatch_retried() {
             .is_some()
     );
     let digest = hex::encode(sha256_digest(b"media"));
-    assert_eq!(r.media.get(&digest), Some(&b"media".to_vec()));
+    assert_eq!(r.media.borrow().get(&digest), Some(&b"media".to_vec()));
     settle_both(&mut a, &a_on, &mut r, &r_on).await;
     assert_eq!(
         transfer_of(&r, &rcv.recipient_id).status,
@@ -805,7 +834,7 @@ async fn receive_media_mismatch_retried() {
         transfer_of(&c, &rid).status,
         TransferStatus::WaitingConfirmations
     );
-    assert_eq!(c.media.get(&digest), Some(&b"media".to_vec()));
+    assert_eq!(c.media.borrow().get(&digest), Some(&b"media".to_vec()));
 
     // r does not fetch again a media it stores: a fetch would get the wrong bytes
     MOCK_ISSUE_MEDIA.set(Some(test_media()));
@@ -1561,7 +1590,7 @@ async fn change_allocations_placed_separately() {
 }
 
 pub(super) fn consignment(wallet: &Wallet, asset_id: &str, txid: &str) -> RgbTransfer {
-    let bytes = &wallet.transfer_artifacts[txid].consignment_bytes[asset_id];
+    let bytes = &wallet.transfer_artifacts[txid].consignment_bytes.borrow()[asset_id].clone();
     RgbTransfer::load(&bytes[..]).unwrap()
 }
 
@@ -1591,6 +1620,164 @@ impl Drop for AllowTxLookups {
     fn drop(&mut self) {
         refuse_tx_lookups(&[]);
     }
+}
+
+// send_end_db_update_only ends a donation with no post, and broadcasts before it reads the
+// consignments
+#[wasm_bindgen_test]
+async fn send_end_db_update_only_donation() {
+    let (mut a, a_on) = nia_wallet(4).await;
+    let (mut r, r_on) = nia_wallet(2).await;
+    let asset_id = issue(&a, vec![AMOUNT, AMOUNT]);
+    let donation_begin = async |a: &mut Wallet, r: &mut Wallet| {
+        let rid = invoice(r, &r_on, Assignment::Fungible(AMOUNT), &[PROXY_URL]).await;
+        let map = HashMap::from([(
+            asset_id.clone(),
+            vec![recipient(&rid, AMOUNT, None, PROXY_URL)],
+        )]);
+        let begin = a
+            .send_begin(
+                a_on.clone(),
+                map,
+                true,
+                1,
+                1,
+                default_send_expiration(),
+                Some(transport_endpoint(PROXY_URL)),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let signed = a.sign_psbt(begin.psbt.clone(), None).unwrap();
+        let txid = Psbt::from_str(&signed)
+            .unwrap()
+            .unsigned_tx
+            .compute_txid()
+            .to_string();
+        (begin, signed, txid)
+    };
+
+    let (begin, signed, txid) = donation_begin(&mut a, &mut r).await;
+    a.create_consignments(begin.psbt.clone()).await.unwrap();
+    let bytes = a.send_consignment_bytes(&txid, &asset_id);
+    assert!(bytes.is_some());
+    let b = Wallet::new(a.get_wallet_data(), a.get_keys())
+        .await
+        .unwrap();
+    assert_eq!(b.send_consignment_bytes(&txid, &asset_id), bytes);
+    spy_rpc();
+    clear_rpc_hooks();
+    let res = a
+        .send_end_db_update_only(a_on.clone(), signed.clone())
+        .await
+        .unwrap();
+    assert_eq!(rpc_count("consignment.post"), 0);
+    let row = a
+        .database
+        .get_transfer(sent(&a, &txid).idx)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.consignment_hash,
+        Some(hex::encode(sha256_digest(bytes.as_ref().unwrap())))
+    );
+    assert_eq!(res.txid, txid);
+    assert_eq!(res.batch_transfer_idx, begin.batch_transfer_idx.unwrap());
+    assert_eq!(res.entropy, begin.details.entropy);
+    assert_eq!(sent(&a, &txid).status, TransferStatus::WaitingConfirmations);
+    assert_eq!(a.send_consignment_bytes(&txid, &asset_id), bytes);
+    assert!(matches!(
+        a.send_end_db_update_only(a_on.clone(), signed).await,
+        Err(Error::CannotEndTransfer { txid: t }) if t == txid
+    ));
+
+    // with no consignments, the TX is broadcast and kept, and the transfer stays initiated
+    let (_, signed_2, txid_2) = donation_begin(&mut a, &mut r).await;
+    assert!(matches!(
+        a.send_end_db_update_only(a_on.clone(), signed_2).await,
+        Err(Error::IO { .. })
+    ));
+    assert_eq!(sent(&a, &txid_2).status, TransferStatus::Initiated);
+    assert!(witness_ord(&a, &txid_2).is_none());
+    let b = Wallet::new(a.get_wallet_data(), a.get_keys())
+        .await
+        .unwrap();
+    assert!(
+        b.bdk_wallet
+            .get_tx(Txid::from_str(&txid_2).unwrap())
+            .is_some()
+    );
+    assert_eq!(sent(&b, &txid_2).status, TransferStatus::Initiated);
+}
+
+// update_witnesses updates the witness the stock selects and does not fetch an unknown forced one
+#[wasm_bindgen_test]
+async fn update_witnesses_one_candidate() {
+    let _allow = AllowTxLookups;
+    let (mut a, a_on) = nia_wallet(3).await;
+    let (mut r, r_on) = nia_wallet(1).await;
+    let asset_id = issue(&a, vec![AMOUNT]);
+    let rid = invoice(&mut r, &r_on, Assignment::Fungible(AMOUNT), &[PROXY_URL]).await;
+    let txid = send_to(&mut a, &a_on, &asset_id, &rid, AMOUNT, PROXY_URL, true).await;
+    assert_eq!(witness_ord(&a, &txid), Some(WitnessOrd::Tentative));
+    mine_blocks(1).await;
+    wait_for_esplora_sync().await;
+
+    let res = a.update_witnesses(a_on.clone(), 0, vec![]).await.unwrap();
+    assert!(matches!(witness_ord(&a, &txid), Some(WitnessOrd::Mined(_))));
+    assert_eq!(res.succeeded, 1);
+    assert!(res.failed.is_empty(), "{:?}", res.failed);
+
+    let unknown = RgbTxid::from_str(&"07".repeat(32)).unwrap();
+    refuse_tx_lookups(&[&unknown.to_string()]);
+    let res = a
+        .update_witnesses(a_on.clone(), u32::MAX, vec![unknown])
+        .await
+        .unwrap();
+    assert_eq!(res.succeeded, 0);
+    assert!(res.failed.is_empty(), "{:?}", res.failed);
+    assert_eq!(refused_tx_lookups(), 0);
+
+    // a forced witness the stock stores is updated
+    let witness = RgbTxid::from_str(&txid).unwrap();
+    let res = a
+        .update_witnesses(a_on.clone(), u32::MAX, vec![witness, unknown])
+        .await
+        .unwrap();
+    assert_eq!(res.succeeded, 1);
+    assert!(res.failed.is_empty(), "{:?}", res.failed);
+    assert_eq!(refused_tx_lookups(), 0);
+}
+
+// a failed lookup of one witness does not stop the update of the others
+#[wasm_bindgen_test]
+async fn update_witnesses_two_candidates() {
+    let _allow = AllowTxLookups;
+    let (mut a, a_on) = nia_wallet(4).await;
+    let (mut r, r_on) = nia_wallet(2).await;
+    let asset_id = issue(&a, vec![AMOUNT, AMOUNT]);
+    let rid_1 = invoice(&mut r, &r_on, Assignment::Fungible(AMOUNT), &[PROXY_URL]).await;
+    let txid_1 = send_to(&mut a, &a_on, &asset_id, &rid_1, AMOUNT, PROXY_URL, true).await;
+    let rid_2 = invoice(&mut r, &r_on, Assignment::Fungible(AMOUNT), &[PROXY_URL]).await;
+    let txid_2 = send_to(&mut a, &a_on, &asset_id, &rid_2, AMOUNT, PROXY_URL, true).await;
+    assert_eq!(witness_ord(&a, &txid_1), Some(WitnessOrd::Tentative));
+    assert_eq!(witness_ord(&a, &txid_2), Some(WitnessOrd::Tentative));
+    mine_blocks(1).await;
+    wait_for_esplora_sync().await;
+
+    refuse_tx_lookups(&[&txid_2]);
+    let res = a.update_witnesses(a_on.clone(), 0, vec![]).await.unwrap();
+    let witness_2 = RgbTxid::from_str(&txid_2).unwrap();
+    assert!(matches!(
+        witness_ord(&a, &txid_1),
+        Some(WitnessOrd::Mined(_))
+    ));
+    assert_eq!(res.succeeded, 1);
+    assert_eq!(res.failed.keys().collect::<Vec<_>>(), vec![&witness_2]);
+    // rgb-ops renders the stock error as the TXID only, so no error text is asserted
+    assert_eq!(res.failed[&witness_2], witness_2.to_string());
+    assert_eq!(witness_ord(&a, &txid_2), Some(WitnessOrd::Tentative));
 }
 
 // a consignment carries the SPV proof of each mined history witness, and the receiver checks it
@@ -1654,7 +1841,7 @@ async fn spv_proofs() {
     assert!(!proofs[&txid_2]);
     assert!(stored_proof(&a, &txid_1));
 
-    let bytes = a.transfer_artifacts[&txid_2].consignment_bytes[&asset_id].clone();
+    let bytes = a.transfer_artifacts[&txid_2].consignment_bytes.borrow()[&asset_id].clone();
     let empty = SpvProofFill {
         without_proof: vec![],
         rewritten: false,
@@ -1709,6 +1896,94 @@ async fn spv_proofs() {
 
     // a carried proof replaces the lookup of its witness
     let witness_1 = RgbTxid::from_str(&txid_1).unwrap();
+
+    // update_witnesses resolves a stored witness from the header of its stored proof
+    c.rgb_runtime()
+        .unwrap()
+        .upsert_witness(witness_1, WitnessOrd::Tentative)
+        .unwrap();
+    refuse_tx_lookups(&[&txid_1]);
+    let res = c
+        .update_witnesses(c_on.clone(), u32::MAX, vec![])
+        .await
+        .unwrap();
+    assert_eq!(refused_tx_lookups(), 0);
+    refuse_tx_lookups(&[]);
+    assert_eq!(res.succeeded, 1);
+    assert!(res.failed.is_empty(), "{:?}", res.failed);
+    assert!(matches!(
+        witness_ord(&c, &txid_1),
+        Some(WitnessOrd::Mined(_))
+    ));
+
+    // store `proof` for txid_1 and make it tentative again with upsert_witness
+    let good = c
+        .rgb_runtime()
+        .unwrap()
+        .stock
+        .as_store()
+        .witness_spv_proof(witness_1)
+        .unwrap()
+        .unwrap();
+    let set_proof = |proof: &SpvProof| {
+        c.rgb_runtime()
+            .unwrap()
+            .stock
+            .store_spv_proofs([(witness_1, proof.clone())])
+            .unwrap();
+    };
+    let tentative_with = async |proof: &SpvProof| {
+        set_proof(proof);
+        c.upsert_witness(witness_1, WitnessOrd::Tentative)
+            .await
+            .unwrap();
+        let stored = Wallet::new(c.get_wallet_data(), c.get_keys())
+            .await
+            .unwrap();
+        assert_eq!(witness_ord(&stored, &txid_1), Some(WitnessOrd::Tentative));
+    };
+
+    // a failed header lookup fails the witness, with its TX available, and keeps its ord
+    let mut above_tip = good.clone();
+    above_tip.block_height = NonZeroU32::MAX;
+    tentative_with(&above_tip).await;
+    let res = c
+        .update_witnesses(c_on.clone(), u32::MAX, vec![])
+        .await
+        .unwrap();
+    assert_eq!(res.succeeded, 0);
+    assert_eq!(res.failed.keys().collect::<Vec<_>>(), vec![&witness_1]);
+    // rgb-ops renders the stock error as the TXID only, so no error text is asserted
+    assert_eq!(res.failed[&witness_1], witness_1.to_string());
+    assert_eq!(witness_ord(&c, &txid_1), Some(WitnessOrd::Tentative));
+
+    // a proof the header refutes falls back to the TX lookup
+    let mut refuted = good.clone();
+    let mut nodes: Vec<TxMerkleNode> = refuted.merkle.iter().copied().collect();
+    nodes[0] = TxMerkleNode::from_byte_array([0xab; 32]);
+    refuted.merkle = Confined::try_from(nodes).unwrap();
+    tentative_with(&refuted).await;
+    refuse_tx_lookups(&[&txid_1]);
+    let res = c
+        .update_witnesses(c_on.clone(), u32::MAX, vec![])
+        .await
+        .unwrap();
+    assert!(refused_tx_lookups() > 0);
+    refuse_tx_lookups(&[]);
+    assert_eq!(res.failed.keys().collect::<Vec<_>>(), vec![&witness_1]);
+    // rgb-ops renders the stock error as the TXID only, so no error text is asserted
+    assert_eq!(res.failed[&witness_1], witness_1.to_string());
+    let res = c
+        .update_witnesses(c_on.clone(), u32::MAX, vec![])
+        .await
+        .unwrap();
+    assert_eq!(res.succeeded, 1);
+    assert!(res.failed.is_empty(), "{:?}", res.failed);
+    assert!(matches!(
+        witness_ord(&c, &txid_1),
+        Some(WitnessOrd::Mined(_))
+    ));
+    set_proof(&good);
     let height = ac
         .bundles
         .iter()
