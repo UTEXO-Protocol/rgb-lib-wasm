@@ -422,6 +422,24 @@ fn keys_take_witness_version() {
 }
 
 #[wasm_bindgen_test]
+fn wallet_data_and_keys_take_number_and_bigint() {
+    let (wd, keys) = wallet_json(vec![AssetSchema::Nia]);
+    let set = |json: &str, key: &str, v: &JsValue| {
+        let o = js_sys::JSON::parse(json).unwrap();
+        js_sys::Reflect::set(&o, &key.into(), v).unwrap();
+        o
+    };
+    for v in [JsValue::from_f64(3.0), JsValue::from(3u64)] {
+        let data: WalletData =
+            serde_wasm_bindgen::from_value(set(&wd, "maxAllocationsPerUtxo", &v)).unwrap();
+        assert_eq!(data.max_allocations_per_utxo, 3);
+        let k: SinglesigKeys =
+            serde_wasm_bindgen::from_value(set(&keys, "vanillaKeychain", &v)).unwrap();
+        assert_eq!(k.vanilla_keychain, Some(3));
+    }
+}
+
+#[wasm_bindgen_test]
 async fn get_descriptors_match_rust() {
     let (wd, keys) = wallet_json(vec![AssetSchema::Nia]);
     let wallet = WasmWallet::create(&wd, &keys).await.unwrap();
@@ -947,6 +965,88 @@ async fn inflate_begin_returns_result_object() {
     let issued: js_sys::Uint8Array = consignment(&issuance).dyn_into().unwrap();
     assert_eq!(issued.to_vec(), contract.to_vec());
     assert!(consignment(&inflation).is_null());
+}
+
+#[wasm_bindgen_test]
+async fn send_begin_takes_amount_sat_as_number_and_bigint() {
+    use std::str::FromStr;
+    let (sender, sender_online) = funded_wallet(vec![AssetSchema::Nia]).await;
+    let asset = sender
+        .issue_asset_nia(
+            "NIA",
+            "Nia",
+            0,
+            serde_wasm_bindgen::to_value(&vec![1000u64]).unwrap(),
+        )
+        .unwrap();
+    let asset_id = prop(&asset, "assetId");
+    let receiver = wallet().await;
+    let receiver_online = online(&receiver).await;
+    let data = receiver
+        .witness_receive(
+            receiver_online,
+            None,
+            any(),
+            (now_secs() + 100_000).into(),
+            endpoints(),
+            1,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let script =
+        rgb_lib_wasm::bitcoin::Address::from_str(&prop(&data, "address").as_string().unwrap())
+            .unwrap()
+            .assume_checked()
+            .script_pubkey();
+    let build = js_sys::Function::new_with_args(
+        "assetId, data, assignment, amountSat",
+        "return { [assetId]: [{ recipientId: data.recipientId, \
+         witnessData: { amountSat, blinding: null }, assignment, \
+         transportEndpoints: ['rpc://127.0.0.1:3000/json-rpc'], publicKey: data.publicKey, \
+         encryption: 'Required', expirationTimestamp: data.expirationTimestamp }] };",
+    );
+    let assignment = serde_wasm_bindgen::to_value(&Assignment::Fungible(100)).unwrap();
+    let mut errors = Vec::new();
+    for (form, amount) in [
+        ("number", JsValue::from_f64(1000.0)),
+        ("bigint", JsValue::from(1000u64)),
+    ] {
+        let map = build
+            .call4(&JsValue::NULL, &asset_id, &data, &assignment, &amount)
+            .unwrap();
+        match sender
+            .send_begin(
+                sender_online.clone(),
+                map,
+                false,
+                1,
+                1,
+                (now_secs() + 3600).into(),
+                Some("rpc://127.0.0.1:3000/json-rpc".to_string()),
+                None,
+                true,
+                None,
+            )
+            .await
+        {
+            Ok(res) => {
+                let psbt =
+                    rgb_lib_wasm::bitcoin::Psbt::from_str(&prop(&res, "psbt").as_string().unwrap())
+                        .unwrap();
+                assert!(
+                    psbt.unsigned_tx
+                        .output
+                        .iter()
+                        .any(|o| o.script_pubkey == script && o.value.to_sat() == 1000)
+                );
+            }
+            Err(e) => errors.push(format!("{form}: {}", err(e))),
+        }
+    }
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[wasm_bindgen_test]
