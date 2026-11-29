@@ -851,7 +851,7 @@ enum ClaimsResolution {
 pub(crate) struct TransferArtifacts {
     pub(crate) batch_info: Option<InfoBatchTransfer>,
     pub(crate) asset_infos: BTreeMap<String, InfoAssetTransfer>,
-    pub(crate) consignment_bytes: HashMap<String, Vec<u8>>,
+    pub(crate) consignment_bytes: std::cell::RefCell<HashMap<String, Vec<u8>>>,
     /// Signed TX of an outgoing transfer (consensus-encoded), saved to broadcast it once the transfer is accepted
     pub(crate) signed_tx: Option<Vec<u8>>,
     pub(crate) inputs: Vec<Outpoint>,
@@ -1910,20 +1910,91 @@ impl Wallet {
     ) -> Result<PreFetchResolver, Error> {
         let mut cache = HashMap::new();
         for witness_id in witness_ids {
-            let txid = Txid::from_str(&witness_id.to_string()).map_err(|_| Error::InvalidTxid)?;
-            let status = match self.indexer().get_tx_with_status(&txid).await? {
-                Some((tx, block_height, block_time)) => {
-                    let witness_ord = block_height
-                        .zip(block_time)
-                        .and_then(|(h, t)| WitnessPos::bitcoin(NonZeroU32::new(h)?, t as i64))
-                        .map_or(WitnessOrd::Tentative, WitnessOrd::Mined);
-                    WitnessStatus::Resolved(tx, witness_ord)
-                }
-                None => WitnessStatus::Unresolved,
-            };
-            cache.insert(witness_id, status);
+            cache.insert(witness_id, self.fetch_witness_status(witness_id).await?);
         }
         Ok(PreFetchResolver::new(cache, self.chain_net()))
+    }
+
+    async fn fetch_witness_status(&self, witness_id: RgbTxid) -> Result<WitnessStatus, Error> {
+        let txid = Txid::from_str(&witness_id.to_string()).map_err(|_| Error::InvalidTxid)?;
+        Ok(match self.indexer().get_tx_with_status(&txid).await? {
+            Some((tx, block_height, block_time)) => {
+                let witness_ord = block_height
+                    .zip(block_time)
+                    .and_then(|(h, t)| WitnessPos::bitcoin(NonZeroU32::new(h)?, t as i64))
+                    .map_or(WitnessOrd::Tentative, WitnessOrd::Mined);
+                WitnessStatus::Resolved(tx, witness_ord)
+            }
+            None => WitnessStatus::Unresolved,
+        })
+    }
+
+    /// Prefetch the witnesses the stock updates and the headers of their stored SPV proofs.
+    /// Keep a failed lookup for its witness, so the stock reports it.
+    pub(crate) async fn prefetch_witness_updates(
+        &self,
+        after_height: u32,
+        force_witnesses: &[RgbTxid],
+    ) -> Result<PreFetchResolver, Error> {
+        let candidates: Vec<(RgbTxid, Option<SpvProof>)> = {
+            let runtime = self.rgb_runtime()?;
+            let store = runtime.stock.as_store();
+            let min_height = NonZeroU32::new(after_height).unwrap_or(NonZeroU32::MIN);
+            let Ok(mut ids) = store.witness_ords_to_refresh(min_height);
+            let forced: BTreeSet<RgbTxid> = force_witnesses.iter().copied().collect();
+            let Ok(forced) = store.witness_ords(&forced);
+            ids.extend(forced.into_keys());
+            ids.into_iter()
+                .map(|id| {
+                    let Ok(tx) = store.witness_tx(id);
+                    let Ok(proof) = store.witness_spv_proof(id);
+                    (id, tx.and(proof))
+                })
+                .collect()
+        };
+        let layer1 = self.chain_net().layer1();
+        let mut cache = HashMap::new();
+        let mut headers = HashMap::new();
+        let mut tx_errors = HashMap::new();
+        let mut header_errors = HashMap::new();
+        for (id, proof) in candidates {
+            if let Some(proof) = proof {
+                let height = proof.block_height;
+                if !headers.contains_key(&height) && !header_errors.contains_key(&height) {
+                    match self.indexer().get_block_header(height).await {
+                        Ok(header) => {
+                            headers.insert(height, header);
+                        }
+                        Err(Error::Aborted) => return Err(Error::Aborted),
+                        Err(e) => {
+                            header_errors.insert(height, e.to_string());
+                        }
+                    }
+                }
+                // the stock reports a failed header lookup and does not fetch the TX
+                if header_errors.contains_key(&height) {
+                    continue;
+                }
+                if matches!(
+                    proof.verified_pos(id, &headers[&height], layer1),
+                    Ok(Some(_))
+                ) {
+                    continue;
+                }
+            }
+            match self.fetch_witness_status(id).await {
+                Ok(status) => {
+                    cache.insert(id, status);
+                }
+                Err(Error::Aborted) => return Err(Error::Aborted),
+                Err(e) => {
+                    tx_errors.insert(id, e.to_string());
+                }
+            }
+        }
+        Ok(PreFetchResolver::new(cache, self.chain_net())
+            .with_headers(headers)
+            .with_lookup_errors(tx_errors, header_errors))
     }
 
     /// Return the header at `height`, fetching it once.
@@ -3567,7 +3638,7 @@ impl Wallet {
             .database
             .iter_media()?
             .iter()
-            .any(|m| !self.media.contains_key(&m.digest))
+            .any(|m| !self.media.borrow().contains_key(&m.digest))
         {
             return Err(Error::Inconsistency {
                 details: s!("DB media do not match with the ones stored in media directory"),
@@ -5782,7 +5853,7 @@ impl Wallet {
             })?;
         for attachment in attachments {
             let digest = hex::encode(attachment.digest);
-            if self.media.contains_key(&digest) {
+            if self.media.borrow().contains_key(&digest) {
                 continue;
             }
             let derived = derive_shared(&ed25519_from_seed(seed), sender_vk)?;
@@ -5812,7 +5883,7 @@ impl Wallet {
                     "Attached file does not match the contract: {e}"
                 )
             })?;
-            self.media.insert(digest, plaintext);
+            self.media.borrow_mut().insert(digest, plaintext);
         }
         Ok(true)
     }
@@ -7506,7 +7577,7 @@ impl Wallet {
     /// fascia with all of them. A donation fascia carries the signed TX, so that its recipients
     /// can broadcast it.
     pub(crate) async fn _build_send_consignments(
-        &mut self,
+        &self,
         txid: &str,
         tx: &BdkTransaction,
     ) -> Result<(Fascia, HashMap<String, Vec<u8>>), Error> {
@@ -7520,7 +7591,7 @@ impl Wallet {
         if artifacts.batch_info.as_ref().is_some_and(|b| b.donation) {
             fascia.update_witness_tx(tx.clone());
         }
-        let mut consignment_bytes = artifacts.consignment_bytes.clone();
+        let mut consignment_bytes = artifacts.consignment_bytes.borrow().clone();
         let missing: BTreeMap<String, InfoAssetTransfer> = artifacts
             .asset_infos
             .iter()
@@ -7536,10 +7607,7 @@ impl Wallet {
             .await?;
         drop(runtime);
         consignment_bytes.extend(built);
-        self.transfer_artifacts
-            .get_mut(txid)
-            .expect("artifacts checked above")
-            .consignment_bytes = consignment_bytes.clone();
+        *artifacts.consignment_bytes.borrow_mut() = consignment_bytes.clone();
         Ok((fascia, consignment_bytes))
     }
 
@@ -8349,12 +8417,12 @@ impl Wallet {
     pub async fn save_new_asset(
         &self,
         online: Online,
-        consignment_bytes: &[u8],
-        txid: &str,
+        consignment: RgbTransfer,
+        offchain_txid: String,
     ) -> Result<(), Error> {
         let cp = self.shared_checkpoint("save_new_asset");
         let res = self
-            ._save_new_asset(online, consignment_bytes, txid)
+            ._save_new_asset(online, consignment, &offchain_txid)
             .await
             .and_then(|()| fault_point("save_new_asset"));
         if res.is_err() {
@@ -8367,14 +8435,12 @@ impl Wallet {
     async fn _save_new_asset(
         &self,
         online: Online,
-        consignment_bytes: &[u8],
+        consignment: RgbTransfer,
         txid: &str,
     ) -> Result<(), Error> {
         info!(self.logger, "Saving new asset...");
         self.check_online(online)?;
         let witness_id = RgbTxid::from_str(txid).map_err(|_| Error::InvalidTxid)?;
-        let consignment =
-            RgbTransfer::load(consignment_bytes).map_err(|_| Error::InvalidConsignment)?;
         let contract_id = consignment.contract_id();
         let asset_id = contract_id.to_string();
         let asset_schema: AssetSchema = consignment.schema_id().try_into()?;
@@ -9578,7 +9644,7 @@ impl Wallet {
         let medias = self
             .get_asset_medias(asset.media_idx)?
             .into_iter()
-            .map(|m| match self.media.get(&m.digest) {
+            .map(|m| match self.media.borrow().get(&m.digest) {
                 Some(bytes) => Ok((m.digest, bytes.clone())),
                 None => Err(Error::IO {
                     details: format!("media {} not found", m.digest),
@@ -9752,7 +9818,7 @@ impl Wallet {
             let donation = a.batch_info.as_ref().is_some_and(|info| info.donation);
             Some((
                 txid,
-                a.consignment_bytes.clone(),
+                a.consignment_bytes.borrow().clone(),
                 a.asset_infos.clone(),
                 donation,
             ))
@@ -9780,10 +9846,10 @@ impl Wallet {
         let mut save = !self.broadcast_txs.is_empty();
         if let Some((txid, consignment_bytes, asset_infos, _)) = kept
             && let Some(artifacts) = self.transfer_artifacts.get_mut(&txid)
-            && (consignment_bytes.len() > artifacts.consignment_bytes.len()
+            && (consignment_bytes.len() > artifacts.consignment_bytes.get_mut().len()
                 || used(&asset_infos) > used(&artifacts.asset_infos))
         {
-            artifacts.consignment_bytes = consignment_bytes;
+            *artifacts.consignment_bytes.get_mut() = consignment_bytes;
             artifacts.asset_infos = asset_infos;
             self.update_backup_info(false)?;
             save = true;
@@ -10039,6 +10105,69 @@ impl Wallet {
         self.update_backup_info(false)?;
 
         info!(self.logger, "Send (end) completed");
+        Ok(OperationResult {
+            txid,
+            batch_transfer_idx,
+            entropy: info_contents.entropy,
+        })
+    }
+
+    pub(crate) async fn _send_end_db_update_only(
+        &mut self,
+        online: Online,
+        signed_psbt: String,
+    ) -> Result<OperationResult, Error> {
+        info!(self.logger, "Sending (end) db update only...");
+        self.check_online(online)?;
+        let psbt = Psbt::from_str(&signed_psbt)?;
+        let txid = psbt.unsigned_tx.compute_txid().to_string();
+        self._check_end_initiated(&txid)?;
+        // the transfer data uses the signed TXID, the DB rows use the unsigned one
+        let tx = psbt.extract_tx().map_err(InternalError::from)?;
+        let signed_txid = tx.compute_txid().to_string();
+        let artifacts =
+            self.transfer_artifacts
+                .get(&signed_txid)
+                .ok_or_else(|| Error::UnknownTransfer {
+                    txid: signed_txid.clone(),
+                })?;
+        // another operation (including a non-donation send) would skip its checks and steps
+        let info_contents = artifacts
+            .batch_info
+            .clone()
+            .filter(|b| b.donation && artifacts.is_operation(|t| *t == TypeOfTransition::Transfer))
+            .ok_or_else(|| Error::WrongOperation { txid: txid.clone() })?;
+        let asset_infos = artifacts.asset_infos.clone();
+
+        // this also updates BDK and the UTXOs in the DB
+        self._broadcast_signed_tx(tx).await?;
+
+        let mut consignment_hashes = HashMap::new();
+        {
+            let bytes = self.transfer_artifacts[&signed_txid]
+                .consignment_bytes
+                .borrow();
+            for asset_id in asset_infos.keys() {
+                let consignment = bytes.get(asset_id).ok_or_else(|| Error::IO {
+                    details: format!("consignment for asset {asset_id} not found"),
+                })?;
+                consignment_hashes
+                    .insert(asset_id.clone(), hex::encode(sha256_digest(consignment)));
+            }
+        }
+        let batch_transfer_idx = self
+            ._update_or_save_transfers(
+                txid.clone(),
+                &asset_infos,
+                &info_contents,
+                TransferStatus::WaitingConfirmations,
+                &consignment_hashes,
+            )
+            .await?;
+        self.keep_only_consignments(&signed_txid);
+        self.update_backup_info(false)?;
+
+        info!(self.logger, "Send (end) db update only completed");
         Ok(OperationResult {
             txid,
             batch_transfer_idx,
@@ -11022,7 +11151,7 @@ impl Wallet {
             txid.clone(),
             TransferArtifacts {
                 signed_tx: Some(bdk_wallet::bitcoin::consensus::encode::serialize(&tx)),
-                consignment_bytes,
+                consignment_bytes: consignment_bytes.into(),
                 ..Default::default()
             },
         );
@@ -11640,7 +11769,7 @@ impl Wallet {
         self.transfer_artifacts
             .get_mut(&txid)
             .expect("prepared above")
-            .consignment_bytes = built;
+            .consignment_bytes = built.into();
         drop(runtime);
 
         let artifacts = &self.transfer_artifacts[&txid];
@@ -11648,7 +11777,7 @@ impl Wallet {
             details: s!("missing batch info in transfer artifacts"),
         })?;
         let mut asset_infos = artifacts.asset_infos.clone();
-        let consignment = artifacts.consignment_bytes[&asset_id].clone();
+        let consignment = artifacts.consignment_bytes.borrow()[&asset_id].clone();
         let consignment_hash = hex::encode(sha256_digest(&consignment));
         let sender_pubkey_hex = hex::encode(operation_sk.verifying_key().to_bytes());
 
@@ -12120,7 +12249,7 @@ mod go_online_tests {
                 ..Default::default()
             })
             .unwrap();
-        wallet.media.insert(digest, b"media".to_vec());
+        wallet.media.borrow_mut().insert(digest, b"media".to_vec());
         let url = fake_esplora(|path: &str| match path {
             "/blocks" => ("200 OK", REGTEST_GENESIS_INFO.to_vec()),
             p if p.starts_with("/scripthash/") => ("200 OK", b"[]".to_vec()),
@@ -12136,7 +12265,7 @@ mod go_online_tests {
         let res = go_online(&mut wallet, checked.clone());
         assert!(res.is_ok(), "{res:?}");
 
-        wallet.media.clear();
+        wallet.media.get_mut().clear();
         let err = Error::Inconsistency {
             details: s!("DB media do not match with the ones stored in media directory"),
         };
@@ -12815,7 +12944,11 @@ mod send_end_tests {
         TransferArtifacts {
             batch_info: Some(batch_info(HashMap::new())),
             fascia: Some(dumb_fascia()),
-            consignment_bytes: asset_infos.keys().map(|k| (k.clone(), vec![1])).collect(),
+            consignment_bytes: asset_infos
+                .keys()
+                .map(|k| (k.clone(), vec![1]))
+                .collect::<HashMap<_, _>>()
+                .into(),
             asset_infos,
             signed_tx: None,
             ..Default::default()
@@ -12830,7 +12963,10 @@ mod send_end_tests {
     fn seed_asset(wallet: &mut Wallet, media: Option<&[u8]>) {
         let media_idx = media.map(|bytes| {
             let digest = hex::encode(sha256_digest(bytes));
-            wallet.media.insert(digest.clone(), bytes.to_vec());
+            wallet
+                .media
+                .borrow_mut()
+                .insert(digest.clone(), bytes.to_vec());
             wallet
                 .database
                 .set_media(DbMediaActMod {
@@ -13256,17 +13392,40 @@ mod send_end_tests {
     fn send_end_refuses_other_operation() {
         let (psbt, txid) = dummy_psbt();
         let (mut wallet, online) = setup();
+        let db_update_only_err = |wallet: &mut Wallet| {
+            block_on(wallet.send_end_db_update_only(online.clone(), psbt.clone())).unwrap_err()
+        };
         let inflate = info_asset(TypeOfTransition::Inflate, vec![], HashMap::new());
         wallet.transfer_artifacts.insert(
             txid.clone(),
-            artifacts(BTreeMap::from([(s!("asset"), inflate)])),
+            artifacts(BTreeMap::from([(s!("asset"), inflate.clone())])),
         );
         let res = send_end_err(&mut wallet, &online, &psbt);
         assert_eq!(res, Error::WrongOperation { txid: txid.clone() });
+        let res = db_update_only_err(&mut wallet);
+        assert_eq!(res, Error::WrongOperation { txid: txid.clone() });
+        let mut empty = artifacts(BTreeMap::new());
+        empty.batch_info.as_mut().unwrap().donation = true;
+        wallet.transfer_artifacts.insert(txid.clone(), empty);
+        let res = send_end_err(&mut wallet, &online, &psbt);
+        assert_eq!(res, Error::WrongOperation { txid: txid.clone() });
+        let res = db_update_only_err(&mut wallet);
+        assert_eq!(res, Error::WrongOperation { txid: txid.clone() });
+
+        // the DB-only end takes only a donation transfer
+        let transfer = info_asset(TypeOfTransition::Transfer, vec![], HashMap::new());
+        wallet.transfer_artifacts.insert(
+            txid.clone(),
+            artifacts(BTreeMap::from([(s!("asset"), transfer)])),
+        );
+        let res = db_update_only_err(&mut wallet);
+        assert_eq!(res, Error::WrongOperation { txid: txid.clone() });
+        let mut donation_inflate = artifacts(BTreeMap::from([(s!("asset"), inflate)]));
+        donation_inflate.batch_info.as_mut().unwrap().donation = true;
         wallet
             .transfer_artifacts
-            .insert(txid.clone(), artifacts(BTreeMap::new()));
-        let res = send_end_err(&mut wallet, &online, &psbt);
+            .insert(txid.clone(), donation_inflate);
+        let res = db_update_only_err(&mut wallet);
         assert_eq!(res, Error::WrongOperation { txid });
     }
 
@@ -14672,6 +14831,7 @@ mod send_end_tests {
             .sender_transport_endpoint = Some(format!("rpc://{}", server.host_with_port()));
         transfer_artifacts
             .consignment_bytes
+            .get_mut()
             .insert(s!("asset"), vec![1, 2, 3]);
         wallet
             .transfer_artifacts
@@ -16605,7 +16765,7 @@ mod send_end_tests {
         let sender = sender_proxy();
         let (proxy, mocks) = recipient_proxy(Some("1"), 0);
         let (mut wallet, online, psbt, txid) = media_send(&sender, vec![proxy.url()]);
-        wallet.media.clear();
+        wallet.media.get_mut().clear();
         assert!(matches!(
             send_end_err(&mut wallet, &online, &psbt),
             Error::IO { .. }
@@ -16635,6 +16795,7 @@ mod send_end_tests {
         info.sender_transport_endpoint = Some(format!("rpc://{}", server.host_with_port()));
         transfer_artifacts
             .consignment_bytes
+            .get_mut()
             .insert(s!("asset"), vec![1, 2, 3]);
         wallet
             .transfer_artifacts
@@ -20316,23 +20477,20 @@ mod save_new_asset_tests {
             indexer_url: url.to_string(),
         };
         let txid = "00".repeat(32);
-        let save = |w: &Wallet, bytes: &[u8], txid: &str| {
-            block_on(w.save_new_asset(online.clone(), bytes, txid))
+        let save = |w: &Wallet, txid: &str| {
+            let consignment = RgbTransfer::load(
+                &include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/inspection/send.rgbc"
+                ))[..],
+            )
+            .unwrap();
+            block_on(w.save_new_asset(online.clone(), consignment, txid.to_string()))
         };
 
-        assert!(matches!(
-            save(&wallet, &[0u8; 4], &txid),
-            Err(Error::Offline)
-        ));
+        assert!(matches!(save(&wallet, &txid), Err(Error::Offline)));
         wallet.online_data = Some(OnlineData::for_test(url));
-        assert!(matches!(
-            save(&wallet, &[0u8; 4], "zz"),
-            Err(Error::InvalidTxid)
-        ));
-        assert!(matches!(
-            save(&wallet, &[0u8; 4], &txid),
-            Err(Error::InvalidConsignment)
-        ));
+        assert!(matches!(save(&wallet, "zz"), Err(Error::InvalidTxid)));
         assert!(wallet.rgb_contract_ids().unwrap().is_empty());
     }
 }
@@ -20730,6 +20888,21 @@ mod abort_tests {
         let res = block_on(w.with_abort(Some(fired_signal()), async |w| {
             w.sync(online.clone(), FULL_SCAN).await
         }));
+        assert_eq!(res.err(), Some(Error::Aborted));
+        assert_eq!(count.load(SeqCst), 0);
+        assert_eq!(state(&w), before);
+
+        // update_witnesses stops before it looks up its candidate
+        let witness = RgbTxid::from_str(&"07".repeat(32)).unwrap();
+        w.rgb_runtime()
+            .unwrap()
+            .upsert_witness(witness, WitnessOrd::Tentative)
+            .unwrap();
+        let before = state(&w);
+        let res = block_on(crate::abort::scope(
+            Some(fired_signal()),
+            w.update_witnesses(online.clone(), 0, vec![]),
+        ));
         assert_eq!(res.err(), Some(Error::Aborted));
         assert_eq!(count.load(SeqCst), 0);
         assert_eq!(state(&w), before);

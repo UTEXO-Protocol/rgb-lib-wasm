@@ -335,6 +335,7 @@ mod tests {
         let mut transfer_artifact = crate::wallet::online::TransferArtifacts::default();
         transfer_artifact
             .consignment_bytes
+            .get_mut()
             .insert("asset-id".to_owned(), vec![1, 2, 3, 4]);
         transfer_artifact.signed_tx = Some(vec![9]);
         transfer_artifact.fascia = Some(vec![7, 8]);
@@ -387,7 +388,7 @@ mod tests {
             .get("funding-txid")
             .expect("restore pending transfer artifact");
         assert_eq!(
-            restored_artifact.consignment_bytes.get("asset-id"),
+            restored_artifact.consignment_bytes.borrow().get("asset-id"),
             Some(&vec![1, 2, 3, 4])
         );
         assert_eq!(restored_artifact.signed_tx, Some(vec![9]));

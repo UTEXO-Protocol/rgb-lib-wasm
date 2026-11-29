@@ -1000,7 +1000,6 @@ impl RgbRuntime {
             .map_err(Error::from)
     }
 
-    #[cfg_attr(not(feature = "esplora"), allow(dead_code))]
     pub(crate) fn upsert_witness(
         &mut self,
         witness_id: RgbTxid,
@@ -1027,6 +1026,8 @@ impl Drop for RgbRuntime {
 pub(crate) struct PreFetchResolver {
     witness_cache: HashMap<RgbTxid, WitnessStatus>,
     headers: HashMap<NonZeroU32, BlockHeader>,
+    tx_errors: HashMap<RgbTxid, String>,
+    header_errors: HashMap<NonZeroU32, String>,
     chain_net: ChainNet,
 }
 
@@ -1036,6 +1037,8 @@ impl PreFetchResolver {
         Self {
             witness_cache: cache,
             headers: HashMap::new(),
+            tx_errors: HashMap::new(),
+            header_errors: HashMap::new(),
             chain_net,
         }
     }
@@ -1044,25 +1047,41 @@ impl PreFetchResolver {
         self.headers = headers;
         self
     }
+
+    /// Keep the error of each failed TX and header lookup, to return it to the stock.
+    pub(crate) fn with_lookup_errors(
+        mut self,
+        tx_errors: HashMap<RgbTxid, String>,
+        header_errors: HashMap<NonZeroU32, String>,
+    ) -> Self {
+        self.tx_errors = tx_errors;
+        self.header_errors = header_errors;
+        self
+    }
 }
 
 #[cfg(feature = "esplora")]
 impl ResolveWitness for PreFetchResolver {
     fn resolve_witness(&self, witness_id: RgbTxid) -> Result<WitnessStatus, WitnessResolverError> {
-        self.witness_cache
+        if let Some(status) = self.witness_cache.get(&witness_id) {
+            return Ok(status.clone());
+        }
+        let msg = self
+            .tx_errors
             .get(&witness_id)
             .cloned()
-            .ok_or(WitnessResolverError::ResolverIssue(
-                Some(witness_id),
-                s!("witness not pre-fetched"),
-            ))
+            .unwrap_or_else(|| s!("witness not pre-fetched"));
+        Err(WitnessResolverError::ResolverIssue(Some(witness_id), msg))
     }
     fn get_block_header(&self, height: NonZeroU32) -> Result<BlockHeader, WitnessResolverError> {
+        if let Some(header) = self.headers.get(&height) {
+            return Ok(*header);
+        }
+        if let Some(msg) = self.header_errors.get(&height) {
+            return Err(WitnessResolverError::ResolverIssue(None, msg.clone()));
+        }
         // a missing header makes the validator fetch the witness TX
-        self.headers
-            .get(&height)
-            .copied()
-            .ok_or(WitnessResolverError::NotSupported)
+        Err(WitnessResolverError::NotSupported)
     }
     fn check_chain_net(&self, chain_net: ChainNet) -> Result<(), WitnessResolverError> {
         if self.chain_net == chain_net {

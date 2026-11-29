@@ -300,20 +300,6 @@ impl Wallet {
         Ok(transfers)
     }
 
-    /// Consume an RGB fascia.
-    ///
-    /// <div class="warning">This method is meant for special usage and is normally not needed, use
-    /// it only if you know what you're doing</div>
-    pub fn consume_fascia_in_memory(
-        &self,
-        fascia: Fascia,
-        witness_ord: Option<WitnessOrd>,
-    ) -> Result<(), Error> {
-        let mut runtime = self.rgb_runtime()?;
-        runtime.consume_fascia(fascia, witness_ord)?;
-        Ok(())
-    }
-
     /// Consume an RGB fascia and durably flush the updated stock.
     ///
     /// <div class="warning">This method is meant for special usage and is normally not needed, use
@@ -324,7 +310,7 @@ impl Wallet {
         witness_ord: Option<WitnessOrd>,
     ) -> Result<(), Error> {
         info!(self.logger, "Consuming fascia...");
-        self.consume_fascia_in_memory(fascia, witness_ord)?;
+        self.rgb_runtime()?.consume_fascia(fascia, witness_ord)?;
         self.flush().await?;
         info!(self.logger, "Consume fascia completed");
         Ok(())
@@ -334,17 +320,26 @@ impl Wallet {
     ///
     /// <div class="warning">This method is meant for special usage and is normally not needed, use
     /// it only if you know what you're doing</div>
-    #[cfg(feature = "esplora")]
-    pub fn upsert_witness(
+    pub async fn upsert_witness(
         &self,
         witness_id: RgbTxid,
         witness_ord: WitnessOrd,
     ) -> Result<(), Error> {
-        let mut runtime = self.rgb_runtime()?;
-        runtime.upsert_witness(witness_id, witness_ord)?;
-        drop(runtime);
-        self.queue_save()?;
-        Ok(())
+        self.rgb_runtime()?
+            .upsert_witness(witness_id, witness_ord)?;
+        self.flush().await
+    }
+
+    /// Return whether the RGB asset with the provided ID is known to the wallet.
+    ///
+    /// <div class="warning">This method is meant for special usage and is normally not needed, use
+    /// it only if you know what you're doing</div>
+    pub fn is_asset_known(&self, contract_id: ContractId) -> Result<bool, Error> {
+        let asset_id = contract_id.to_string();
+        info!(self.logger, "Checking if asset '{}' is known...", asset_id);
+        let known = self.database.get_asset(asset_id)?.is_some();
+        info!(self.logger, "Check if asset is known completed");
+        Ok(known)
     }
 
     /// Return `true` if the batch transfer with this `txid` was ended by `send_end`.
@@ -509,7 +504,7 @@ impl Wallet {
     pub fn send_consignment_bytes(&self, txid: &str, asset_id: &str) -> Option<Vec<u8>> {
         self.transfer_artifacts
             .get(txid)
-            .and_then(|a| a.consignment_bytes.get(asset_id).cloned())
+            .and_then(|a| a.consignment_bytes.borrow().get(asset_id).cloned())
     }
 
     /// Set the consignment bytes of a pending send, for tests. [`Wallet::send_end`] then hashes,
@@ -527,19 +522,45 @@ impl Wallet {
                 txid: txid.to_string(),
             })?
             .consignment_bytes
+            .get_mut()
             .insert(asset_id.to_string(), bytes);
         Ok(())
     }
 
-    /// Build the consignments of a pending send before its end, for tests.
+    /// Create consignments for a PSBT created with the [`send_begin`](Wallet::send_begin) method.
+    ///
+    /// <div class="warning">This method is meant for special usage and is normally not needed, use
+    /// it only if you know what you're doing</div>
     #[cfg(feature = "esplora")]
-    #[doc(hidden)]
-    pub async fn build_send_consignments(&mut self, signed_psbt: &str) -> Result<(), Error> {
-        let psbt = Psbt::from_str(signed_psbt)?;
+    pub async fn create_consignments(&self, psbt: String) -> Result<(), Error> {
+        info!(self.logger, "Creating consignments...");
+        let psbt = Psbt::from_str(&psbt)?;
         let txid = psbt.unsigned_tx.compute_txid().to_string();
         let tx = psbt.extract_tx().map_err(InternalError::from)?;
-        self._build_send_consignments(&txid, &tx).await?;
+        let cp = self.shared_checkpoint("create_consignments");
+        if let Err(e) = self._build_send_consignments(&txid, &tx).await {
+            self.rollback_shared(cp);
+            return Err(e);
+        }
+        self.flush().await?;
+        info!(self.logger, "Create consignments completed");
         Ok(())
+    }
+
+    /// Complete a donation send with a DB update only. This also broadcasts the transaction and
+    /// updates BDK and the UTXOs.
+    ///
+    /// <div class="warning">This method is meant for special usage and is normally not needed, use
+    /// it only if you know what you're doing</div>
+    #[cfg(feature = "esplora")]
+    pub async fn send_end_db_update_only(
+        &mut self,
+        online: Online,
+        signed_psbt: String,
+    ) -> Result<OperationResult, Error> {
+        let cp = self.checkpoint("send_end_db_update_only");
+        let res = self._send_end_db_update_only(online, signed_psbt).await;
+        self.commit(cp, res, |_| false).await
     }
 
     /// Get the height at which a transaction was mined.
@@ -558,13 +579,14 @@ impl Wallet {
 
     /// Update RGB witnesses.
     ///
-    /// Pre-fetches witness data from esplora before calling the sync RGB stock method.
+    /// Pre-fetches the witnesses the stock refreshes and the block headers of their stored SPV
+    /// proofs.
     ///
     /// <div class="warning">This method is meant for special usage and is normally not needed, use
     /// it only if you know what you're doing</div>
     #[cfg(feature = "esplora")]
     pub async fn update_witnesses(
-        &mut self,
+        &self,
         online: Online,
         after_height: u32,
         force_witnesses: Vec<RgbTxid>,
@@ -572,7 +594,9 @@ impl Wallet {
         info!(self.logger, "Updating witnesses...");
         self.check_online(online)?;
 
-        let resolver = self.prefetch_witnesses(force_witnesses.clone()).await?;
+        let resolver = self
+            .prefetch_witness_updates(after_height, &force_witnesses)
+            .await?;
         let update_res =
             self.rgb_runtime()?
                 .update_witnesses(&resolver, after_height, force_witnesses)?;
@@ -581,6 +605,14 @@ impl Wallet {
         info!(self.logger, "Update witnesses completed");
         Ok(update_res)
     }
+}
+
+/// Load an RGB fascia from the provided bytes.
+///
+/// <div class="warning">This method is meant for special usage and is normally not needed, use
+/// it only if you know what you're doing</div>
+pub fn load_fascia(fascia: &[u8]) -> Result<Fascia, Error> {
+    parse_fascia(fascia, u64::MAX)
 }
 
 /// Check whether the provided URL points to a valid proxy.
@@ -685,6 +717,23 @@ pub fn validate_consignment_offchain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_fascia_reads_bytes() {
+        let fascia = load_fascia(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/inspection/fascia_send.fascia"
+        )))
+        .unwrap();
+        assert_eq!(
+            fascia.witness_id().to_string(),
+            "1a50c7d5798f312d3f2414980b7eb1d04690985ee971848c147d49c0bebf6337"
+        );
+        assert_eq!(
+            load_fascia(b"not a fascia").err(),
+            Some(Error::InvalidFascia)
+        );
+    }
 
     #[test]
     fn validate_consignment_offchain_invalid_bytes() {
