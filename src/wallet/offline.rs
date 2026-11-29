@@ -2180,7 +2180,10 @@ impl Wallet {
         Ok(Balance {
             settled: balance.confirmed.to_sat(),
             future: future.to_sat(),
-            spendable: future.to_sat() - balance.immature.to_sat(),
+            spendable: future
+                .to_sat()
+                .checked_sub(balance.immature.to_sat())
+                .ok_or(InternalError::Unexpected)?,
         })
     }
 
@@ -4347,20 +4350,7 @@ impl Wallet {
             }
             let mut endpoints: Vec<String> = vec![];
             for endpoint_str in &transport_endpoints {
-                let rgb_transport = RgbTransport::from_str(endpoint_str)?;
-                match &rgb_transport {
-                    RgbTransport::JsonRpc { .. } => {
-                        endpoints.push(
-                            TransportEndpoint::try_from(rgb_transport)
-                                .unwrap()
-                                .endpoint
-                                .clone(),
-                        );
-                    }
-                    _ => {
-                        return Err(Error::UnsupportedTransportType);
-                    }
-                }
+                endpoints.push(self.convert_transport_endpoint_url(endpoint_str)?);
             }
 
             let mut invoice_builder = RgbInvoiceBuilder::new(beneficiary);
@@ -5305,12 +5295,24 @@ impl Wallet {
         match res {
             Err(e) if !keep(&e) => {
                 self.rollback(cp);
+                // save the broadcast TXs that rollback keeps in BDK
+                #[cfg(feature = "esplora")]
+                if !self.broadcast_txs.is_empty()
+                    && let Err(f) = self.flush().await
+                {
+                    return Err(Error::Persistence {
+                        details: format!("{f}; {e}"),
+                    });
+                }
                 Err(e)
             }
-            res => {
-                self.flush().await?;
-                res
-            }
+            res => match (self.flush().await, res) {
+                (Err(f), Err(e)) => Err(Error::Persistence {
+                    details: format!("{f}; {e}"),
+                }),
+                (Err(f), Ok(_)) => Err(f),
+                (Ok(()), res) => res,
+            },
         }
     }
 
@@ -5539,6 +5541,16 @@ pub(crate) mod test_wallet {
             after["bdk"].take();
             for tx in &wallet.broadcast_txs {
                 assert!(wallet.bdk_wallet.get_tx(tx.compute_txid()).is_some());
+            }
+            // a reload keeps the broadcast TXs
+            #[cfg(target_arch = "wasm32")]
+            {
+                let copy = Wallet::restore(wallet.get_wallet_data(), wallet.get_keys())
+                    .await
+                    .unwrap();
+                for tx in &wallet.broadcast_txs {
+                    assert!(copy.bdk_wallet.get_tx(tx.compute_txid()).is_some());
+                }
             }
         }
         assert_eq!(after, before);

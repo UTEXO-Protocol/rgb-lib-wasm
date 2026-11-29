@@ -14,7 +14,7 @@ use crate::database::enums::{
 use crate::database::{DbBatchTransferData, LocalRgbAllocation, LocalUnspent};
 use crate::error::InternalError;
 use crate::no_wallet::{RgbBridgeLocationInfo, RgbRejectListInfo};
-use crate::utils::now;
+use crate::utils::{fault_point, now};
 use crate::wallet::{Balance, Outpoint};
 
 /// The unpaid blind invoices with their UTXO: incoming transfers that wait for the counterparty
@@ -1462,6 +1462,7 @@ impl InMemoryDb {
     }
 
     pub(crate) fn iter_transfers(&self) -> Result<Vec<DbTransfer>, InternalError> {
+        fault_point("iter_transfers").map_err(|_| InternalError::Unexpected)?;
         Ok(self.transfers.borrow().clone())
     }
 
@@ -1578,13 +1579,11 @@ impl InMemoryDb {
         colorings: Option<Vec<DbColoring>>,
         txos: Option<Vec<DbTxo>>,
     ) -> Result<Balance, Error> {
-        let batch_transfers =
-            batch_transfers.unwrap_or_else(|| self.iter_batch_transfers().unwrap_or_default());
-        let asset_transfers =
-            asset_transfers.unwrap_or_else(|| self.iter_asset_transfers().unwrap_or_default());
-        let transfers = transfers.unwrap_or_else(|| self.iter_transfers().unwrap_or_default());
-        let colorings = colorings.unwrap_or_else(|| self.iter_colorings().unwrap_or_default());
-        let txos = txos.unwrap_or_else(|| self.iter_txos().unwrap_or_default());
+        let batch_transfers = batch_transfers.map_or_else(|| self.iter_batch_transfers(), Ok)?;
+        let asset_transfers = asset_transfers.map_or_else(|| self.iter_asset_transfers(), Ok)?;
+        let transfers = transfers.map_or_else(|| self.iter_transfers(), Ok)?;
+        let colorings = colorings.map_or_else(|| self.iter_colorings(), Ok)?;
+        let txos = txos.map_or_else(|| self.iter_txos(), Ok)?;
 
         let txos_allocations = self.get_rgb_allocations(
             txos,
@@ -2799,6 +2798,11 @@ mod tests {
         assert_eq!(balance.settled, 1000);
         assert_eq!(balance.future, 1000);
         assert_eq!(balance.spendable, 1000);
+
+        // a failed table read
+        crate::utils::FAULT.with(|f| f.set(Some("iter_transfers")));
+        let res = db.get_asset_balance("a1".to_string(), None, None, None, None, None);
+        assert!(res.is_err());
     }
 
     #[test]

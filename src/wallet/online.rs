@@ -220,7 +220,7 @@ impl AssignmentsCollection {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct AssetSpend {
-    txo_map: HashMap<i32, Outpoint>,
+    input_outpoints: Vec<Outpoint>,
     assignments_collected: AssignmentsCollection,
     input_btc_amt: u64,
 }
@@ -564,13 +564,13 @@ struct BtcChange {
     amount: u64,
 }
 
-// map txo idx to assignments
-type TxoAssignments = HashMap<i32, Vec<Assignment>>;
+// map spent outpoint to assignments
+type TxoAssignments = HashMap<BdkOutPoint, Vec<Assignment>>;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct InfoBatchTransfer {
     btc_change: Option<BtcChange>,
-    /// Allocations moved along by spending their UTXO, by asset ID and spent TXO idx, each with
+    /// Allocations moved along by spending their UTXO, by asset ID and spent outpoint, each with
     /// where it goes
     extra_allocations: ExtraAllocations,
     donation: bool,
@@ -800,8 +800,8 @@ pub(crate) enum ChangeDestination {
     Utxo(Outpoint),
 }
 
-// asset ID -> spent TXO idx -> moved allocations, each with where it goes
-type ExtraAllocations = HashMap<String, HashMap<i32, Vec<(Assignment, ChangeDestination)>>>;
+// asset ID -> spent outpoint -> moved allocations, each with where it goes
+type ExtraAllocations = HashMap<String, HashMap<BdkOutPoint, Vec<(Assignment, ChangeDestination)>>>;
 
 impl InfoAssetTransfer {
     /// OpIds of the transitions to explicitly request when consigning from `fascia`: a burn or a
@@ -1419,20 +1419,24 @@ impl Indexer {
         .await
     }
 
+    /// The height of a mined TX, `None` if it is unknown or not mined, as rgb-lib's resolver.
     pub(crate) async fn get_tx_height(&self, txid: &str) -> Result<Option<u32>, Error> {
-        crate::abort::race(async move {
-            Ok(match self {
-                Indexer::EsploraAsync(client) => {
-                    let txid = Txid::from_str(txid).unwrap();
-                    let tx_status = client
-                        .get_tx_status(&txid)
-                        .await
-                        .map_err(IndexerError::from)?;
-                    tx_status.block_height
-                }
+        let txid = Txid::from_str(txid).map_err(|_| Error::InvalidTxid)?;
+        let tx = self.get_tx_with_status(&txid).await.map_err(|e| match e {
+            Error::Aborted => Error::Aborted,
+            e => Error::Network {
+                details: e.to_string(),
+            },
+        })?;
+        let Some((_, Some(height), Some(time))) = tx else {
+            return Ok(None);
+        };
+        NonZeroU32::new(height)
+            .and_then(|h| WitnessPos::bitcoin(h, time as i64))
+            .map(|pos| Some(pos.height().get()))
+            .ok_or_else(|| Error::Network {
+                details: WitnessResolverError::InvalidResolverData.to_string(),
             })
-        })
-        .await
     }
 
     pub(crate) async fn get_tx_with_status(
@@ -2573,7 +2577,7 @@ impl Wallet {
         selected: &mut SelectedInputs,
         max_allocations: usize,
     ) -> (AssetSpend, bool) {
-        let mut txo_map: HashMap<i32, Outpoint> = HashMap::new();
+        let mut input_outpoints = Vec::new();
         let mut assignments_collected = AssignmentsCollection::default();
         let mut input_btc_amt: u64 = 0;
         let mut skipped = false;
@@ -2647,7 +2651,7 @@ impl Wallet {
             asset_allocations
                 .iter()
                 .for_each(|a| a.assignment.add_to_assignments(&mut assignments_collected));
-            txo_map.insert(unspent.utxo.idx, unspent.utxo.outpoint());
+            input_outpoints.push(unspent.utxo.outpoint());
 
             let utxo_btc_amt = unspent
                 .utxo
@@ -2666,7 +2670,7 @@ impl Wallet {
 
         (
             AssetSpend {
-                txo_map,
+                input_outpoints,
                 assignments_collected,
                 input_btc_amt,
             },
@@ -2915,8 +2919,8 @@ impl Wallet {
         })?)
     }
 
-    fn _save_transfers(
-        &self,
+    async fn _save_transfers(
+        &mut self,
         txid: String,
         transfer_info_map: &BTreeMap<String, InfoAssetTransfer>,
         extra_allocations: ExtraAllocations,
@@ -2929,6 +2933,21 @@ impl Wallet {
         unsigned_psbt: Option<Vec<u8>>,
         consignment_hashes: &HashMap<String, String>,
     ) -> Result<i32, Error> {
+        // look up the inputs before the first insert, so a dropped call writes no row
+        let mut input_idxs = HashMap::new();
+        let spent = transfer_info_map
+            .values()
+            .flat_map(|t| t.assignments_spent.keys())
+            .chain(extra_allocations.values().flat_map(|m| m.keys()));
+        for outpoint in spent {
+            if !input_idxs.contains_key(outpoint) {
+                let idx = self.get_or_sync_txo_idx(&(*outpoint).into()).await?;
+                input_idxs.insert(*outpoint, idx);
+            }
+        }
+        let input_idx = |outpoint: &BdkOutPoint| -> Result<i32, Error> {
+            Ok(*input_idxs.get(outpoint).ok_or(InternalError::Unexpected)?)
+        };
         let created_at = now().unix_timestamp();
 
         let batch_transfer = DbBatchTransferActMod {
@@ -2957,11 +2976,12 @@ impl Wallet {
         let btc_change_idx = btc_change
             .map(|c| self.register_own_txo(&txid, c.vout, c.amount))
             .transpose()?;
+        let database = self.database.clone();
         let change_idx = |destination: &ChangeDestination| -> Result<i32, Error> {
             Ok(match destination {
                 ChangeDestination::BtcChange => btc_change_idx.ok_or(InternalError::Unexpected)?,
                 ChangeDestination::Utxo(outpoint) => {
-                    self.database
+                    database
                         .get_txo(outpoint)?
                         .ok_or(InternalError::Unexpected)?
                         .idx
@@ -2982,10 +3002,11 @@ impl Wallet {
             };
             let asset_transfer_idx = self.database.set_asset_transfer(asset_transfer)?;
 
-            for (input_idx, assignments) in &transfer_info.assignments_spent {
+            for (outpoint, assignments) in &transfer_info.assignments_spent {
+                let txo_idx = input_idx(outpoint)?;
                 for assignment in assignments {
                     let db_coloring = DbColoringActMod {
-                        txo_idx: ActiveValue::Set(*input_idx),
+                        txo_idx: ActiveValue::Set(txo_idx),
                         asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                         r#type: ActiveValue::Set(ColoringType::Input),
                         assignment: ActiveValue::Set(assignment.clone()),
@@ -3125,10 +3146,11 @@ impl Wallet {
                 ..Default::default()
             };
             let asset_transfer_idx = self.database.set_asset_transfer(asset_transfer)?;
-            for (input_idx, assignments) in txo_assignments {
+            for (outpoint, assignments) in txo_assignments {
+                let txo_idx = input_idx(&outpoint)?;
                 for (assignment, destination) in assignments {
                     let db_coloring = DbColoringActMod {
-                        txo_idx: ActiveValue::Set(input_idx),
+                        txo_idx: ActiveValue::Set(txo_idx),
                         asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                         r#type: ActiveValue::Set(ColoringType::Input),
                         assignment: ActiveValue::Set(assignment.clone()),
@@ -3163,8 +3185,8 @@ impl Wallet {
         Ok(None)
     }
 
-    fn _update_or_save_transfers(
-        &self,
+    async fn _update_or_save_transfers(
+        &mut self,
         txid: String,
         transfer_info_map: &BTreeMap<String, InfoAssetTransfer>,
         info: &InfoBatchTransfer,
@@ -3172,7 +3194,7 @@ impl Wallet {
         consignment_hashes: &HashMap<String, String>,
     ) -> Result<i32, Error> {
         let Some(existing) = self._get_outgoing_batch_transfer(&txid)? else {
-            return self._save_transfers(
+            let saved = self._save_transfers(
                 txid,
                 transfer_info_map,
                 info.extra_allocations.clone(),
@@ -3185,6 +3207,7 @@ impl Wallet {
                 info.unsigned_psbt.clone(),
                 consignment_hashes,
             );
+            return saved.await;
         };
         let mut updated: DbBatchTransferActMod = existing.clone().into();
         updated.status = ActiveValue::Set(status);
@@ -3341,8 +3364,16 @@ impl Wallet {
             return Err(Error::Aborted);
         }
         let fired = signal.clone();
+        let aborted = || fired.as_ref().is_some_and(AbortSignal::aborted);
         match crate::abort::scope(signal, call(self)).await {
-            Err(_) if fired.is_some_and(|s| s.aborted()) => Err(Error::Aborted),
+            // a failed save tells the caller to flush before a reload
+            Err(Error::Persistence { mut details }) if aborted() => {
+                if !details.ends_with("Aborted") {
+                    details.push_str("; Aborted");
+                }
+                Err(Error::Persistence { details })
+            }
+            Err(_) if aborted() => Err(Error::Aborted),
             res => res,
         }
     }
@@ -3808,29 +3839,6 @@ impl Wallet {
         self.broadcast_txs.push(tx.clone());
         fault_point("after_broadcast")?;
 
-        // a retried end finds its inputs spent by its own TX
-        let internal_unspents_outpoints: Vec<(String, u32)> = self
-            .bdk_wallet
-            .list_output()
-            .filter(|o| o.keychain == KeychainKind::Internal)
-            .map(|u| (u.outpoint.txid.to_string(), u.outpoint.vout))
-            .collect();
-
-        for input in tx.clone().input {
-            let txid = input.previous_output.txid.to_string();
-            let vout = input.previous_output.vout;
-            if internal_unspents_outpoints.contains(&(txid.clone(), vout)) {
-                continue;
-            }
-            let mut db_txo: DbTxoActMod = self
-                .database
-                .get_txo(&Outpoint { txid, vout })?
-                .expect("outpoint should be in the DB")
-                .into();
-            db_txo.spent = ActiveValue::Set(true);
-            self.database.update_txo(db_txo)?;
-        }
-
         // Apply the broadcast TX to BDK so its outputs are visible without a sync.
         // Esplora's sync uses second-resolution timestamps for evictions. Advance the local
         // observation by one second so a same-second "not indexed yet" eviction cannot make the
@@ -3843,6 +3851,17 @@ impl Wallet {
         // Register the new colored outputs (e.g. the change) in the DB.
         let pending_witness_scripts = self._reconcile_pending_witness()?;
         self.update_db_colored_txos_from_bdk(false, &pending_witness_scripts)?;
+
+        for input in &tx.input {
+            if let Some(db_txo) = self
+                .database
+                .get_txo(&Outpoint::from(input.previous_output))?
+            {
+                let mut db_txo: DbTxoActMod = db_txo.into();
+                db_txo.spent = ActiveValue::Set(true);
+                self.database.update_txo(db_txo)?;
+            }
+        }
 
         Ok(tx)
     }
@@ -4230,6 +4249,26 @@ impl Wallet {
         Ok(num_utxos_created)
     }
 
+    /// The index of the TXO at `outpoint`, syncing the wallet first if it's not known yet.
+    async fn get_or_sync_txo_idx(&mut self, outpoint: &Outpoint) -> Result<i32, Error> {
+        if let Some(txo) = self.database.get_txo(outpoint)? {
+            return Ok(txo.idx);
+        }
+        self.sync_wallet(
+            SyncOptions {
+                keychain: SyncKeychain::Colored,
+                strategy: SyncStrategy::FastSync,
+            },
+            true,
+        )
+        .await?;
+        Ok(self
+            .database
+            .get_txo(outpoint)?
+            .ok_or(InternalError::Unexpected)?
+            .idx)
+    }
+
     /// Async version of `_prepare_rgb_psbt` for wasm32.
     ///
     /// Mirrors the native `_prepare_rgb_psbt` but stores consignment bytes and transfer info
@@ -4280,22 +4319,21 @@ impl Wallet {
         );
 
         let mut asset_beneficiaries = bmap![];
-        let mut extra_state = HashMap::<ContractId, Vec<(i32, Opout, AllocatedState)>>::new();
+        let mut extra_state =
+            HashMap::<ContractId, Vec<(BdkOutPoint, Opout, AllocatedState)>>::new();
         let mut input_opouts: HashMap<ContractId, HashMap<Opout, AllocatedState>> = HashMap::new();
         for (asset_id, transfer_info) in transfer_info_map.iter_mut() {
-            let asset_utxos = transfer_info.asset_spend.txo_map.values().cloned();
+            let asset_utxos = transfer_info.asset_spend.input_outpoints.iter().cloned();
             let mut all_opout_state_vec = Vec::new();
             for (explicit_seal, opout_state_map) in runtime.contract_assignments_for(
                 transfer_info.asset_info.contract_id,
                 asset_utxos.clone(),
             )? {
-                let txo_idx = self
-                    .database
-                    .get_txo(&explicit_seal.to_outpoint().into())?
-                    .expect("outpoint should be in the DB")
-                    .idx;
-                all_opout_state_vec
-                    .extend(opout_state_map.into_iter().map(|(o, s)| (txo_idx, o, s)));
+                all_opout_state_vec.extend(
+                    opout_state_map
+                        .into_iter()
+                        .map(|(o, s)| (explicit_seal.to_outpoint(), o, s)),
+                );
             }
 
             all_opout_state_vec.sort_by_key(|(_, _, state)| state_amount(state));
@@ -4325,7 +4363,7 @@ impl Wallet {
                 mint: transfer_info.original_assignments_needed.mint,
                 ..transfer_info.assignments_needed.clone()
             };
-            for (txo_idx, opout, state) in all_opout_state_vec {
+            for (outpoint, opout, state) in all_opout_state_vec {
                 let mut should_add_as_input = !rejected.contains(&opout);
                 if should_add_as_input {
                     should_add_as_input =
@@ -4335,14 +4373,14 @@ impl Wallet {
                     extra_state
                         .entry(transfer_info.asset_info.contract_id)
                         .or_default()
-                        .push((txo_idx, opout, state.clone()));
+                        .push((outpoint, opout, state.clone()));
                     continue;
                 }
 
                 inputs_added.add_opout_state(&opout, &state);
                 transfer_info
                     .assignments_spent
-                    .entry(txo_idx)
+                    .entry(outpoint)
                     .or_default()
                     .push(Assignment::from_opout_and_state(opout, &state));
                 if main_input_types.contains(&opout.ty) {
@@ -4604,22 +4642,21 @@ impl Wallet {
         }
 
         for id in runtime.contracts_assigning(prev_outputs.clone())? {
-            let asset_txos = transfer_info_map
+            let asset_utxos = transfer_info_map
                 .get(&id.to_string())
-                .map(|t| &t.asset_spend.txo_map);
+                .map(|t| &t.asset_spend.input_outpoints);
             let state = runtime.contract_assignments_for(id, prev_outputs.clone())?;
             let entry = extra_state.entry(id).or_default();
             for (explicit_seal, opout_state_map) in state {
-                let txo_idx = self
-                    .database
-                    .get_txo(&explicit_seal.to_outpoint().into())?
-                    .expect("outpoint should be in the DB")
-                    .idx;
                 // a batch asset moves the allocations on its own inputs: extra transitions move the others
-                if asset_txos.is_some_and(|m| m.contains_key(&txo_idx)) {
+                if asset_utxos.is_some_and(|u| u.contains(&explicit_seal.to_outpoint().into())) {
                     continue;
                 }
-                entry.extend(opout_state_map.into_iter().map(|(o, s)| (txo_idx, o, s)));
+                entry.extend(
+                    opout_state_map
+                        .into_iter()
+                        .map(|(o, s)| (explicit_seal.to_outpoint(), o, s)),
+                );
             }
         }
 
@@ -4630,7 +4667,7 @@ impl Wallet {
             let schema = runtime.contract_schema(cid)?;
             // Load one builder per transition type and clone it for each allocation. Each load reads the contract schema rules.
             let mut builders: HashMap<TransitionType, TransitionBuilder> = HashMap::new();
-            for (txo_idx, opout, state) in opout_state_map {
+            for (outpoint, opout, state) in opout_state_map {
                 let transition_type = schema.default_transition_for_assignment(&opout.ty);
                 let mut extra_builder = match builders.entry(transition_type) {
                     Entry::Occupied(entry) => entry.get().clone(),
@@ -4653,7 +4690,7 @@ impl Wallet {
                 extra_allocations
                     .entry(cid.to_string())
                     .or_default()
-                    .entry(txo_idx)
+                    .entry(outpoint)
                     .or_default()
                     .push((assignment, destination));
                 extra_transitions.push(extra_transition);
@@ -4819,7 +4856,12 @@ impl Wallet {
         // prepare BDK PSBT
         let mut all_inputs: HashSet<BdkOutPoint> = transfer_info_map
             .values()
-            .flat_map(|ti| ti.asset_spend.txo_map.values().map(|o| o.clone().into()))
+            .flat_map(|ti| {
+                ti.asset_spend
+                    .input_outpoints
+                    .iter()
+                    .map(|o| o.clone().into())
+            })
             .collect();
         self._restore_missing_bdk_inputs(&all_inputs).await?;
         let (mut psbt, btc_change) = self._try_prepare_psbt(
@@ -4902,19 +4944,22 @@ impl Wallet {
             None
         } else {
             // save the send as Initiated to reserve its inputs
-            Some(self._save_transfers(
-                final_txid,
-                transfer_info_map,
-                info.extra_allocations,
-                info.btc_change,
-                TransferStatus::Initiated,
-                min_confirmations,
-                expiration_timestamp,
-                info.operation_secret_key,
-                info.sender_transport_endpoint,
-                info.unsigned_psbt,
-                &HashMap::new(),
-            )?)
+            Some(
+                self._save_transfers(
+                    final_txid,
+                    transfer_info_map,
+                    info.extra_allocations,
+                    info.btc_change,
+                    TransferStatus::Initiated,
+                    min_confirmations,
+                    expiration_timestamp,
+                    info.operation_secret_key,
+                    info.sender_transport_endpoint,
+                    info.unsigned_psbt,
+                    &HashMap::new(),
+                )
+                .await?,
+            )
         };
 
         Ok(PrepareTransferPsbtResult::Success(BeginOperationData {
@@ -5470,7 +5515,7 @@ impl Wallet {
         if !batch_transfer.is_expired_with_margin(now, PROXY_CLOCK_SKEW_MARGIN_SECS) {
             return Ok(false);
         }
-        if retention_deadline + skew_margin < now {
+        if retention_deadline.saturating_add(skew_margin) < now {
             return Ok(true);
         }
         let batch_transfer_data =
@@ -5805,8 +5850,11 @@ impl Wallet {
         let chain_resolver = self
             .prefetch_consignment_witnesses(consignment)
             .await
-            .map_err(|e| Error::Network {
-                details: e.to_string(),
+            .map_err(|e| match e {
+                Error::Aborted => Error::Aborted,
+                e => Error::Network {
+                    details: e.to_string(),
+                },
             })?;
         let resolver = OffchainResolverWasm {
             witness_id,
@@ -9705,7 +9753,8 @@ impl Wallet {
     ///
     /// See native [`send_end`](Wallet::send_end) for full documentation.
     ///
-    /// The wallet does not sync: it applies the broadcast TX locally.
+    /// The wallet applies the broadcast TX locally. It syncs only after a dry-run begin, to find an
+    /// input it does not know.
     pub async fn send_end(
         &mut self,
         online: Online,
@@ -9730,7 +9779,15 @@ impl Wallet {
         {
             artifacts.consignment_bytes = consignment_bytes;
             artifacts.asset_infos = asset_infos;
-            self.flush().await?;
+            if let Err(f) = self.flush().await {
+                return Err(match res {
+                    Err(e @ Error::Persistence { .. }) => e,
+                    Err(e) => Error::Persistence {
+                        details: format!("{f}; {e}"),
+                    },
+                    Ok(_) => f,
+                });
+            }
         }
         res
     }
@@ -9930,25 +9987,29 @@ impl Wallet {
             // Broadcast immediately for donations
             let mut runtime = self.rgb_runtime()?;
             // Save before broadcast: the outputs are then the wallet's own.
-            let idx = self._update_or_save_transfers(
-                txid.clone(),
-                &asset_infos,
-                &info_contents,
-                TransferStatus::WaitingConfirmations,
-                &consignment_hashes,
-            )?;
+            let idx = self
+                ._update_or_save_transfers(
+                    txid.clone(),
+                    &asset_infos,
+                    &info_contents,
+                    TransferStatus::WaitingConfirmations,
+                    &consignment_hashes,
+                )
+                .await?;
             self._broadcast_psbt(psbt).await?;
             Self::_consume_broadcast_fascia(&mut runtime, fascia)?;
             self.keep_only_consignments(&txid);
             idx
         } else {
-            let idx = self._update_or_save_transfers(
-                txid.clone(),
-                &asset_infos,
-                &info_contents,
-                TransferStatus::WaitingCounterparty,
-                &consignment_hashes,
-            )?;
+            let idx = self
+                ._update_or_save_transfers(
+                    txid.clone(),
+                    &asset_infos,
+                    &info_contents,
+                    TransferStatus::WaitingCounterparty,
+                    &consignment_hashes,
+                )
+                .await?;
             if broadcast_deadline.is_some() {
                 let batch_transfer = self
                     .database
@@ -10551,13 +10612,15 @@ impl Wallet {
         let transfer_info_map = artifacts.asset_infos.clone();
 
         // Save before broadcast: the outputs are then the wallet's own.
-        let batch_transfer_idx = self._update_or_save_transfers(
-            txid.clone(),
-            &transfer_info_map,
-            &info_contents,
-            TransferStatus::WaitingConfirmations,
-            &HashMap::new(),
-        )?;
+        let batch_transfer_idx = self
+            ._update_or_save_transfers(
+                txid.clone(),
+                &transfer_info_map,
+                &info_contents,
+                TransferStatus::WaitingConfirmations,
+                &HashMap::new(),
+            )
+            .await?;
 
         // the artifacts stay until the stock has the fascia, so a failed sync can be retried
         let mut runtime = self.rgb_runtime()?;
@@ -10929,19 +10992,22 @@ impl Wallet {
                 updated.status = ActiveValue::Set(TransferStatus::WaitingConfirmations);
                 self.database.update_batch_transfer(&mut updated)?.idx
             }
-            None => self._save_transfers(
-                txid.clone(),
-                &transfer_info_map,
-                info_contents.extra_allocations,
-                info_contents.btc_change,
-                TransferStatus::WaitingConfirmations,
-                info_contents.min_confirmations,
-                None,
-                None,
-                None,
-                info_contents.unsigned_psbt,
-                &HashMap::new(),
-            )?,
+            None => {
+                self._save_transfers(
+                    txid.clone(),
+                    &transfer_info_map,
+                    info_contents.extra_allocations,
+                    info_contents.btc_change,
+                    TransferStatus::WaitingConfirmations,
+                    info_contents.min_confirmations,
+                    None,
+                    None,
+                    None,
+                    info_contents.unsigned_psbt,
+                    &HashMap::new(),
+                )
+                .await?
+            }
         };
         let tx = self._broadcast_psbt(psbt).await?;
         runtime.consume_fascia(fascia, None)?;
@@ -11600,13 +11666,15 @@ impl Wallet {
             .get_mut(&txid)
             .expect("artifacts read above")
             .asset_infos = asset_infos.clone();
-        let batch_transfer_idx = self._update_or_save_transfers(
-            txid,
-            &asset_infos,
-            &info_contents,
-            TransferStatus::Initiated,
-            &HashMap::from([(asset_id, consignment_hash)]),
-        )?;
+        let batch_transfer_idx = self
+            ._update_or_save_transfers(
+                txid,
+                &asset_infos,
+                &info_contents,
+                TransferStatus::Initiated,
+                &HashMap::from([(asset_id, consignment_hash)]),
+            )
+            .await?;
         self.update_backup_info(false)?;
 
         let opid = mint_opid(&fascia_from_bytes(begin_data.fascia.clone())?, contract_id).ok_or(
@@ -12348,8 +12416,9 @@ mod send_end_tests {
     use super::*;
     use crate::no_wallet::recipient_id_from_script_buf;
     use crate::wallet::offline::test_wallet::{
-        assert_no_partial_change, make_test_wallet, pending_mint_locks, state,
+        add_fake_txos, assert_no_partial_change, make_test_wallet, pending_mint_locks, state,
     };
+    use crate::wallet::rust_only::{AssetColoringInfo, ColoringInfo};
     use strict_encoding::StrictDumb;
 
     const INDEXER_URL: &str = "http://127.0.0.1:1";
@@ -12407,6 +12476,60 @@ mod send_end_tests {
             script_pubkey: ScriptBuf::new(),
         });
         (psbt.to_string(), txid)
+    }
+
+    // A wallet that holds `amount` of a NIA asset. Return the asset ID and the issuance outpoint.
+    fn issued_wallet(amount: u64) -> (Wallet, String, BdkOutPoint) {
+        let test_wallet = make_test_wallet();
+        let wallet = Wallet::new(test_wallet.get_wallet_data(), test_wallet.get_keys()).unwrap();
+        add_fake_txos(&wallet);
+        let asset_id = wallet
+            .issue_asset_nia(s!("NIA"), s!("Nia"), 0, vec![amount])
+            .unwrap()
+            .asset_id;
+        let idx = wallet.database.iter_colorings().unwrap()[0].txo_idx;
+        let txos = wallet.database.iter_txos().unwrap();
+        let issued = txos.into_iter().find(|t| t.idx == idx).unwrap();
+        (wallet, asset_id, issued.outpoint().into())
+    }
+
+    // A PSBT that spends `inputs` into two P2TR outputs. The OP_RETURN of a coloring goes first.
+    fn coloring_psbt(wallet: &Wallet, inputs: &[BdkOutPoint]) -> Psbt {
+        use bdk_wallet::bitcoin::{Transaction, TxIn, TxOut};
+        let output = TxOut {
+            value: BdkAmount::from_sat(1000),
+            script_pubkey: wallet
+                .bdk_wallet
+                .peek_address(KeychainKind::External, 0)
+                .script_pubkey(),
+        };
+        Psbt::from_unsigned_tx(Transaction {
+            version: bdk_wallet::bitcoin::transaction::Version::TWO,
+            lock_time: bdk_wallet::bitcoin::absolute::LockTime::ZERO,
+            input: inputs
+                .iter()
+                .map(|&previous_output| TxIn {
+                    previous_output,
+                    ..Default::default()
+                })
+                .collect(),
+            output: vec![output.clone(), output],
+        })
+        .unwrap()
+    }
+
+    fn info(asset_id: &str, output_map: HashMap<u32, u64>) -> ColoringInfo {
+        ColoringInfo {
+            asset_info_map: HashMap::from([(
+                ContractId::from_str(asset_id).unwrap(),
+                AssetColoringInfo {
+                    output_map,
+                    static_blinding: None,
+                },
+            )]),
+            static_blinding: None,
+            nonce: None,
+        }
     }
 
     fn seed_batch(
@@ -12599,7 +12722,7 @@ mod send_end_tests {
             },
             recipients,
             asset_spend: AssetSpend {
-                txo_map: HashMap::new(),
+                input_outpoints: vec![],
                 assignments_collected: AssignmentsCollection::default(),
                 input_btc_amt: 0,
             },
@@ -12717,6 +12840,13 @@ mod send_end_tests {
                 ..Default::default()
             })
             .unwrap()
+    }
+
+    // A TXO to spend. Return its index and its outpoint.
+    fn seed_input(wallet: &Wallet) -> (i32, BdkOutPoint) {
+        let txid = Txid::from_byte_array([3; 32]);
+        let idx = seed_txo(wallet, &txid.to_string(), 0);
+        (idx, BdkOutPoint::new(txid, 0))
     }
 
     // A flagged TXO, as a sync or an accepted consignment leaves it.
@@ -13316,21 +13446,20 @@ mod send_end_tests {
             vout: 1,
             amount: 1000,
         };
-        wallet
-            ._save_transfers(
-                txid.clone(),
-                &BTreeMap::new(),
-                HashMap::new(),
-                Some(change),
-                TransferStatus::WaitingConfirmations,
-                1,
-                None,
-                None,
-                None,
-                None,
-                &HashMap::new(),
-            )
-            .unwrap();
+        block_on(wallet._save_transfers(
+            txid.clone(),
+            &BTreeMap::new(),
+            HashMap::new(),
+            Some(change),
+            TransferStatus::WaitingConfirmations,
+            1,
+            None,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+        ))
+        .unwrap();
         sync(&wallet);
         assert!(txo_at(&wallet, &txid, 0).pending_witness);
         assert!(!txo_at(&wallet, &txid, 1).pending_witness);
@@ -13497,6 +13626,134 @@ mod send_end_tests {
             assert_eq!(row.r#type, r#type);
             assert_eq!(row.status, TransferStatus::WaitingConfirmations);
         }
+    }
+
+    #[test]
+    fn drain_end_with_an_input_not_in_the_db() {
+        let url = fake_esplora(|path| {
+            if path == "/tx" {
+                ("200 OK", vec![])
+            } else {
+                ("404 Not Found", vec![])
+            }
+        });
+        let (mut wallet, online) = setup_at(&url);
+        let spk = wallet
+            .bdk_wallet
+            .reveal_next_address(KeychainKind::External)
+            .script_pubkey();
+        let (psbt, txid) = dummy_psbt_to(spk);
+
+        assert_eq!(
+            block_on(wallet.drain_to_end(online, psbt)),
+            Ok(txid.clone())
+        );
+        let txos = wallet.database.iter_txos().unwrap();
+        let input_txid = Txid::from_byte_array([1; 32]).to_string();
+        assert!(!txos.iter().any(|t| t.txid == input_txid && t.vout == 0));
+        let output = txos.iter().find(|t| t.txid == txid && t.vout == 0).unwrap();
+        assert!(output.exists && !output.spent);
+    }
+
+    #[test]
+    fn get_tx_height_resolves_as_rgb_lib() {
+        let txid = dummy_psbt().1;
+        let height = |url: &str| {
+            let (wallet, online) = setup_at(url);
+            block_on(wallet.get_tx_height(online, txid.clone()))
+        };
+        assert!(matches!(
+            height("http://127.0.0.1:1"),
+            Err(Error::Network { .. })
+        ));
+        assert_eq!(
+            height(&fake_esplora(|_| ("404 Not Found", vec![]))),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn color_psbt_with_an_unknown_contract() {
+        let (wallet, _) = setup();
+        let mut psbt = Psbt::from_str(&dummy_psbt().0).unwrap();
+        let asset_id = ContractId::copy_from_slice([7; 32]).unwrap().to_string();
+        let res = wallet.color_psbt(&mut psbt, info(&asset_id, HashMap::from([(0, 1)])));
+        assert_eq!(res.err(), Some(Error::AssetNotFound { asset_id }));
+    }
+
+    #[test]
+    fn color_psbt_with_a_finalized_psbt() {
+        let (wallet, asset_id, _) = issued_wallet(100);
+        let mut psbt = Psbt::from_str(&dummy_psbt().0).unwrap();
+        psbt.inputs[0].final_script_witness =
+            Some(bdk_wallet::bitcoin::Witness::from_slice(&[vec![1u8; 64]]));
+        let res = wallet.color_psbt(&mut psbt, info(&asset_id, HashMap::from([(0, 100)])));
+        assert!(matches!(res, Err(Error::InvalidPsbt { .. })), "{res:?}");
+    }
+
+    #[test]
+    fn color_psbt_refuses_overflowing_coloring() {
+        let (wallet, asset_id, issued) = issued_wallet(u64::MAX);
+        // the stock keeps the spent allocation, so both outpoints hold u64::MAX
+        let mut psbt = coloring_psbt(&wallet, &[issued]);
+        let all = info(&asset_id, HashMap::from([(0, u64::MAX)]));
+        block_on(wallet.color_psbt_and_consume(&mut psbt, all)).unwrap();
+        let moved = BdkOutPoint::new(psbt.unsigned_tx.compute_txid(), 1);
+
+        for (inputs, output_map, expected) in [
+            (
+                vec![issued, moved],
+                HashMap::from([(0, 1)]),
+                "total asset amount in inputs exceeds u64::MAX",
+            ),
+            (
+                vec![issued],
+                HashMap::from([(0, u64::MAX), (1, 1)]),
+                "total amount in output_map exceeds u64::MAX",
+            ),
+            (
+                vec![issued],
+                HashMap::from([(u32::MAX, 1)]),
+                "vout in output_map is too large",
+            ),
+        ] {
+            let mut psbt = coloring_psbt(&wallet, &inputs);
+            let res = wallet.color_psbt(&mut psbt, info(&asset_id, output_map));
+            assert_eq!(
+                res.err(),
+                Some(Error::InvalidColoringInfo {
+                    details: expected.to_string()
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn dropped_color_psbt_and_consume_restores_the_stock() {
+        use std::{future::Future, pin::pin, task::Poll};
+        let (mut wallet, asset_id, issued) = issued_wallet(100);
+        let coloring = || info(&asset_id, HashMap::from([(0, 100)]));
+        // a history witness with no SPV proof
+        let mut psbt = coloring_psbt(&wallet, &[issued]);
+        block_on(wallet.color_psbt_and_consume(&mut psbt, coloring())).unwrap();
+        let moved = BdkOutPoint::new(psbt.unsigned_tx.compute_txid(), 1);
+        // an indexer that never answers
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        wallet.online_data = Some(OnlineData::for_test(&url));
+        let before = state(&wallet);
+
+        let mut psbt = coloring_psbt(&wallet, &[moved]);
+        block_on(async {
+            let mut call = pin!(wallet.color_psbt_and_consume(&mut psbt, coloring()));
+            // one poll stops the call at the proof lookup, then it drops
+            std::future::poll_fn(|cx| {
+                assert!(call.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        });
+        assert_eq!(state(&wallet), before);
     }
 
     #[test]
@@ -14020,9 +14277,9 @@ mod send_end_tests {
 
     #[test]
     fn update_or_save_transfers_updates_outgoing_batch() {
-        let (wallet, _) = setup();
+        let (mut wallet, _) = setup();
         let txid = s!("t");
-        let input_idx = seed_txo(&wallet, "i", 0);
+        let (input_idx, input) = seed_input(&wallet);
         seed_txo(&wallet, &txid, 2);
         let incoming = seed_batch(&wallet, &txid, TransferStatus::Settled, true, None);
         let mut map = BTreeMap::from([(
@@ -14030,13 +14287,13 @@ mod send_end_tests {
             info_asset(
                 TypeOfTransition::Transfer,
                 vec![recipient("r1", false, true)],
-                HashMap::from([(input_idx, vec![Assignment::Fungible(10)])]),
+                HashMap::from([(input, vec![Assignment::Fungible(10)])]),
             ),
         )]);
         let extra = HashMap::from([(
             s!("other"),
             HashMap::from([(
-                input_idx,
+                input,
                 vec![(
                     Assignment::Fungible(5),
                     ChangeDestination::Utxo(Outpoint {
@@ -14047,21 +14304,20 @@ mod send_end_tests {
             )]),
         )]);
         let info = batch_info(extra);
-        let outgoing = wallet
-            ._save_transfers(
-                txid.clone(),
-                &map,
-                info.extra_allocations.clone(),
-                None,
-                TransferStatus::Initiated,
-                1,
-                None,
-                None,
-                None,
-                None,
-                &HashMap::new(),
-            )
-            .unwrap();
+        let outgoing = block_on(wallet._save_transfers(
+            txid.clone(),
+            &map,
+            info.extra_allocations.clone(),
+            None,
+            TransferStatus::Initiated,
+            1,
+            None,
+            None,
+            None,
+            None,
+            &HashMap::new(),
+        ))
+        .unwrap();
         // the Initiated send reserves its input
         let free_idx = seed_txo(&wallet, "f", 0);
         let db_data = wallet.database.get_db_data(false).unwrap();
@@ -14087,15 +14343,14 @@ mod send_end_tests {
             assert!(!found.contains(&input_idx));
         }
         map.get_mut("asset").unwrap().recipients[0].transport_endpoints[0].used = true;
-        let idx = wallet
-            ._update_or_save_transfers(
-                txid.clone(),
-                &map,
-                &info,
-                TransferStatus::WaitingCounterparty,
-                &HashMap::new(),
-            )
-            .unwrap();
+        let idx = block_on(wallet._update_or_save_transfers(
+            txid.clone(),
+            &map,
+            &info,
+            TransferStatus::WaitingCounterparty,
+            &HashMap::new(),
+        ))
+        .unwrap();
         assert_eq!(idx, outgoing);
         assert_eq!(
             status(&wallet, outgoing),
@@ -14115,9 +14370,9 @@ mod send_end_tests {
 
     #[test]
     fn update_or_save_transfers_saves_beside_incoming_batch() {
-        let (wallet, _) = setup();
+        let (mut wallet, _) = setup();
         let txid = s!("t");
-        let input_idx = seed_txo(&wallet, "i", 0);
+        let (_, input) = seed_input(&wallet);
         seed_txo(&wallet, &txid, 2);
         let incoming = seed_batch(&wallet, &txid, TransferStatus::Settled, true, None);
         let map = BTreeMap::from([(
@@ -14125,13 +14380,13 @@ mod send_end_tests {
             info_asset(
                 TypeOfTransition::Transfer,
                 vec![recipient("r1", true, true)],
-                HashMap::from([(input_idx, vec![Assignment::Fungible(10)])]),
+                HashMap::from([(input, vec![Assignment::Fungible(10)])]),
             ),
         )]);
         let extra = HashMap::from([(
             s!("other"),
             HashMap::from([(
-                input_idx,
+                input,
                 vec![(
                     Assignment::Fungible(5),
                     ChangeDestination::Utxo(Outpoint {
@@ -14142,15 +14397,14 @@ mod send_end_tests {
             )]),
         )]);
         let info = batch_info(extra);
-        let idx = wallet
-            ._update_or_save_transfers(
-                txid.clone(),
-                &map,
-                &info,
-                TransferStatus::WaitingCounterparty,
-                &HashMap::new(),
-            )
-            .unwrap();
+        let idx = block_on(wallet._update_or_save_transfers(
+            txid.clone(),
+            &map,
+            &info,
+            TransferStatus::WaitingCounterparty,
+            &HashMap::new(),
+        ))
+        .unwrap();
         assert_ne!(idx, incoming);
         assert_eq!(status(&wallet, idx), TransferStatus::WaitingCounterparty);
         let db_data = wallet.database.get_db_data(false).unwrap();
@@ -14430,7 +14684,7 @@ mod send_end_tests {
     }
 
     fn vouts(spend: &AssetSpend) -> HashSet<u32> {
-        spend.txo_map.values().map(|o| o.vout).collect()
+        spend.input_outpoints.iter().map(|o| o.vout).collect()
     }
 
     fn utxo_slot(vout: u32) -> Option<ChangeDestination> {
@@ -16431,6 +16685,9 @@ mod send_end_tests {
         // past the retention deadline, but not beyond the skew margin
         set(now - 1000, now - 200);
         assert!(!check());
+        // a retention deadline at the end of time
+        set(now - 1000, i64::MAX);
+        assert!(!check());
         // past the retention deadline beyond the skew margin
         set(now - 1000, now - 400);
         assert!(check());
@@ -17624,9 +17881,13 @@ mod send_end_tests {
     fn park_on_safe_height(heights: [Option<u32>; 2]) -> (Wallet, Online, DbBatchTransfer) {
         let txids = ["55".repeat(32), "66".repeat(32)];
         let routes = txids.clone();
+        let raw = raw_tx(&dummy_psbt().0);
         let url = fake_esplora(move |path| {
             if path == "/blocks/tip/height" {
                 return ("200 OK", b"100".to_vec());
+            }
+            if routes.iter().any(|t| path == format!("/tx/{t}/raw")) {
+                return ("200 OK", raw.clone());
             }
             let Some(i) = routes
                 .iter()
@@ -17873,13 +18134,13 @@ mod send_end_tests {
         let mut wallet = make_test_wallet_with_keys(keys.clone());
         wallet.online_data = Some(OnlineData::for_test(INDEXER_URL));
         *wallet.rgb_stock.borrow_mut() = Some(MemStock::default());
-        let input_idx = seed_txo(&wallet, "i", 0);
+        let (_, input) = seed_input(&wallet);
         let map = BTreeMap::from([(
             s!("asset"),
             info_asset(
                 TypeOfTransition::Transfer,
                 vec![recipient("r1", false, true)],
-                HashMap::from([(input_idx, vec![Assignment::Fungible(10)])]),
+                HashMap::from([(input, vec![Assignment::Fungible(10)])]),
             ),
         )]);
         // no outgoing batch exists yet, as after a dry-run begin
@@ -17887,15 +18148,14 @@ mod send_end_tests {
             unsigned_psbt: Some(vec![1, 2, 3]),
             ..batch_info(HashMap::new())
         };
-        let send = wallet
-            ._update_or_save_transfers(
-                s!("t"),
-                &map,
-                &info,
-                TransferStatus::WaitingCounterparty,
-                &HashMap::new(),
-            )
-            .unwrap();
+        let send = block_on(wallet._update_or_save_transfers(
+            s!("t"),
+            &map,
+            &info,
+            TransferStatus::WaitingCounterparty,
+            &HashMap::new(),
+        ))
+        .unwrap();
         let script = new_script(&mut wallet);
         let status = TransferStatus::WaitingConfirmations;
         let receive = seed_witness_receive(&wallet, "t", status, Some(0), &script);
@@ -19301,6 +19561,7 @@ mod recipient_checks_tests {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod sync_options_tests {
+    use super::abort_tests::scan_route;
     use super::*;
     use crate::wallet::offline::test_wallet::make_test_wallet;
 
@@ -19396,6 +19657,80 @@ mod sync_options_tests {
             .unwrap();
         assert!(wallet.database.get_txo(&outpoint).unwrap().is_some());
     }
+
+    #[test]
+    fn save_transfers_syncs_an_unknown_input() {
+        let mut wallet = make_test_wallet();
+        let _ = wallet
+            .bdk_wallet
+            .reveal_addresses_to(KeychainKind::External, 0)
+            .count();
+        let _ = wallet
+            .bdk_wallet
+            .reveal_addresses_to(KeychainKind::Internal, 0)
+            .count();
+        let a = spend_colored_and_vanilla(&mut wallet);
+        let unknown = BdkOutPoint::new(a, 0);
+        // save a send that moves an allocation of the unknown TXO to its BTC change, return the
+        // TXOs it colors
+        let save = |wallet: &mut Wallet| {
+            let moved = (Assignment::Fungible(1), ChangeDestination::BtcChange);
+            let extra = HashMap::from([(s!("asset"), HashMap::from([(unknown, vec![moved])]))]);
+            let seen = wallet.database.iter_colorings().unwrap().len();
+            block_on(wallet._save_transfers(
+                s!("t"),
+                &BTreeMap::new(),
+                extra,
+                Some(BtcChange {
+                    vout: 1,
+                    amount: 1000,
+                }),
+                TransferStatus::Initiated,
+                1,
+                None,
+                None,
+                None,
+                None,
+                &HashMap::new(),
+            ))
+            .map(|_| {
+                let colorings = wallet.database.iter_colorings().unwrap();
+                colorings[seen..]
+                    .iter()
+                    .map(|c| c.txo_idx)
+                    .collect::<Vec<_>>()
+            })
+        };
+        wallet.online_data = Some(OnlineData::for_test("http://127.0.0.1:1"));
+
+        // the sync error propagates, and the sync runs before any row is written
+        let res = save(&mut wallet);
+        assert!(matches!(res, Err(Error::Indexer { .. })), "{res:?}");
+        assert!(wallet.database.get_txo(&unknown.into()).unwrap().is_none());
+        assert!(wallet.database.iter_batch_transfers().unwrap().is_empty());
+
+        // the sync registers the TXO
+        wallet.online_data = Some(OnlineData::for_test(&fake_esplora(scan_route)));
+        let colored = save(&mut wallet).unwrap();
+        let idx = wallet
+            .database
+            .get_txo(&unknown.into())
+            .unwrap()
+            .unwrap()
+            .idx;
+        let change = Outpoint {
+            txid: s!("t"),
+            vout: 1,
+        };
+        let change = wallet.database.get_txo(&change).unwrap().unwrap().idx;
+        assert_ne!(change, idx);
+        assert_eq!(colored, vec![idx, change]);
+
+        // a known TXO needs no sync
+        let syncs = crate::utils::INDEXER_SYNCS.get();
+        assert_eq!(save(&mut wallet), Ok(vec![idx, change]));
+        assert_eq!(crate::utils::INDEXER_SYNCS.get(), syncs);
+    }
 }
 
 /// Abort `call` at `point`, after its work. Check that the call restores all the state.
@@ -19459,7 +19794,7 @@ mod abort_tests {
         (url, count)
     }
 
-    fn scan_route(path: &str) -> (&'static str, Vec<u8>) {
+    pub(super) fn scan_route(path: &str) -> (&'static str, Vec<u8>) {
         match path {
             "/blocks" => ("200 OK", REGTEST_GENESIS_INFO.to_vec()),
             p if p.starts_with("/scripthash/") => ("200 OK", b"[]".to_vec()),
@@ -19471,6 +19806,37 @@ mod abort_tests {
         keychain: SyncKeychain::Colored,
         strategy: SyncStrategy::FullScan,
     };
+
+    #[test]
+    fn abort_during_the_consignment_prefetch() {
+        let consignment =
+            RgbTransfer::load(&include_bytes!("../../tests/fixtures/inspection/send.rgbc")[..])
+                .unwrap();
+        let schema: AssetSchema = consignment.schema_id().try_into().unwrap();
+        let pending = consignment
+            .clone()
+            .validate_deterministic(
+                &schema.schema_rules(),
+                &ValidationConfig {
+                    chain_net: consignment.genesis.chain_net,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (wallet, _) = setup_at("http://127.0.0.1:1");
+        let res = block_on(crate::abort::scope(
+            Some(fired_signal()),
+            wallet._check_received_consignment(
+                pending,
+                &consignment,
+                consignment.bundles[0].witness_id(),
+                &HashMap::new(),
+                schema,
+                false,
+            ),
+        ));
+        assert_eq!(res.err(), Some(Error::Aborted));
+    }
 
     #[test]
     fn aborted_signal_stops_every_call_before_any_request() {
