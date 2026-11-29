@@ -5,7 +5,7 @@ use reqwest::StatusCode;
 /// Selector of `getFundsInBlock(uint256,uint256)` on a bridge contract (`MinimalBridge`)
 const FUNDS_IN_BLOCK_SELECTOR: &str = "0x2ce06e2d";
 /// Selector of `circulatingSupply()` on a bridge contract (`MinimalBridge`)
-const CIRCULATING_SUPPLY_SELECTOR: &str = "0x9358928b";
+pub(crate) const CIRCULATING_SUPPLY_SELECTOR: &str = "0x9358928b";
 
 /// Selector of `length()` on a reject list contract (`IRgbRejectList`)
 pub(crate) const REJECT_LIST_LENGTH_SELECTOR: &str = "0x1f7b6d32";
@@ -361,7 +361,7 @@ impl EvmClient {
                 .map_err(|e| Error::InvalidEvmRpcUrl {
                     details: format!("cannot get the latest finalized block: {e}"),
                 })?;
-        self.eth_call(&EvmAddress::default(), s!("0x"), finalized_block)
+        self.eth_call(&EvmAddress::default(), s!("0x"), Some(finalized_block))
             .await
             .map_err(|e| Error::InvalidEvmRpcUrl {
                 details: format!(
@@ -382,7 +382,7 @@ impl EvmClient {
         contract: &EvmAddress,
         lock_id: &LockId,
         amount: u64,
-        block: u64,
+        block: Option<u64>,
     ) -> Result<Option<u64>, Error> {
         let data = format!(
             "{FUNDS_IN_BLOCK_SELECTOR}{}{amount:064x}",
@@ -418,7 +418,7 @@ impl EvmClient {
     ) -> Result<MintLockStatus, Error> {
         Ok(
             match self
-                .funds_in_block(contract, lock_id, amount, finalized_block)
+                .funds_in_block(contract, lock_id, amount, Some(finalized_block))
                 .await?
             {
                 Some(block) if block < before_block => MintLockStatus::Confirmed,
@@ -441,9 +441,8 @@ impl EvmClient {
         amount: u64,
         before_block: u64,
     ) -> Result<bool, Error> {
-        let latest_block = self.block_number().await?;
         Ok(matches!(
-            self.funds_in_block(contract, lock_id, amount, latest_block).await?,
+            self.funds_in_block(contract, lock_id, amount, None).await?,
             Some(block) if block < before_block
         ))
     }
@@ -455,9 +454,8 @@ impl EvmClient {
         &self,
         contract: &EvmAddress,
     ) -> Result<Option<u64>, Error> {
-        let block = self.block_number().await?;
         let Some(result) = self
-            .eth_call_unless_reverted(contract, CIRCULATING_SUPPLY_SELECTOR.to_string(), block)
+            .eth_call_unless_reverted(contract, CIRCULATING_SUPPLY_SELECTOR.to_string(), None)
             .await?
         else {
             return Ok(None);
@@ -474,13 +472,20 @@ impl EvmClient {
             .ok_or_else(|| abi_error("circulating supply doesn't fit in a u64"))
     }
 
-    /// The parameters of an `eth_call` of `contract` with `data` as of `block`.
-    fn call_params(contract: &EvmAddress, data: String, block: u64) -> (CallObject, String) {
+    /// The `eth_call` parameters. A `block` of `None` reads at `latest`.
+    fn call_params(
+        contract: &EvmAddress,
+        data: String,
+        block: Option<u64>,
+    ) -> (CallObject, String) {
         let call = CallObject {
             to: contract.to_string(),
             data,
         };
-        (call, format!("0x{block:x}"))
+        (
+            call,
+            block.map_or_else(|| s!("latest"), |b| format!("0x{b:x}")),
+        )
     }
 
     /// Call `contract` with `data` as of `block`. Return `None` if the call reverts.
@@ -488,7 +493,7 @@ impl EvmClient {
         &self,
         contract: &EvmAddress,
         data: String,
-        block: u64,
+        block: Option<u64>,
     ) -> Result<Option<String>, Error> {
         let method = "eth_call";
         match self
@@ -506,7 +511,7 @@ impl EvmClient {
         &self,
         contract: &EvmAddress,
         data: String,
-        block: u64,
+        block: Option<u64>,
     ) -> Result<String, Error> {
         self.rpc("eth_call", Self::call_params(contract, data, block))
             .await
@@ -520,7 +525,11 @@ impl EvmClient {
         block: u64,
     ) -> Result<Option<u64>, Error> {
         let len_data = self
-            .eth_call(contract, REJECT_LIST_LENGTH_SELECTOR.to_string(), block)
+            .eth_call(
+                contract,
+                REJECT_LIST_LENGTH_SELECTOR.to_string(),
+                Some(block),
+            )
             .await?;
         if len_data == "0x" {
             return Ok(None);
@@ -568,7 +577,8 @@ impl EvmClient {
         while start < len {
             let end = min(start.saturating_add(REJECT_LIST_PAGE_SIZE), len);
             let data = format!("{REJECT_LIST_ENTRIES_SELECTOR}{start:064x}{end:064x}");
-            let page = decode_reject_list_entries(&self.eth_call(contract, data, block).await?)?;
+            let page =
+                decode_reject_list_entries(&self.eth_call(contract, data, Some(block)).await?)?;
             if page.len() as u64 != end - start {
                 return Err(abi_error("unexpected reject list page size"));
             }
@@ -1180,7 +1190,7 @@ pub(crate) mod tests {
     /// Mock an `eth_call` at `block` with the given call `data`, expected `hits` times.
     fn mock_eth_call_hits(
         server: &mut mockito::Server,
-        block: u64,
+        block: &str,
         data: &str,
         result: &str,
         hits: usize,
@@ -1188,7 +1198,7 @@ pub(crate) mod tests {
         server
             .mock("POST", "/")
             .match_body(mockito::Matcher::PartialJsonString(format!(
-                r#"{{"method":"eth_call","params":[{{"data":"{data}"}},"0x{block:x}"]}}"#
+                r#"{{"method":"eth_call","params":[{{"data":"{data}"}},"{block}"]}}"#
             )))
             .with_body(format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{result}"}}"#))
             .expect(hits)
@@ -1202,10 +1212,13 @@ pub(crate) mod tests {
         let funds_in_block = |result: &str| {
             let mut server = mockito::Server::new();
             let call =
-                mock_eth_call_hits(&mut server, 0x10, &funds_in_call(&lock_id, 7), result, 1);
-            let block = block_on(
-                EvmClient::new(&server.url()).funds_in_block(&contract, &lock_id, 7, 0x10),
-            );
+                mock_eth_call_hits(&mut server, "0x10", &funds_in_call(&lock_id, 7), result, 1);
+            let block = block_on(EvmClient::new(&server.url()).funds_in_block(
+                &contract,
+                &lock_id,
+                7,
+                Some(0x10),
+            ));
             call.assert();
             block
         };
@@ -1230,9 +1243,12 @@ pub(crate) mod tests {
                 )))
                 .with_body(format!(r#"{{"jsonrpc":"2.0","id":1,"error":{error}}}"#))
                 .create();
-            let block = block_on(
-                EvmClient::new(&server.url()).funds_in_block(&contract, &lock_id, 7, 0x10),
-            );
+            let block = block_on(EvmClient::new(&server.url()).funds_in_block(
+                &contract,
+                &lock_id,
+                7,
+                Some(0x10),
+            ));
             call.assert();
             block
         };
@@ -1261,7 +1277,7 @@ pub(crate) mod tests {
             let mut server = mockito::Server::new();
             let call = mock_eth_call_hits(
                 &mut server,
-                0x20,
+                "0x20",
                 &funds_in_call(&lock_id, 7),
                 &format!("0x{record:064x}"),
                 1,
@@ -1290,17 +1306,22 @@ pub(crate) mod tests {
     #[test]
     fn circulating_supply() {
         let contract = EvmAddress::default();
-        // the latest block is 0x10 and the finalized block is 0x20, which is never read
         let supply_of = |result: &str| {
             let mut server = mockito::Server::new();
             let latest = mock_rpc(
                 &mut server,
                 r#"{"method":"eth_blockNumber"}"#,
                 r#""result":"0x10""#,
-            );
+            )
+            .expect(0);
             let finalized = mock_finalized_block(&mut server, 0x20).expect(0);
-            let call =
-                mock_eth_call_hits(&mut server, 0x10, CIRCULATING_SUPPLY_SELECTOR, result, 1);
+            let call = mock_eth_call_hits(
+                &mut server,
+                "latest",
+                CIRCULATING_SUPPLY_SELECTOR,
+                result,
+                1,
+            );
             let supply = block_on(EvmClient::new(&server.url()).circulating_supply(&contract));
             latest.assert();
             finalized.assert();
@@ -1327,7 +1348,8 @@ pub(crate) mod tests {
             &mut server,
             r#"{"method":"eth_blockNumber"}"#,
             r#""result":"0x10""#,
-        );
+        )
+        .expect(0);
         let call = mock_rpc(
             &mut server,
             r#"{"method":"eth_call"}"#,
@@ -1337,6 +1359,41 @@ pub(crate) mod tests {
         latest.assert();
         call.assert();
         assert_eq!(supply.unwrap(), None);
+    }
+
+    #[test]
+    fn mint_lock_recorded_reads_latest() {
+        let contract = EvmAddress::default();
+        let lock_id = LockId::from([1u8; 32]);
+        let recorded = |before_block: u64| {
+            let mut server = mockito::Server::new();
+            let block_number = mock_rpc(
+                &mut server,
+                r#"{"method":"eth_blockNumber"}"#,
+                r#""result":"0x10""#,
+            )
+            .expect(0);
+            // the lock is in block 0x11
+            let call = mock_eth_call_hits(
+                &mut server,
+                "latest",
+                &funds_in_call(&lock_id, 7),
+                &format!("0x{:064x}", 0x12),
+                1,
+            );
+            let recorded = block_on(EvmClient::new(&server.url()).mint_lock_recorded(
+                &contract,
+                &lock_id,
+                7,
+                before_block,
+            ))
+            .unwrap();
+            call.assert();
+            block_number.assert();
+            recorded
+        };
+        assert!(recorded(0x12));
+        assert!(!recorded(0x11));
     }
 
     #[test]
@@ -1373,21 +1430,21 @@ pub(crate) mod tests {
         let finalized = mock_finalized_block(&mut server, 0x20);
         let record = mock_eth_call_hits(
             &mut server,
-            0x20,
+            "0x20",
             &funds_in_call(&lock_id, 7),
             &format!("0x{:064x}", 0x12),
             2,
         );
         let no_record = mock_eth_call_hits(
             &mut server,
-            0x20,
+            "0x20",
             &funds_in_call(&lock_id, 8),
             &format!("0x{:064x}", 0),
             1,
         );
         let other_tx_no_record = mock_eth_call_hits(
             &mut server,
-            0x20,
+            "0x20",
             &funds_in_call(&LockId::with(opid, other_witness_id), 7),
             &format!("0x{:064x}", 0),
             1,

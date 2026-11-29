@@ -4,6 +4,7 @@ use wasm_bindgen_test::*;
 use super::test_bfa::utils::*;
 use super::test_bfa::*;
 use super::test_send::{ResetMocks, serve_media, test_media, validations, witness_ord};
+use crate::api::evm::CIRCULATING_SUPPLY_SELECTOR;
 use crate::database::memory_db::{ActiveValue, DbTransferActMod};
 use crate::no_wallet::{
     BundleFilter, Invoice, RgbBridgeLocationInfo, RgbEvmContractInfo, TransitionGlobal,
@@ -13,7 +14,7 @@ use crate::wallet::offline::MOCK_ISSUE_MEDIA;
 use crate::wallet::offline::test_wallet::{assert_no_partial_change, state};
 use crate::wallet::online::assert_aborted_restores;
 use crate::wallet::online::{
-    MOCK_MINT_KEPT_AMOUNT, RECEIVED_CONSIGNMENT_VALIDATIONS, paying_mint_opid, unsupported_claims,
+    MOCK_MINT_KEPT_AMOUNT, RECEIVED_CONSIGNMENT_VALIDATIONS, paying_mint_opid, pending_claims,
 };
 use crate::wallet::rust_only::validate_consignment_offchain;
 use crate::wallet::{
@@ -25,6 +26,7 @@ use crate::{
     RgbTransfer, TransferKind, TransferStatus, TypeOfTransition, ValidationConfig,
     script_buf_from_recipient_id, sha256_digest,
 };
+use crate::{BridgeLocation, Claim, EvmContract};
 use amplify::ByteArray;
 use bdk_wallet::KeychainKind;
 use bdk_wallet::bitcoin::{FeeRate, Psbt};
@@ -368,14 +370,31 @@ async fn bfa_mint_settles_and_is_spendable() {
             },
         )
         .unwrap();
-    assert!(!unsupported_claims(AssetSchema::Bfa, &mut pending));
-    assert!(unsupported_claims(AssetSchema::Nia, &mut pending));
-    // an import of the mint needs an EVM RPC URL and a confirmed lock
+    let claims = pending_claims(&mut pending, AssetSchema::Bfa)
+        .unwrap()
+        .unwrap();
+    assert!(
+        claims
+            .claims
+            .iter()
+            .any(|Claim::Lock { opid: o, .. }| *o == opid)
+    );
+    let BridgeLocation::Evm(EvmContract { chain_id, .. }) = claims.bridge_location;
+    assert_eq!(chain_id, CHAIN_ID);
+    assert!(matches!(
+        pending_claims(&mut pending, AssetSchema::Nia),
+        Err(Error::ConsignmentValidationFailed { .. })
+    ));
+    // an import of the mint needs an EVM RPC URL and a confirmed lock, checked before the witnesses
     let (d1_wd, d1_keys) = wallet_data(vec![AssetSchema::Bfa]);
     let mut d1 = Wallet::new(d1_wd, d1_keys).unwrap();
     let d1_online = d1.go_online(go_online_options(false)).await.unwrap();
     assert!(matches!(
-        d1.save_new_asset(d1_online, &bytes, &txid).await,
+        d1.save_new_asset(d1_online.clone(), &bytes, &txid).await,
+        Err(Error::NoEvmRpcUrl { chain_id: CHAIN_ID })
+    ));
+    assert!(matches!(
+        d1.save_new_asset(d1_online, &bytes, &"00".repeat(32)).await,
         Err(Error::NoEvmRpcUrl { chain_id: CHAIN_ID })
     ));
     let (d2_wd, d2_keys) = wallet_data(vec![AssetSchema::Bfa]);
@@ -464,6 +483,13 @@ async fn bfa_mint_settles_and_is_spendable() {
             matches!(result, Err(Error::MintLockNotFound { ref opid }) if *opid == res.details.opid),
             "{result:?}"
         );
+        let result = d2
+            .save_new_asset(d2_online.clone(), &bytes, &"00".repeat(32))
+            .await;
+        assert!(
+            matches!(result, Err(Error::MintLockNotFound { ref opid }) if *opid == res.details.opid),
+            "{result:?}"
+        );
     }
     assert!(d2.rgb_contract_ids().unwrap().is_empty());
     assert_eq!(
@@ -503,7 +529,7 @@ async fn bfa_mint_settles_and_is_spendable() {
     let result = d2.save_new_asset(d2_online.clone(), &bytes, &txid).await;
     clear_rpc_hooks();
     assert!(
-        matches!(result, Err(Error::Network { ref details }) if details.contains("another chain")),
+        matches!(result, Err(Error::EvmChainIdMismatch { expected: CHAIN_ID, actual }) if actual == CHAIN_ID + 1),
         "{result:?}"
     );
     assert!(d2.rgb_contract_ids().unwrap().is_empty());
@@ -613,7 +639,7 @@ async fn bfa_mint_settles_and_is_spendable() {
         TransferStatus::WaitingConfirmations
     );
 
-    // after a reload, settlement checks the lock again: with no EVM RPC URL it waits
+    // after a reload, settlement validates again: with no EVM RPC URL it reports the error and waits
     let mut b = Wallet::restore(b.get_wallet_data(), b.get_keys())
         .await
         .unwrap();
@@ -622,8 +648,12 @@ async fn bfa_mint_settles_and_is_spendable() {
     wait_for_esplora_sync().await;
     b.full_sync(no_evm.clone()).await.unwrap();
     let refreshed = b.refresh(no_evm, None, vec![], false).await.unwrap();
+    let failures: Vec<_> = refreshed
+        .values()
+        .filter_map(|t| t.failure.as_ref())
+        .collect();
     assert!(
-        refreshed.values().all(|t| t.failure.is_none()),
+        matches!(failures[..], [Error::NoEvmRpcUrl { chain_id }] if *chain_id == CHAIN_ID),
         "{refreshed:?}"
     );
     assert_eq!(
@@ -977,7 +1007,7 @@ async fn bfa_mint_receiver_checks() {
         .asset_id;
     let no_evm = b.go_online(go_online_options(false)).await.unwrap();
 
-    // a mint of another amount than the requested one is refused before the lock, with no NACK
+    // a mint of another amount than the requested one is refused before the lock with a NACK
     let rcv = mint_rcv(&mut b, &b_online).await;
     mint_begin(
         &mut a,
@@ -997,9 +1027,15 @@ async fn bfa_mint_receiver_checks() {
         TransferStatus::Failed
     );
     assert!(b.get_received_mint(rcv.recipient_id).unwrap().is_empty());
-    assert_eq!(rpc_count("ack.post"), 0);
+    assert_eq!(rpc_count("ack.post"), 1);
+    assert_eq!(
+        js_sys::Reflect::get(&rpc_capture("ack.post"), &"ack".into())
+            .unwrap()
+            .as_bool(),
+        Some(false)
+    );
 
-    // a mint keeping part of the amount minted is refused before the lock, with no NACK
+    // a mint keeping part of the amount minted is refused before the lock with a NACK
     let rcv = mint_rcv(&mut b, &b_online).await;
     MOCK_MINT_KEPT_AMOUNT.set(Some(MINT_AMOUNT));
     mint_begin(
@@ -1020,7 +1056,13 @@ async fn bfa_mint_receiver_checks() {
         TransferStatus::Failed
     );
     assert!(b.get_received_mint(rcv.recipient_id).unwrap().is_empty());
-    assert_eq!(rpc_count("ack.post"), 0);
+    assert_eq!(rpc_count("ack.post"), 1);
+    assert_eq!(
+        js_sys::Reflect::get(&rpc_capture("ack.post"), &"ack".into())
+            .unwrap()
+            .as_bool(),
+        Some(false)
+    );
     clear_rpc_hooks();
 
     // with no EVM RPC URL for the chain, the receiver waits, fetches no witness and checks the
@@ -1967,10 +2009,38 @@ async fn bfa_mint_is_atomic() {
     let stored = (hex::encode(sha256_digest(b"media")), b"media".to_vec());
     assert_eq!(b.media, HashMap::from([old, stored]));
     lock_mint(&bridge, &res, MINT_AMOUNT).await;
+    // the supply is read before the broadcast
+    spy_rpc();
+    clear_rpc_hooks();
+    assert_no_partial_change(&mut a, "broadcast", 0, async |w| {
+        mint_end(w, &a_online, &res).await
+    })
+    .await;
+    let call = js_sys::Array::from(&rpc_capture("eth_call")).get(0);
+    let data = js_sys::Reflect::get(&call, &"data".into()).unwrap();
+    assert_eq!(
+        data.as_string().as_deref(),
+        Some(CIRCULATING_SUPPLY_SELECTOR)
+    );
+    // a failed supply read still broadcasts and ends the mint
+    rpc_hook(
+        EVM_RPC_URL,
+        "eth_call",
+        &format!(
+            "if (req[0].data === '{CIRCULATING_SUPPLY_SELECTOR}') throw new TypeError('x'); \
+             return res;"
+        ),
+    );
     assert_no_partial_change(&mut a, "mint_end", 1, async |w| {
         mint_end(w, &a_online, &res).await
     })
     .await;
+    mint_end(&mut a, &a_online, &res).await.unwrap();
+    clear_rpc_hooks();
+    assert_eq!(
+        transfer_status(&mut a, &rcv.recipient_id),
+        TransferStatus::WaitingConfirmations
+    );
 }
 
 #[wasm_bindgen_test]
@@ -2128,33 +2198,50 @@ async fn bfa_send_reads_bridge_supply() {
     assert_eq!(metadata.known_circulating_supply, MINT_AMOUNT);
 }
 
-// a mint whose media does not match the contract is not imported, also on the next refresh
+// a mint whose media does not match the contract is not imported, checked or not
 #[wasm_bindgen_test]
 async fn bfa_mint_media_mismatch_not_imported() {
     let _reset = ResetMocks;
     MOCK_ISSUE_MEDIA.set(Some(test_media()));
     let (mut a, a_online, mut b, b_online, bridge, asset_id) =
-        minter_and_receiver(2, 1, None).await;
+        minter_and_receiver(3, 2, None).await;
     assert!(MOCK_ISSUE_MEDIA.with_borrow(|m| m.is_none()));
-    let rcv = blind_rcv_enc(
-        &mut b,
-        &b_online,
-        None,
-        Assignment::Fungible(MINT_AMOUNT),
-        default_rcv_expiration(),
-        vec![transport_endpoint(PROXY_URL)],
-        Some(Encryption::Optional),
-    )
-    .await
-    .unwrap();
-    let res = mint_begin(
-        &mut a,
-        &a_online,
-        &asset_id,
-        mint_recipient(&rcv, MINT_AMOUNT),
-    )
-    .await
-    .unwrap();
+    let mut mint = async |b: &mut Wallet| {
+        let rcv = blind_rcv_enc(
+            b,
+            &b_online,
+            None,
+            Assignment::Fungible(MINT_AMOUNT),
+            default_rcv_expiration(),
+            vec![transport_endpoint(PROXY_URL)],
+            Some(Encryption::Optional),
+        )
+        .await
+        .unwrap();
+        let res = mint_begin(
+            &mut a,
+            &a_online,
+            &asset_id,
+            mint_recipient(&rcv, MINT_AMOUNT),
+        )
+        .await
+        .unwrap();
+        (rcv, res)
+    };
+
+    // one mint is checked before its lock and its media is not stored
+    let (checked_rcv, checked_res) = mint(&mut b).await;
+    serve_media("media");
+    refresh(&mut b, &b_online).await;
+    assert_eq!(
+        b.get_received_mint(checked_rcv.recipient_id.clone())
+            .unwrap()
+            .len(),
+        1
+    );
+    b.media.clear();
+    let (rcv, res) = mint(&mut b).await;
+    lock_mint(&bridge, &checked_res, MINT_AMOUNT).await;
     lock_mint(&bridge, &res, MINT_AMOUNT).await;
 
     for _ in 0..2 {
@@ -2163,17 +2250,19 @@ async fn bfa_mint_media_mismatch_not_imported() {
             .refresh(b_online.clone(), None, vec![], false)
             .await
             .unwrap();
-        assert!(
-            matches!(
-                r[&rcv.batch_transfer_idx].failure,
-                Some(Error::HashMismatch)
-            ),
-            "{r:?}"
-        );
-        assert_eq!(
-            transfer_status(&mut b, &rcv.recipient_id),
-            TransferStatus::WaitingCounterparty
-        );
+        for rcv in [&rcv, &checked_rcv] {
+            assert!(
+                matches!(
+                    r[&rcv.batch_transfer_idx].failure,
+                    Some(Error::HashMismatch)
+                ),
+                "{r:?}"
+            );
+            assert_eq!(
+                transfer_status(&mut b, &rcv.recipient_id),
+                TransferStatus::WaitingCounterparty
+            );
+        }
         assert!(b.database.check_asset_exists(asset_id.clone()).is_err());
         assert!(
             b.get_received_mint(rcv.recipient_id.clone())
@@ -2188,11 +2277,13 @@ async fn bfa_mint_media_mismatch_not_imported() {
         .await
         .unwrap();
     clear_rpc_hooks();
-    assert!(r[&rcv.batch_transfer_idx].failure.is_none(), "{r:?}");
-    assert_eq!(
-        transfer_status(&mut b, &rcv.recipient_id),
-        TransferStatus::WaitingBroadcast
-    );
+    for rcv in [&rcv, &checked_rcv] {
+        assert!(r[&rcv.batch_transfer_idx].failure.is_none(), "{r:?}");
+        assert_eq!(
+            transfer_status(&mut b, &rcv.recipient_id),
+            TransferStatus::WaitingBroadcast
+        );
+    }
 }
 
 #[wasm_bindgen_test]
@@ -2248,10 +2339,22 @@ async fn bfa_mint_tx_inputs_spent() {
     let tx = Psbt::from_str(&signed).unwrap().extract_tx().unwrap();
     a.indexer().broadcast(&tx).await.unwrap();
 
-    // a confirmed spend fails it
+    // a confirmed spend fails it, also after a reload that validates the consignment again
     mine_blocks(1).await;
     wait_for_esplora_sync().await;
+    let mut b = Wallet::restore(b.get_wallet_data(), b.get_keys())
+        .await
+        .unwrap();
+    let b_online = b
+        .go_online(OnlineOptions {
+            evm_chains: evm_chains(2, 1_000_000),
+            ..go_online_options(false)
+        })
+        .await
+        .unwrap();
+    let v = validations();
     refresh(&mut b, &b_online).await;
+    assert!(validations() > v);
     assert_eq!(
         transfer_status(&mut b, &rcv.recipient_id),
         TransferStatus::Failed

@@ -169,17 +169,9 @@ async fn test_no_receive_on_pending_send_input() {
     )
     .await;
     wallet
-        .create_utxos_end(online.clone(), signed.clone())
+        .create_utxos_end(online.clone(), signed)
         .await
         .unwrap();
-    assert_refused(
-        &mut wallet,
-        &online,
-        &[End::CreateUtxos],
-        &signed,
-        Error::CannotEndTransfer { txid },
-    )
-    .await;
     mine_blocks(1).await;
     wait_for_esplora_sync().await;
     full_sync(&mut wallet, &online).await;
@@ -962,27 +954,15 @@ async fn test_full_wallet_flow() {
         .send_btc_end(online.clone(), signed_btc.clone())
         .await
         .unwrap();
+    assert_eq!(btc_txid, txid);
     // send_btc_end saves the end before it returns
-    let (mut saved, saved_online) = saved_wallet(&wallet).await;
-    assert_refused(
-        &mut saved,
-        &saved_online,
-        &[End::SendBtc],
-        &signed_btc,
-        Error::CannotEndTransfer { txid: txid.clone() },
-    )
-    .await;
+    let (mut saved, _) = saved_wallet(&wallet).await;
+    let saved_txs = saved.list_transactions(None, true).await.unwrap();
+    assert!(saved_txs.iter().any(|t| t.txid == txid));
+    let pending = saved.list_pending_vanilla_txs().unwrap();
+    assert!(pending.iter().all(|t| t.txid != txid));
     drop(saved);
-    assert!(!btc_txid.is_empty());
     assert!(wallet.backup_info().unwrap());
-    assert_refused(
-        &mut wallet,
-        &online,
-        &[End::SendBtc],
-        &signed_btc,
-        Error::CannotEndTransfer { txid },
-    )
-    .await;
 
     mine_blocks(1).await;
     wait_for_esplora_sync().await;
@@ -1238,15 +1218,7 @@ async fn test_full_wallet_flow() {
         .drain_to_end(online_b.clone(), signed_drain.clone())
         .await
         .unwrap();
-    assert!(!drain_txid.is_empty());
-    assert_refused(
-        &mut wallet_b,
-        &online_b,
-        &[End::Drain],
-        &signed_drain,
-        Error::CannotEndTransfer { txid },
-    )
-    .await;
+    assert_eq!(drain_txid, txid);
 
     mine_blocks(1).await;
     wait_for_esplora_sync().await;
@@ -1860,7 +1832,7 @@ async fn test_go_online_checks_outputs_spent_after_backup() {
 }
 
 #[wasm_bindgen_test]
-async fn test_go_online_checks_own_spends() {
+async fn test_go_online_skips_inputs_of_waiting_sends() {
     let transport = transport_endpoint();
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia]);
     let mut wallet = Wallet::new(wd.clone(), keys.clone()).unwrap();
@@ -1936,16 +1908,15 @@ async fn test_go_online_checks_own_spends() {
         .await
         .unwrap();
     let signed = wallet.sign_psbt(unsigned, None).unwrap();
-    let change: Vec<String> = signed
-        .parse::<Psbt>()
-        .unwrap()
-        .unsigned_tx
-        .input
-        .iter()
-        .filter(|i| i.previous_output.txid.to_string() == send_txid)
-        .map(|i| i.previous_output.to_string())
-        .collect();
-    assert!(!change.is_empty());
+    assert!(
+        signed
+            .parse::<Psbt>()
+            .unwrap()
+            .unsigned_tx
+            .input
+            .iter()
+            .any(|i| i.previous_output.txid.to_string() == send_txid)
+    );
     wallet.drain_to_end(online.clone(), signed).await.unwrap();
     mine_blocks(1).await;
     assert_eq!(
@@ -1954,7 +1925,7 @@ async fn test_go_online_checks_own_spends() {
     );
     wallet.go_online(go_online_options(false)).await.unwrap();
 
-    // the backup does not hold the drain that spends the send's change
+    // the check skips the inputs of a waiting send and does not check its change
     let mut restored = Wallet::new(
         WalletData {
             data_dir: "/tmp/rgb_integration_restored_own_spends".to_string(),
@@ -1964,12 +1935,7 @@ async fn test_go_online_checks_own_spends() {
     )
     .unwrap();
     restored.restore_backup(&backup_bytes, password).unwrap();
-    let res = restored.go_online(go_online_options(false)).await;
-    assert!(
-        matches!(res, Err(Error::Inconsistency { ref details })
-            if change.iter().all(|o| details.contains(o.as_str()))),
-        "{change:?} {res:?}"
-    );
+    restored.go_online(go_online_options(false)).await.unwrap();
 }
 
 #[wasm_bindgen_test]

@@ -629,10 +629,10 @@ pub enum Error {
         opid: String,
     },
 
-    /// The signed PSBT of a transfer is missing, so the transfer has failed
-    #[error("Signed PSBT not found for transfer with TXID: {txid}, the transfer has failed")]
+    /// The signed TX of a transfer is missing
+    #[error("Signed TX not found for transfer with TXID: {txid}")]
     MissingTransferArtifacts {
-        /// TXID of the failed transfer
+        /// TXID of the transfer
         txid: String,
     },
 
