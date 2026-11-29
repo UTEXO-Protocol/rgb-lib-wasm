@@ -3,7 +3,7 @@ use wasm_bindgen_test::*;
 use super::offline::{MOCK_ISSUE_MEDIA, MOCK_MAX_UTXO_ASSET_ALLOCATIONS};
 use super::online::{
     MOCK_ACCEPT_MULTIPLE_ALLOCATIONS, MOCK_ACK_PENDING, MOCK_SPAM_HIDDEN_SPENDS,
-    MOCK_SPAM_RECIPIENT_ASSIGNMENTS, RECEIVED_CONSIGNMENT_VALIDATIONS,
+    MOCK_SPAM_RECIPIENT_ASSIGNMENTS, RECEIVED_CONSIGNMENT_VALIDATIONS, tx_inputs,
 };
 use super::test_bfa::utils::*;
 use super::test_bfa::{funded_wallet, s, send, send_and_settle, settle_both, wallet_data};
@@ -440,6 +440,7 @@ async fn allocations(wallet: &mut Wallet) -> HashMap<Outpoint, Vec<RgbAllocation
 }
 
 // a send enters the stock at its broadcast, and a dry run never does
+// its inputs stay reserved until that broadcast
 #[wasm_bindgen_test]
 async fn send_enters_the_stock_at_broadcast() {
     let _reset = ResetMocks;
@@ -472,9 +473,23 @@ async fn send_enters_the_stock_at_broadcast() {
     assert_no_rgb_data(&Psbt::from_str(&signed).unwrap());
     assert_eq!(witness_ords(&a), ords);
     assert!(a.send_consignment_bytes(&txid, &asset_id).is_none());
+    let inputs = tx_inputs(&Psbt::from_str(&signed).unwrap().unsigned_tx);
+    assert_eq!(a.get_reserved_outpoints().unwrap(), inputs);
+    // a colored send has no abort
+    assert_eq!(
+        a.abort_pending_vanilla_tx(txid.clone()).await,
+        Err(Error::CannotAbortPendingVanillaTx)
+    );
+    a.flush().await.unwrap();
+    let copy = Wallet::new(a.get_wallet_data(), a.get_keys())
+        .await
+        .unwrap();
+    assert_eq!(copy.get_reserved_outpoints().unwrap(), inputs);
     end(&mut a, &a_on, signed).await;
+    assert_eq!(a.get_reserved_outpoints().unwrap(), inputs);
     assert_eq!(witness_ord(&a, &txid), None);
     settle_both(&mut a, &a_on, &mut r, &r_on).await;
+    assert!(a.get_reserved_outpoints().unwrap().is_empty());
     assert!(witness_ord(&a, &txid).is_some());
 
     // a donation enters the stock at its end
@@ -494,7 +509,9 @@ async fn send_enters_the_stock_at_broadcast() {
     assert_eq!(witness_ord(&a, &txid), None);
     assert_eq!(rpc_count("consignment.post"), 1);
     clear_rpc_hooks();
+    assert!(!a.get_reserved_outpoints().unwrap().is_empty());
     end(&mut a, &a_on, signed).await;
+    assert!(a.get_reserved_outpoints().unwrap().is_empty());
     assert_eq!(rpc_count("consignment.post"), 0);
     assert!(witness_ord(&a, &txid).is_some());
     assert!(a.get_consignment(sent(&a, &txid).idx).unwrap().is_some());

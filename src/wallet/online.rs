@@ -15,10 +15,6 @@ pub(crate) const UTXO_NUM: u8 = 5;
 
 pub(crate) const MIN_FEE_RATE: u64 = 1;
 
-// how long a begun operation with no saved transfer and no expiration of its own keeps its inputs
-// reserved
-pub(crate) const DURATION_SEND_TRANSFER: i64 = 3600;
-
 pub(crate) const MIN_BLOCK_ESTIMATION: u16 = 1;
 pub(crate) const MAX_BLOCK_ESTIMATION: u16 = 1008;
 
@@ -854,8 +850,6 @@ pub(crate) struct TransferArtifacts {
     pub(crate) consignment_bytes: std::cell::RefCell<HashMap<String, Vec<u8>>>,
     /// Signed TX of an outgoing transfer (consensus-encoded), saved to broadcast it once the transfer is accepted
     pub(crate) signed_tx: Option<Vec<u8>>,
-    pub(crate) inputs: Vec<Outpoint>,
-    pub(crate) expiration: i64,
     pub(crate) fascia: Option<Vec<u8>>,
 }
 
@@ -889,6 +883,10 @@ async fn get_ack_signed(
     proxy_client
         .get_ack(transfer_ids, &signature, &timestamp)
         .await
+}
+
+pub(crate) fn tx_inputs(tx: &BdkTransaction) -> Vec<Outpoint> {
+    tx.input.iter().map(|i| i.previous_output.into()).collect()
 }
 
 fn fascia_from_bytes(fascia_bytes: Vec<u8>) -> Result<Fascia, Error> {
@@ -2375,13 +2373,8 @@ impl Wallet {
         batch_transfer: &DbBatchTransfer,
     ) -> Result<DbBatchTransfer, Error> {
         self._clean_failed_witness_receives(batch_transfer)?;
-        if let Some(artifacts) = batch_transfer
-            .txid
-            .as_ref()
-            .and_then(|txid| self.transfer_artifacts.get_mut(txid))
-        {
-            artifacts.inputs.clear();
-        }
+        self.database
+            .del_reserved_txos_for_batch_transfer(batch_transfer.idx)?;
         let mut updated_batch_transfer: DbBatchTransferActMod = batch_transfer.clone().into();
         updated_batch_transfer.status = ActiveValue::Set(TransferStatus::Failed);
         Ok(self
@@ -3016,6 +3009,7 @@ impl Wallet {
         sender_transport_endpoint: Option<String>,
         unsigned_psbt: Option<Vec<u8>>,
         consignment_hashes: &HashMap<String, String>,
+        reserved_inputs: &[Outpoint],
     ) -> Result<i32, Error> {
         // look up the inputs before the first insert, so a dropped call writes no row
         let mut input_idxs = HashMap::new();
@@ -3044,6 +3038,12 @@ impl Wallet {
             ..Default::default()
         };
         let batch_transfer_idx = self.database.set_batch_transfer(batch_transfer)?;
+        // reserve the inputs until the TX is broadcast or the transfer fails
+        self.database.set_reserved_txos(
+            reserved_inputs.to_vec(),
+            None,
+            Some(batch_transfer_idx),
+        )?;
         let sender_pubkey_hex = match &operation_secret_key {
             Some(seed) => {
                 let seed: [u8; 32] = seed.clone().try_into().map_err(|_| Error::Internal {
@@ -3277,6 +3277,7 @@ impl Wallet {
         info: &InfoBatchTransfer,
         status: TransferStatus,
         consignment_hashes: &HashMap<String, String>,
+        reserved_inputs: &[Outpoint],
     ) -> Result<i32, Error> {
         let Some(existing) = self._get_outgoing_batch_transfer(&txid)? else {
             let saved = self._save_transfers(
@@ -3292,6 +3293,7 @@ impl Wallet {
                 info.sender_transport_endpoint.clone(),
                 info.unsigned_psbt.clone(),
                 consignment_hashes,
+                reserved_inputs,
             );
             return saved.await;
         };
@@ -3934,6 +3936,9 @@ impl Wallet {
                 self.database.update_txo(db_txo)?;
             }
         }
+        // the inputs are spent: release the colored reservations
+        self.database
+            .del_colored_reserved_txos_by_outpoints(&tx_inputs(&tx))?;
 
         Ok(tx)
     }
@@ -3943,27 +3948,15 @@ impl Wallet {
         psbt: &Psbt,
         r#type: WalletTransactionType,
     ) -> Result<(), Error> {
-        let tx = &psbt.unsigned_tx;
-        let txid = tx.compute_txid().to_string();
-        let mut row = DbWalletTransactionActMod {
-            txid: ActiveValue::Set(txid.clone()),
-            r#type: ActiveValue::Set(r#type),
-            status: ActiveValue::Set(TransferStatus::Initiated),
-            inputs: ActiveValue::Set(
-                tx.input
-                    .iter()
-                    .map(|i| Outpoint::from(i.previous_output))
-                    .collect(),
-            ),
-            ..Default::default()
-        };
-        // a txid has one row: a repeated begin renews it
-        if let Some(existing) = self.database.get_wallet_transaction_by_txid(&txid)? {
-            row.idx = ActiveValue::Set(existing.idx);
-            self.database.update_wallet_transaction(row)?;
-        } else {
-            self.database.set_wallet_transaction(row)?;
-        }
+        let idx = self
+            .database
+            .set_wallet_transaction(DbWalletTransactionActMod {
+                txid: ActiveValue::Set(psbt.unsigned_tx.compute_txid().to_string()),
+                r#type: ActiveValue::Set(r#type),
+                ..Default::default()
+            })?;
+        self.database
+            .set_reserved_txos(tx_inputs(&psbt.unsigned_tx), Some(idx), None)?;
         self.update_backup_info(false)?;
         Ok(())
     }
@@ -3991,22 +3984,19 @@ impl Wallet {
         }
         let tx = self._broadcast_psbt(signed_psbt).await?;
         let txid = tx.compute_txid().to_string();
-        if let Some(existing) = self.database.get_wallet_transaction_by_txid(&txid)? {
-            self.database
-                .update_wallet_transaction(DbWalletTransactionActMod {
-                    idx: ActiveValue::Set(existing.idx),
-                    status: ActiveValue::Set(TransferStatus::WaitingConfirmations),
-                    ..Default::default()
-                })?;
-        } else {
+        match self.database.get_wallet_transaction_by_txid(&txid)? {
+            Some(wt) => self
+                .database
+                .del_reserved_txos_for_wallet_transaction(wt.idx)?,
             // a dry run or an abort leaves no row
-            self.database
-                .set_wallet_transaction(DbWalletTransactionActMod {
-                    txid: ActiveValue::Set(txid),
-                    r#type: ActiveValue::Set(r#type),
-                    status: ActiveValue::Set(TransferStatus::WaitingConfirmations),
-                    ..Default::default()
-                })?;
+            None => {
+                self.database
+                    .set_wallet_transaction(DbWalletTransactionActMod {
+                        txid: ActiveValue::Set(txid),
+                        r#type: ActiveValue::Set(r#type),
+                        ..Default::default()
+                    })?;
+            }
         }
         self.update_backup_info(false)?;
         Ok(tx)
@@ -4982,21 +4972,6 @@ impl Wallet {
         batch_info.sender_transport_endpoint = sender_transport_endpoint;
         batch_info.unsigned_psbt = Some(psbt.serialize());
         let info = batch_info.clone();
-        // reserve all inputs, also the ones with no allocations, until the operation ends, fails or
-        // expires
-        let artifacts = self
-            .transfer_artifacts
-            .get_mut(&final_txid)
-            .expect("set by _prepare_rgb_psbt_wasm");
-        artifacts.inputs = psbt
-            .unsigned_tx
-            .input
-            .iter()
-            .map(|i| i.previous_output.into())
-            .collect();
-        artifacts.expiration = info
-            .expiration_timestamp
-            .unwrap_or_else(|| now().unix_timestamp() + DURATION_SEND_TRANSFER);
 
         let batch_transfer_idx = if dry_run {
             None
@@ -5016,6 +4991,7 @@ impl Wallet {
                     info.sender_transport_endpoint,
                     info.unsigned_psbt,
                     &HashMap::new(),
+                    &tx_inputs(&psbt.unsigned_tx),
                 )
                 .await?,
             )
@@ -8514,9 +8490,6 @@ impl Wallet {
 
     /// Update pending RGB transfers (wasm32 async).
     ///
-    /// With no `asset_id`, it also settles the ended vanilla operations whose TX has a
-    /// confirmation, and ignores `filter` for them.
-    ///
     /// See native [`refresh`](Wallet::refresh) for full documentation.
     pub async fn refresh(
         &mut self,
@@ -8601,30 +8574,6 @@ impl Wallet {
             );
             if crate::abort::fired() {
                 break;
-            }
-        }
-
-        if asset_id.is_none() {
-            // settle the ended vanilla operations whose TX has a confirmation
-            for row in self.database.iter_wallet_transactions()? {
-                if crate::abort::fired() {
-                    break;
-                }
-                if row.status != TransferStatus::WaitingConfirmations {
-                    continue;
-                }
-                match self.indexer().get_tx_confirmations(&row.txid).await {
-                    Ok(Some(n)) if n >= 1 => {
-                        self.database
-                            .update_wallet_transaction(DbWalletTransactionActMod {
-                                idx: ActiveValue::Set(row.idx),
-                                status: ActiveValue::Set(TransferStatus::Settled),
-                                ..Default::default()
-                            })?;
-                    }
-                    Ok(_) => {}
-                    Err(e) => warn!(self.logger, "Cannot refresh vanilla TX {}: {e}", row.txid),
-                }
             }
         }
 
@@ -9544,16 +9493,7 @@ impl Wallet {
 
         // release the RGB stock so the backup can snapshot it
         drop(runtime);
-        if dry_run {
-            // a dry run reserves nothing: send_end reserves the inputs once it saves the transfer
-            let txid = Psbt::from_str(&begin_data.psbt)?
-                .unsigned_tx
-                .compute_txid()
-                .to_string();
-            if let Some(artifacts) = self.transfer_artifacts.get_mut(&txid) {
-                artifacts.inputs.clear();
-            }
-        } else {
+        if !dry_run {
             self.update_backup_info(false)?;
         }
 
@@ -10053,14 +9993,6 @@ impl Wallet {
         artifacts.asset_infos = asset_infos.clone();
         post_result?;
         artifacts.signed_tx = Some(tx_bytes.clone());
-        if artifacts.inputs.is_empty() {
-            artifacts.inputs = psbt
-                .unsigned_tx
-                .input
-                .iter()
-                .map(|i| i.previous_output.into())
-                .collect();
-        }
 
         let batch_transfer_idx = if info_contents.donation {
             // Broadcast immediately for donations
@@ -10073,6 +10005,7 @@ impl Wallet {
                     &info_contents,
                     TransferStatus::WaitingConfirmations,
                     &consignment_hashes,
+                    &[],
                 )
                 .await?;
             self._broadcast_psbt(psbt).await?;
@@ -10086,6 +10019,7 @@ impl Wallet {
                     &info_contents,
                     TransferStatus::WaitingCounterparty,
                     &consignment_hashes,
+                    &tx_inputs(&psbt.unsigned_tx),
                 )
                 .await?;
             if broadcast_deadline.is_some() {
@@ -10162,6 +10096,7 @@ impl Wallet {
                 &info_contents,
                 TransferStatus::WaitingConfirmations,
                 &consignment_hashes,
+                &[],
             )
             .await?;
         self.keep_only_consignments(&signed_txid);
@@ -10680,16 +10615,7 @@ impl Wallet {
         // release the RGB stock so the wallet state can be saved
         drop(runtime);
 
-        if dry_run {
-            // a dry run reserves nothing: the end saves the transfer
-            let txid = Psbt::from_str(&begin_data.psbt)?
-                .unsigned_tx
-                .compute_txid()
-                .to_string();
-            if let Some(artifacts) = self.transfer_artifacts.get_mut(&txid) {
-                artifacts.inputs.clear();
-            }
-        } else {
+        if !dry_run {
             self.update_backup_info(false)?;
         }
 
@@ -10760,6 +10686,7 @@ impl Wallet {
                 &info_contents,
                 TransferStatus::WaitingConfirmations,
                 &HashMap::new(),
+                &[],
             )
             .await?;
 
@@ -11058,16 +10985,7 @@ impl Wallet {
             .await?;
         drop(runtime);
 
-        if dry_run {
-            // a dry run reserves nothing: the end saves the transfer
-            let txid = Psbt::from_str(&begin_data.psbt)?
-                .unsigned_tx
-                .compute_txid()
-                .to_string();
-            if let Some(artifacts) = self.transfer_artifacts.get_mut(&txid) {
-                artifacts.inputs.clear();
-            }
-        } else {
+        if !dry_run {
             self.update_backup_info(false)?;
         }
 
@@ -11140,6 +11058,7 @@ impl Wallet {
                 &info_contents,
                 TransferStatus::WaitingConfirmations,
                 &consignment_hashes,
+                &[],
             )
             .await?;
         let tx = self._broadcast_psbt(psbt).await?;
@@ -11810,6 +11729,7 @@ impl Wallet {
                 &info_contents,
                 TransferStatus::Initiated,
                 &HashMap::from([(asset_id, consignment_hash)]),
+                &[],
             )
             .await?;
         self.update_backup_info(false)?;
@@ -13008,10 +12928,7 @@ mod send_end_tests {
 
     fn inflate_artifacts() -> TransferArtifacts {
         let inflate = info_asset(TypeOfTransition::Inflate, vec![], HashMap::new());
-        TransferArtifacts {
-            expiration: i64::MAX,
-            ..artifacts(BTreeMap::from([(s!("asset"), inflate)]))
-        }
+        artifacts(BTreeMap::from([(s!("asset"), inflate)]))
     }
 
     fn seed_txo(wallet: &Wallet, txid: &str, vout: u32) -> i32 {
@@ -13303,6 +13220,19 @@ mod send_end_tests {
     fn fail_transfers_fails_initiated_send() {
         let (mut wallet, online) = setup();
         let idx = seed_batch(&wallet, "t", TransferStatus::Initiated, false, None);
+        let input = Outpoint {
+            txid: "11".repeat(32),
+            vout: 0,
+        };
+        reserve_colored(&wallet, &input, idx);
+        let vanilla_input = OutPoint::new(Txid::from_byte_array([2; 32]), 0);
+        let wt_idx = seed_vanilla(
+            &wallet,
+            &"aa".repeat(32),
+            WalletTransactionType::SendBtc,
+            vec![vanilla_input.into()],
+        );
+        assert_eq!(wt_idx, idx);
         block_on(assert_no_partial_change(
             &mut wallet,
             "fail_transfers",
@@ -13315,6 +13245,52 @@ mod send_end_tests {
         let res = block_on(wallet.fail_transfers(online, Some(idx), false, true));
         assert_eq!(res, Ok(true));
         assert_eq!(status(&wallet, idx), TransferStatus::Failed);
+        assert!(wallet.get_reserved_outpoints().unwrap().is_empty());
+        assert_eq!(
+            wallet.get_reserved_vanilla_outpoints().unwrap(),
+            vec![vanilla_input]
+        );
+    }
+
+    fn reserve_colored(wallet: &Wallet, outpoint: &Outpoint, batch_transfer_idx: i32) {
+        wallet
+            .database
+            .set_reserved_txos(vec![outpoint.clone()], None, Some(batch_transfer_idx))
+            .unwrap();
+    }
+
+    #[test]
+    fn broadcast_releases_only_colored_reservations() {
+        let (psbt, _) = dummy_psbt();
+        let mut tx = Psbt::from_str(&psbt).unwrap().unsigned_tx;
+        let vanilla_input = OutPoint::new(Txid::from_byte_array([2; 32]), 0);
+        tx.input.push(bdk_wallet::bitcoin::TxIn {
+            previous_output: vanilla_input,
+            ..Default::default()
+        });
+        let txid = tx.compute_txid().to_string();
+        let (mut wallet, _) = setup_at(&fake_esplora(move |path| match path {
+            "/tx" => ("200 OK", txid.clone().into_bytes()),
+            _ => ("404 Not Found", vec![]),
+        }));
+        let batch = seed_batch(&wallet, "a", TransferStatus::Initiated, false, None);
+        let spent = tx.input[0].previous_output;
+        let kept = Outpoint::from(OutPoint::new(spent.txid, spent.vout + 1));
+        reserve_colored(&wallet, &spent.into(), batch);
+        reserve_colored(&wallet, &kept, batch);
+        seed_vanilla(
+            &wallet,
+            &"aa".repeat(32),
+            WalletTransactionType::SendBtc,
+            vec![vanilla_input.into()],
+        );
+
+        block_on(wallet._broadcast_signed_tx(tx)).unwrap();
+        assert_eq!(wallet.get_reserved_outpoints().unwrap(), vec![kept]);
+        assert_eq!(
+            wallet.get_reserved_vanilla_outpoints().unwrap(),
+            vec![vanilla_input]
+        );
     }
 
     #[test]
@@ -13454,7 +13430,7 @@ mod send_end_tests {
         let parsed = Psbt::from_str(&psbt).unwrap();
         for recorded in VANILLA_TYPES {
             let (mut wallet, online) = setup();
-            seed_vanilla(&wallet, &txid, recorded, TransferStatus::Initiated, vec![]);
+            seed_vanilla(&wallet, &txid, recorded, vec![]);
             let errs = vanilla_end_errs(&mut wallet, &online, &psbt);
             for (err, r#type) in errs.into_iter().zip(VANILLA_TYPES) {
                 if r#type != recorded {
@@ -13473,19 +13449,21 @@ mod send_end_tests {
         wallet: &Wallet,
         txid: &str,
         r#type: WalletTransactionType,
-        status: TransferStatus,
         inputs: Vec<Outpoint>,
     ) -> i32 {
-        wallet
+        let idx = wallet
             .database
             .set_wallet_transaction(DbWalletTransactionActMod {
                 txid: ActiveValue::Set(txid.to_string()),
                 r#type: ActiveValue::Set(r#type),
-                status: ActiveValue::Set(status),
-                inputs: ActiveValue::Set(inputs),
                 ..Default::default()
             })
-            .unwrap()
+            .unwrap();
+        wallet
+            .database
+            .set_reserved_txos(inputs, Some(idx), None)
+            .unwrap();
+        idx
     }
 
     #[test]
@@ -13519,9 +13497,11 @@ mod send_end_tests {
 
         let res = block_on(wallet.send_btc_end(online, psbt));
         assert_eq!(res, Ok(txid.clone()));
-        let row = wallet.database.get_wallet_transaction_by_txid(&txid);
-        let status = row.unwrap().unwrap().status;
-        assert_eq!(status, TransferStatus::WaitingConfirmations);
+        let row = wallet
+            .database
+            .get_wallet_transaction_with_reserved_txos_by_txid(&txid);
+        assert!(row.unwrap().unwrap().1.is_empty());
+        assert!(wallet.get_reserved_vanilla_outpoints().unwrap().is_empty());
     }
 
     #[test]
@@ -13538,20 +13518,19 @@ mod send_end_tests {
 
     #[test]
     fn abort_pending_vanilla_tx_is_atomic() {
-        let (_, txid) = dummy_psbt();
+        let (psbt, txid) = dummy_psbt();
         let (mut wallet, _) = setup();
         seed_vanilla(
             &wallet,
             &txid,
             WalletTransactionType::SendBtc,
-            TransferStatus::Initiated,
-            vec![],
+            tx_inputs(&Psbt::from_str(&psbt).unwrap().unsigned_tx),
         );
         block_on(assert_no_partial_change(
             &mut wallet,
             "abort_pending_vanilla_tx",
             0,
-            async |w| w.abort_pending_vanilla_tx(txid.clone()),
+            async |w| w.abort_pending_vanilla_tx(txid.clone()).await,
         ));
     }
 
@@ -13605,9 +13584,14 @@ mod send_end_tests {
                     assert_eq!(wallet.broadcast_txs.len(), 1);
                     assert_eq!(wallet.broadcast_txs[0].compute_txid().to_string(), txid);
                 }
-                let row = wallet.database.get_wallet_transaction_by_txid(&txid);
-                let status = row.unwrap().unwrap().status;
-                assert_eq!(status, TransferStatus::WaitingConfirmations);
+                assert!(wallet.get_reserved_vanilla_outpoints().unwrap().is_empty());
+                assert!(
+                    wallet
+                        .database
+                        .get_wallet_transaction_by_txid(&txid)
+                        .unwrap()
+                        .is_some()
+                );
             }
         }
     }
@@ -13739,6 +13723,7 @@ mod send_end_tests {
             None,
             None,
             &HashMap::new(),
+            &[],
         ))
         .unwrap();
         sync(&wallet);
@@ -13905,7 +13890,6 @@ mod send_end_tests {
             let row = wallet.database.get_wallet_transaction_by_txid(&txid);
             let row = row.unwrap().unwrap();
             assert_eq!(row.r#type, r#type);
-            assert_eq!(row.status, TransferStatus::WaitingConfirmations);
         }
     }
 
@@ -14111,14 +14095,14 @@ mod send_end_tests {
         let psbt = block_on(wallet.send_btc_begin(online, addr, 1000, 1, true, false)).unwrap();
         let tx = Psbt::from_str(&psbt).unwrap().unsigned_tx;
         let inputs: Vec<OutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
-        let row = wallet
+        let (row, rows) = wallet
             .database
-            .get_wallet_transaction_by_txid(&tx.compute_txid().to_string())
+            .get_wallet_transaction_with_reserved_txos_by_txid(&tx.compute_txid().to_string())
             .unwrap()
             .unwrap();
         assert_eq!(row.r#type, WalletTransactionType::SendBtc);
-        assert_eq!(row.status, TransferStatus::Initiated);
-        let row_inputs: Vec<OutPoint> = row.inputs.iter().map(|o| o.clone().into()).collect();
+        let row_inputs: Vec<OutPoint> =
+            rows.into_iter().map(|r| Outpoint::from(r).into()).collect();
         assert_eq!(row_inputs, inputs);
         assert_eq!(wallet.get_reserved_vanilla_outpoints().unwrap(), inputs);
         assert_ne!(wallet.database.get_backup_info().unwrap(), before);
@@ -14417,10 +14401,7 @@ mod send_end_tests {
         let transfer = info_asset(TypeOfTransition::Transfer, vec![], HashMap::new());
         wallet.transfer_artifacts.insert(
             txid.clone(),
-            TransferArtifacts {
-                expiration: i64::MAX,
-                ..artifacts(BTreeMap::from([(s!("asset"), transfer)]))
-            },
+            artifacts(BTreeMap::from([(s!("asset"), transfer)])),
         );
         let res = inflate_end_err(&mut wallet, &online, &psbt);
         assert_eq!(res, Error::WrongOperation { txid: txid.clone() });
@@ -14714,7 +14695,7 @@ mod send_end_tests {
             ("c", WalletTransactionType::CreateUtxos),
             ("d", WalletTransactionType::Drain),
         ] {
-            seed_vanilla(&wallet, txid, r#type, TransferStatus::Initiated, vec![]);
+            seed_vanilla(&wallet, txid, r#type, vec![]);
         }
         let confirmed = confirmed_txid.to_string();
         let listed: Vec<String> = block_on(wallet.list_transactions(None, true))
@@ -14983,6 +14964,7 @@ mod send_end_tests {
             None,
             None,
             &HashMap::new(),
+            &[],
         ))
         .unwrap();
         // the Initiated send reserves its input
@@ -15016,6 +14998,7 @@ mod send_end_tests {
             &info,
             TransferStatus::WaitingCounterparty,
             &HashMap::new(),
+            &[],
         ))
         .unwrap();
         assert_eq!(idx, outgoing);
@@ -15070,6 +15053,7 @@ mod send_end_tests {
             &info,
             TransferStatus::WaitingCounterparty,
             &HashMap::new(),
+            &[],
         ))
         .unwrap();
         assert_ne!(idx, incoming);
@@ -16806,10 +16790,10 @@ mod send_end_tests {
         artifact.asset_infos.get_mut("asset").unwrap().recipients[0].transport_endpoints[0]
             .endpoint = endpoint;
 
-        let signed_tx = bdk_wallet::bitcoin::consensus::serialize(
-            &Psbt::from_str(&psbt).unwrap().extract_tx().unwrap(),
-        );
+        let tx = Psbt::from_str(&psbt).unwrap().extract_tx().unwrap();
+        let signed_tx = bdk_wallet::bitcoin::consensus::serialize(&tx);
         let res = block_on(wallet.send_end(online, psbt)).unwrap();
+        assert_eq!(wallet.get_reserved_outpoints().unwrap(), tx_inputs(&tx));
         // the result and the batch use the unsigned TXID, the signed TX uses the signed one
         assert_eq!(res.txid, unsigned_txid);
         assert_eq!(wallet.transfer_artifacts[&txid].signed_tx, Some(signed_tx));
@@ -16823,6 +16807,60 @@ mod send_end_tests {
         // the expiration plus the retention grace advertised by the sender proxy
         assert_eq!(batch.broadcast_deadline, Some(expiration + 100));
         assert_eq!(batch.status, TransferStatus::WaitingCounterparty);
+    }
+
+    #[test]
+    fn dropped_send_end_after_dry_run_reserves_nothing() {
+        use std::{future::poll_fn, pin::pin, task::Poll};
+        let (psbt, unsigned_txid, txid) = two_txid_psbt();
+        // the input is not in the DB, so the save syncs it
+        let input = Psbt::from_str(&psbt).unwrap().unsigned_tx.input[0].previous_output;
+        let indexer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        indexer.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", indexer.local_addr().unwrap());
+        let (mut wallet, online) = setup_at(&url);
+        seed_asset(&mut wallet, None);
+        let mut server = mockito::Server::new();
+        let _info = rpc_mock(&mut server, "server.info", INFO_BODY);
+        let _prepare = rpc_mock(&mut server, "ack.prepare", TRUE_BODY);
+        let post = rpc_mock(&mut server, "consignment.post", TRUE_BODY);
+        let mut transfer = info_asset(
+            TypeOfTransition::Transfer,
+            vec![recipient("r1", false, true)],
+            HashMap::from([(input, vec![])]),
+        );
+        transfer.recipients[0].transport_endpoints[0].endpoint = server.url();
+        let mut transfer_artifacts = artifacts(BTreeMap::from([(s!("asset"), transfer)]));
+        let info = transfer_artifacts.batch_info.as_mut().unwrap();
+        info.expiration_timestamp = Some(now().unix_timestamp() + 1000);
+        info.sender_transport_endpoint = Some(format!("rpc://{}", server.host_with_port()));
+        wallet
+            .transfer_artifacts
+            .insert(txid.clone(), transfer_artifacts);
+
+        // drop the call once the save asks the indexer for the input
+        let res = block_on(async {
+            let mut fut = pin!(wallet.send_end(online, psbt));
+            poll_fn(|cx| {
+                if indexer.accept().is_ok() {
+                    return Poll::Ready(None);
+                }
+                cx.waker().wake_by_ref();
+                fut.as_mut().poll(cx).map(Some)
+            })
+            .await
+        });
+        assert!(res.is_none(), "{res:?}");
+        assert!(post.matched());
+        assert!(
+            !wallet
+                .database
+                .iter_batch_transfers()
+                .unwrap()
+                .iter()
+                .any(|bt| bt.txid.as_deref() == Some(unsigned_txid.as_str()))
+        );
+        assert!(wallet.get_reserved_outpoints().unwrap().is_empty());
     }
 
     #[test]
@@ -18948,6 +18986,7 @@ mod send_end_tests {
             &info,
             TransferStatus::WaitingCounterparty,
             &HashMap::new(),
+            &[],
         ))
         .unwrap();
         let script = new_script(&mut wallet);
@@ -20734,6 +20773,7 @@ mod sync_options_tests {
                 None,
                 None,
                 &HashMap::new(),
+                &[],
             ))
             .map(|_| {
                 let colorings = wallet.database.iter_colorings().unwrap();
@@ -20926,43 +20966,6 @@ mod abort_tests {
         assert_eq!(res, Err(Error::Aborted));
         assert_eq!(state(&w), before);
         assert_eq!(block_on(w.sync(online, FULL_SCAN)), Ok(()));
-    }
-
-    #[test]
-    fn abort_restores_refresh_before_any_write() {
-        let c = Arc::new(AbortController::new());
-        let fire = c.clone();
-        let (url, _) = counted(move |path, n| {
-            if path.ends_with("/status") {
-                if n == 0 {
-                    fire.abort();
-                }
-                ("200 OK", br#"{"confirmed":true,"block_height":1}"#.to_vec())
-            } else if path == "/blocks/tip/height" {
-                ("200 OK", b"1".to_vec())
-            } else {
-                ("404 Not Found", vec![])
-            }
-        });
-        let (mut w, online) = setup_at(&url);
-        let txid = "11".repeat(32);
-        seed_vanilla(
-            &w,
-            &txid,
-            WalletTransactionType::SendBtc,
-            TransferStatus::WaitingConfirmations,
-            vec![],
-        );
-        let status = |w: &Wallet| w.database.iter_wallet_transactions().unwrap()[0].status;
-        let before = state(&w);
-        let res = block_on(w.with_abort(Some(c.signal()), async |w| {
-            w.refresh(online.clone(), None, vec![], true).await
-        }));
-        assert_eq!(res.err(), Some(Error::Aborted));
-        assert_eq!(status(&w), TransferStatus::WaitingConfirmations);
-        assert_eq!(state(&w), before);
-        block_on(w.refresh(online, None, vec![], true)).unwrap();
-        assert_eq!(status(&w), TransferStatus::Settled);
     }
 
     #[test]

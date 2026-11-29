@@ -615,6 +615,15 @@ impl From<DbTxo> for Outpoint {
     }
 }
 
+impl From<DbReservedTxo> for Outpoint {
+    fn from(x: DbReservedTxo) -> Outpoint {
+        Outpoint {
+            txid: x.txid,
+            vout: x.vout,
+        }
+    }
+}
+
 /// A recipient of an RGB transfer.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
@@ -1747,37 +1756,25 @@ impl Wallet {
 }
 
 impl Wallet {
-    /// Return the inputs of the transfers that can still fail (Initiated, waiting for the
-    /// counterparty or for the broadcast), and of the begun operations with no saved transfer,
-    /// until they expire.
+    /// Return the inputs reserved by colored operations.
     pub(crate) fn get_reserved_outpoints(&self) -> Result<Vec<Outpoint>, Error> {
-        let now = now().unix_timestamp();
-        let waiting: HashMap<String, bool> = self
-            .database
-            .iter_batch_transfers()?
-            .into_iter()
-            .filter_map(|bt| Some((bt.txid.clone()?, bt.is_fallible())))
-            .collect();
         Ok(self
-            .transfer_artifacts
-            .iter()
-            .filter(|(txid, a)| match waiting.get(*txid) {
-                Some(waiting) => *waiting,
-                None => a.batch_info.is_some() && now < a.expiration,
-            })
-            .flat_map(|(_, a)| a.inputs.clone())
+            .database
+            .iter_reserved_txos()?
+            .into_iter()
+            .filter(|r| r.reserved_for_colored.is_some())
+            .map(Outpoint::from)
             .collect())
     }
 
-    /// Return the inputs of the begun vanilla operations.
+    /// Return the inputs reserved by vanilla operations.
     pub(crate) fn get_reserved_vanilla_outpoints(&self) -> Result<Vec<OutPoint>, Error> {
         Ok(self
             .database
-            .iter_wallet_transactions()?
+            .iter_reserved_txos()?
             .into_iter()
-            .filter(|w| w.status == TransferStatus::Initiated)
-            .flat_map(|w| w.inputs)
-            .map(OutPoint::from)
+            .filter(|r| r.reserved_for_vanilla.is_some())
+            .map(|r| OutPoint::from(Outpoint::from(r)))
             .collect())
     }
 
@@ -3760,14 +3757,20 @@ impl Wallet {
         Ok(transactions)
     }
 
-    /// List the begun vanilla operations that are not ended or aborted.
+    /// List the begun vanilla operations whose inputs are still reserved.
     pub fn list_pending_vanilla_txs(&self) -> Result<Vec<PendingVanillaTx>, Error> {
         info!(self.logger, "Listing pending vanilla TXs...");
+        let owners: HashSet<i32> = self
+            .database
+            .iter_reserved_txos()?
+            .into_iter()
+            .filter_map(|r| r.reserved_for_vanilla)
+            .collect();
         let pending = self
             .database
             .iter_wallet_transactions()?
             .into_iter()
-            .filter(|w| w.status == TransferStatus::Initiated)
+            .filter(|w| owners.contains(&w.idx))
             .map(|w| PendingVanillaTx {
                 txid: w.txid,
                 r#type: w.r#type,
@@ -3778,18 +3781,24 @@ impl Wallet {
     }
 
     /// Abort the begun vanilla operation with the given TXID: delete it and release its inputs.
-    pub fn abort_pending_vanilla_tx(&self, txid: String) -> Result<(), Error> {
+    pub async fn abort_pending_vanilla_tx(&self, txid: String) -> Result<(), Error> {
         let cp = self.shared_checkpoint("abort_pending_vanilla_tx");
-        let res = self._abort_pending_vanilla_tx(txid);
-        self.commit_shared(cp, res)
+        let res = self
+            ._abort_pending_vanilla_tx(txid)
+            .and_then(|()| fault_point(cp.op));
+        if res.is_err() {
+            self.rollback_shared(cp);
+            return res;
+        }
+        self.flush().await
     }
 
     fn _abort_pending_vanilla_tx(&self, txid: String) -> Result<(), Error> {
         info!(self.logger, "Aborting pending vanilla TX {}...", txid);
-        let row = self
+        let (row, _) = self
             .database
-            .get_wallet_transaction_by_txid(&txid)?
-            .filter(|w| w.status == TransferStatus::Initiated)
+            .get_wallet_transaction_with_reserved_txos_by_txid(&txid)?
+            .filter(|(_, rows)| !rows.is_empty())
             .ok_or(Error::CannotAbortPendingVanillaTx)?;
         self.database.del_wallet_transaction(row.idx)?;
         self.update_backup_info(false)?;

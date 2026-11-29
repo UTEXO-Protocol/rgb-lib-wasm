@@ -397,8 +397,6 @@ pub struct DbWalletTransaction {
     pub idx: i32,
     pub txid: String,
     pub r#type: WalletTransactionType,
-    pub status: TransferStatus,
-    pub inputs: Vec<Outpoint>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -406,8 +404,14 @@ pub struct DbWalletTransactionActMod {
     pub idx: ActiveValue<i32>,
     pub txid: ActiveValue<String>,
     pub r#type: ActiveValue<WalletTransactionType>,
-    pub status: ActiveValue<TransferStatus>,
-    pub inputs: ActiveValue<Vec<Outpoint>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbReservedTxo {
+    pub txid: String,
+    pub vout: u32,
+    pub reserved_for_vanilla: Option<i32>,
+    pub reserved_for_colored: Option<i32>,
 }
 
 impl Default for AssetSchema {
@@ -605,6 +609,7 @@ pub struct InMemoryDb {
     next_transfer_transport_endpoint_idx: RefCell<i32>,
     wallet_transactions: RefCell<Vec<DbWalletTransaction>>,
     next_wallet_transaction_idx: RefCell<i32>,
+    reserved_txos: RefCell<Vec<DbReservedTxo>>,
     pending_witness_scripts: RefCell<Vec<DbPendingWitnessScript>>,
     next_pending_witness_script_idx: RefCell<i32>,
     #[serde(default)]
@@ -639,6 +644,7 @@ impl InMemoryDb {
             next_transfer_transport_endpoint_idx,
             wallet_transactions,
             next_wallet_transaction_idx,
+            reserved_txos,
             pending_witness_scripts,
             next_pending_witness_script_idx,
             invoices,
@@ -676,6 +682,7 @@ impl InMemoryDb {
             .replace(wallet_transactions.into_inner());
         self.next_wallet_transaction_idx
             .replace(next_wallet_transaction_idx.into_inner());
+        self.reserved_txos.replace(reserved_txos.into_inner());
         self.pending_witness_scripts
             .replace(pending_witness_scripts.into_inner());
         self.next_pending_witness_script_idx
@@ -709,6 +716,7 @@ impl InMemoryDb {
             next_transfer_transport_endpoint_idx: RefCell::new(1),
             wallet_transactions: RefCell::new(Vec::new()),
             next_wallet_transaction_idx: RefCell::new(1),
+            reserved_txos: RefCell::new(Vec::new()),
             pending_witness_scripts: RefCell::new(Vec::new()),
             next_pending_witness_script_idx: RefCell::new(1),
             invoices: RefCell::new(Vec::new()),
@@ -959,11 +967,36 @@ impl InMemoryDb {
             idx,
             txid: av(w.txid),
             r#type: av_or(w.r#type, WalletTransactionType::CreateUtxos),
-            status: av_or(w.status, TransferStatus::Initiated),
-            inputs: av(w.inputs),
         };
         self.wallet_transactions.borrow_mut().push(row);
         Ok(idx)
+    }
+
+    /// Reserve the TXOs. A TXO can have one reservation only: on a reserved one, write nothing.
+    pub(crate) fn set_reserved_txos(
+        &self,
+        outpoints: Vec<Outpoint>,
+        reserved_for_vanilla: Option<i32>,
+        reserved_for_colored: Option<i32>,
+    ) -> Result<(), InternalError> {
+        let mut reserved_txos = self.reserved_txos.borrow_mut();
+        let len = reserved_txos.len();
+        for Outpoint { txid, vout } in outpoints {
+            if reserved_txos
+                .iter()
+                .any(|r| r.txid == txid && r.vout == vout)
+            {
+                reserved_txos.truncate(len);
+                return Err(InternalError::ReservedTxoExists);
+            }
+            reserved_txos.push(DbReservedTxo {
+                txid,
+                vout,
+                reserved_for_vanilla,
+                reserved_for_colored,
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn update_transfer(
@@ -1349,6 +1382,39 @@ impl InMemoryDb {
         self.wallet_transactions
             .borrow_mut()
             .retain(|w| w.idx != idx);
+        self.del_reserved_txos_for_wallet_transaction(idx)
+    }
+
+    pub(crate) fn del_reserved_txos_for_wallet_transaction(
+        &self,
+        wallet_transaction_idx: i32,
+    ) -> Result<(), InternalError> {
+        self.reserved_txos
+            .borrow_mut()
+            .retain(|r| r.reserved_for_vanilla != Some(wallet_transaction_idx));
+        Ok(())
+    }
+
+    pub(crate) fn del_colored_reserved_txos_by_outpoints(
+        &self,
+        outpoints: &[Outpoint],
+    ) -> Result<(), InternalError> {
+        self.reserved_txos.borrow_mut().retain(|r| {
+            r.reserved_for_colored.is_none()
+                || !outpoints
+                    .iter()
+                    .any(|o| o.txid == r.txid && o.vout == r.vout)
+        });
+        Ok(())
+    }
+
+    pub(crate) fn del_reserved_txos_for_batch_transfer(
+        &self,
+        batch_transfer_idx: i32,
+    ) -> Result<(), InternalError> {
+        self.reserved_txos
+            .borrow_mut()
+            .retain(|r| r.reserved_for_colored != Some(batch_transfer_idx));
         Ok(())
     }
 
@@ -1497,20 +1563,26 @@ impl InMemoryDb {
             .cloned())
     }
 
-    pub(crate) fn update_wallet_transaction(
+    pub(crate) fn iter_reserved_txos(&self) -> Result<Vec<DbReservedTxo>, InternalError> {
+        Ok(self.reserved_txos.borrow().clone())
+    }
+
+    /// The first wallet transaction with the TXID, and the TXOs it reserves.
+    pub(crate) fn get_wallet_transaction_with_reserved_txos_by_txid(
         &self,
-        w: DbWalletTransactionActMod,
-    ) -> Result<(), InternalError> {
-        let idx = av(w.idx);
-        let mut wallet_transactions = self.wallet_transactions.borrow_mut();
-        let row = wallet_transactions
-            .iter_mut()
-            .find(|r| r.idx == idx)
-            .ok_or(InternalError::Unexpected)?;
-        if let ActiveValue::Set(v) = w.status {
-            row.status = v;
-        }
-        Ok(())
+        txid: &str,
+    ) -> Result<Option<(DbWalletTransaction, Vec<DbReservedTxo>)>, InternalError> {
+        let Some(wt) = self.get_wallet_transaction_by_txid(txid)? else {
+            return Ok(None);
+        };
+        let rows = self
+            .reserved_txos
+            .borrow()
+            .iter()
+            .filter(|r| r.reserved_for_vanilla == Some(wt.idx))
+            .cloned()
+            .collect();
+        Ok(Some((wt, rows)))
     }
 
     pub(crate) fn get_transfer_transport_endpoints_data(
@@ -2631,15 +2703,10 @@ mod tests {
             .unwrap();
         assert_eq!(idx, 1);
 
-        let input = Outpoint {
-            txid: "in".to_string(),
-            vout: 1,
-        };
         let idx = db
             .set_wallet_transaction(DbWalletTransactionActMod {
                 txid: ActiveValue::Set("wtx2".to_string()),
                 r#type: ActiveValue::Set(WalletTransactionType::Drain),
-                inputs: ActiveValue::Set(vec![input.clone()]),
                 ..Default::default()
             })
             .unwrap();
@@ -2648,33 +2715,40 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].r#type, WalletTransactionType::CreateUtxos);
         assert_eq!(items[1].r#type, WalletTransactionType::Drain);
-        assert_eq!(items[0].status, TransferStatus::Initiated);
-        assert!(items[0].inputs.is_empty());
 
         assert!(
             db.get_wallet_transaction_by_txid("other")
                 .unwrap()
                 .is_none()
         );
-        db.update_wallet_transaction(DbWalletTransactionActMod {
-            idx: ActiveValue::Set(idx),
-            status: ActiveValue::Set(TransferStatus::Failed),
-            ..Default::default()
-        })
-        .unwrap();
-        let row = db.get_wallet_transaction_by_txid("wtx2").unwrap().unwrap();
+        let input = |vout| Outpoint {
+            txid: "in".to_string(),
+            vout,
+        };
+        db.set_reserved_txos(vec![input(1)], Some(idx), None)
+            .unwrap();
+        let reserved = db.iter_reserved_txos().unwrap();
+        // a TXO has one reservation only
+        assert!(matches!(
+            db.set_reserved_txos(vec![input(2), input(1)], None, Some(1)),
+            Err(InternalError::ReservedTxoExists)
+        ));
+        assert!(matches!(
+            db.set_reserved_txos(vec![input(2), input(2)], None, Some(1)),
+            Err(InternalError::ReservedTxoExists)
+        ));
+        assert_eq!(db.iter_reserved_txos().unwrap(), reserved);
+        let (row, rows) = db
+            .get_wallet_transaction_with_reserved_txos_by_txid("wtx2")
+            .unwrap()
+            .unwrap();
         assert_eq!(row.idx, idx);
         assert_eq!(row.r#type, WalletTransactionType::Drain);
-        assert_eq!(row.status, TransferStatus::Failed);
-        assert_eq!(row.inputs, vec![input]);
+        assert_eq!(rows, reserved);
 
-        let missing = DbWalletTransactionActMod {
-            idx: ActiveValue::Set(idx + 1),
-            ..Default::default()
-        };
-        assert!(db.update_wallet_transaction(missing).is_err());
         db.del_wallet_transaction(idx).unwrap();
         assert!(db.get_wallet_transaction_by_txid("wtx2").unwrap().is_none());
+        assert!(db.iter_reserved_txos().unwrap().is_empty());
         assert!(db.get_wallet_transaction_by_txid("wtx1").unwrap().is_some());
     }
 

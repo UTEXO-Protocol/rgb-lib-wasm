@@ -532,6 +532,7 @@ async fn pending_vanilla_txs_list_and_abort() {
     assert_eq!(pending.length(), 0);
     let e = err(wallet
         .abort_pending_vanilla_tx(&"0".repeat(64))
+        .await
         .unwrap_err());
     assert_eq!(e, "Pending vanilla TX cannot be aborted");
 }

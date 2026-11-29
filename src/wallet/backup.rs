@@ -1005,13 +1005,13 @@ mod tests {
                 txid: txid.clone(),
                 vout: 0,
             };
-            wallet.transfer_artifacts.insert(
-                txid,
-                TransferArtifacts {
-                    inputs: vec![input.clone()],
-                    ..Default::default()
-                },
-            );
+            wallet
+                .database
+                .set_reserved_txos(vec![input.clone()], None, Some(batch_idx))
+                .unwrap();
+            wallet
+                .transfer_artifacts
+                .insert(txid, TransferArtifacts::default());
             seeded.push((batch_idx, input));
         }
         let [(expired_idx, _), (pending_idx, pending_input)] = <[_; 2]>::try_from(seeded).unwrap();
