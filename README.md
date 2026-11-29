@@ -148,8 +148,7 @@ none is dropped. An async call returns after its save commits, and returns a
 persistence error if the save fails. `sync`, the listing calls that sync, `refresh`,
 `fail_transfers` and the begins that sync first also save when they keep a
 change and then fail. `backup` and `backup_to_store` save the backup time. A sync call
-(`issue_asset_*`, `get_address`, `delete_transfers`,
-`abort_pending_vanilla_tx`) queues its save
+(`issue_asset_*`, `get_address`, `delete_transfers`) queues its save
 and returns before the write. It returns a persistence error when an earlier save
 failed and no save since has committed. Its change stays in memory and its save
 is queued again. Await `flush()` to know that the state is stored.
@@ -499,7 +498,7 @@ To protect a wallet:
 | `listUnspents(online?, settledOnly, skipSync)` | yes | List unspent outputs with RGB allocations, after a sync unless `skipSync` |
 | `listTransactions(online?, skipSync)` | yes | List Bitcoin transactions, newest first, after a sync unless `skipSync` |
 | `listPendingVanillaTxs()` | no | List begun vanilla operations that are not ended or aborted |
-| `abortPendingVanillaTx(txid)` | no | Abort a begun vanilla operation: delete it and release its inputs |
+| `abortPendingVanillaTx(txid)` | yes | Abort a begun vanilla operation: delete it and release its inputs |
 | `goOnline(onlineOptions, signal?)` | yes | Connect to an Esplora indexer. The optional `evmChains` option maps an EVM chain ID to `{rpcUrl, minMintLockBlocks, maxMintLockBlocks}`, for BFA. Unless `skipConsistencyCheck` is true, it checks the wallet's data against the RGB stock and a full scan, and fails on a mismatch. `failedWitnessReceiveGraceSecs` is how long, in seconds, the script of a failed witness receive stays tracked; a payment to it becomes an ordinary UTXO. `vanillaSyncLookback` is how many vanilla addresses before the last used one a `FastSync` checks. |
 | `sync(online, {keychain, strategy}, signal?)` | yes | Sync one keychain (`"Colored"` or `{Vanilla: {lookback}}`) with the indexer, by `"FullScan"`, `"FullSync"` or `"FastSync"` |
 | `createUtxos(online, upTo, exact, num?, size?, feeRate, skipSync)` | yes | Create colored UTXOs, signing with the wallet keys |
@@ -534,7 +533,7 @@ To protect a wallet:
 | `getReceivedMint(recipientId)` | no | Return what the lock of each checked mint received on a recipient ID has to match (`lockId`, `amount`, `beforeBlock`), one per transfer; an empty array if none |
 | `listUnspentsVanilla(online, minConf, skipSync)` | yes | List non-colored UTXOs |
 | `getConsignment(transferIdx)` | no | Return the consignment of a transfer (`Uint8Array`) or `null` |
-| `refresh(online, assetId?, filter, skipSync, signal?)` | yes | Refresh pending transfers and settle ended vanilla operations |
+| `refresh(online, assetId?, filter, skipSync, signal?)` | yes | Refresh pending transfers |
 | `saveNewAsset(online, consignmentBytes, txid)` | yes | Import the asset of a transfer consignment with zero balance, so the wallet can make invoices for it |
 | `failTransfers(online, batchIdx?, noAssetOnly, skipSync)` | yes | Fail pending transfers |
 | `deleteTransfers(batchIdx?, noAssetOnly)` | no | Delete failed transfers |
