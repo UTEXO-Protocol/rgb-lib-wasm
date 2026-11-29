@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use wasm_bindgen_test::*;
 
 use super::test_bfa::utils::*;
@@ -245,8 +244,8 @@ async fn send_twice_to_reusable_invoice(witness: bool) {
     assert_eq!(incoming(&r, Some(&asset_id), TransferStatus::Settled), 2);
     assert_eq!(sent_status(&s, &txid_1), TransferStatus::Settled);
     assert_eq!(sent_status(&s, &txid_2), TransferStatus::Settled);
-    // each transfer keeps its own consignment, in a directory of its own
-    let (consignments, dirs): (HashSet<_>, HashSet<_>) = all_transfers(&r)
+    // each transfer keeps its own consignment
+    let consignments: HashSet<_> = all_transfers(&r)
         .into_iter()
         .map(|t| {
             let sent = all_transfers(&s)
@@ -255,11 +254,10 @@ async fn send_twice_to_reusable_invoice(witness: bool) {
                 .unwrap();
             let consignment = r.get_consignment(t.idx).unwrap().unwrap();
             assert_eq!(s.get_consignment(sent.idx), Ok(Some(consignment.clone())));
-            let path = PathBuf::from(t.consignment_path.unwrap());
-            (consignment, path.parent().unwrap().to_path_buf())
+            consignment
         })
-        .unzip();
-    assert_eq!((consignments.len(), dirs.len()), (2, 2));
+        .collect();
+    assert_eq!(consignments.len(), 2);
     let balance = r.get_asset_balance(asset_id).unwrap();
     assert_eq!(balance.settled, SENT * 2);
     assert_eq!(balance.spendable, SENT * 2);

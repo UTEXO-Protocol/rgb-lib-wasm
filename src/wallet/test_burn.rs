@@ -807,7 +807,7 @@ pub(super) async fn inflate_and_settle(
     b_online: &Online,
     asset_id: &str,
     amount: u64,
-) {
+) -> String {
     let ords = witness_ords(b);
     let unsigned = b
         .inflate_begin(
@@ -837,6 +837,7 @@ pub(super) async fn inflate_and_settle(
         transfer(b, asset_id, res.batch_transfer_idx).status,
         TransferStatus::Settled
     );
+    txid
 }
 
 #[wasm_bindgen_test]
