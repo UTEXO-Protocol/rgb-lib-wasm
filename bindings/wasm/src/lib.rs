@@ -654,10 +654,11 @@ impl WasmWallet {
 
     /// Abort a begun vanilla operation: delete it and release its inputs.
     #[wasm_bindgen(js_name = "abortPendingVanillaTx")]
-    pub fn abort_pending_vanilla_tx(&self, txid: &str) -> Result<(), JsValue> {
+    pub async fn abort_pending_vanilla_tx(&self, txid: &str) -> Result<(), JsValue> {
         self.inner
             .borrow()
             .abort_pending_vanilla_tx(txid.to_string())
+            .await
             .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 

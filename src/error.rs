@@ -1038,6 +1038,9 @@ pub(crate) enum InternalError {
     #[error("PSBT parse error: {0}")]
     PsbtParse(#[from] bdk_wallet::bitcoin::psbt::PsbtParseError),
 
+    #[error("TXO already reserved")]
+    ReservedTxoExists,
+
     #[error("RGB load error: {0}")]
     RgbLoad(#[from] rgbstd::containers::LoadError),
 
