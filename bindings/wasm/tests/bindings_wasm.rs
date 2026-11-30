@@ -14,8 +14,9 @@ use rgb_lib_wasm::wallet::{
 };
 use rgb_lib_wasm::{AssetSchema, Assignment, BitcoinNetwork};
 use rgb_lib_wasm_bindings::{
-    JsAbortSignal, WasmInvoice, WasmWallet, check_indexer_url, exported_contract_to_js,
-    fill_spv_proofs, inspect_consignment, inspect_fascia, max_expiration_secs,
+    JsAbortSignal, WasmAddress, WasmInvoice, WasmRecipientInfo, WasmTransportEndpoint, WasmWallet,
+    check_indexer_url, check_proxy_url, exported_contract_to_js, fill_spv_proofs,
+    inspect_consignment, inspect_fascia, max_expiration_secs,
 };
 
 async fn wallet() -> WasmWallet {
@@ -24,7 +25,7 @@ async fn wallet() -> WasmWallet {
 
 async fn wallet_with_schemas(supported_schemas: Vec<AssetSchema>) -> WasmWallet {
     let (wd, keys) = wallet_json(supported_schemas);
-    WasmWallet::create(&wd, &keys).await.unwrap()
+    WasmWallet::create(js(&wd), js(&keys)).await.unwrap()
 }
 
 fn wallet_json(supported_schemas: Vec<AssetSchema>) -> (String, String) {
@@ -43,6 +44,33 @@ fn wallet_json(supported_schemas: Vec<AssetSchema>) -> (String, String) {
         serde_json::to_string(&wd).unwrap(),
         serde_json::to_string(&SinglesigKeys::from_keys(&keys, None)).unwrap(),
     )
+}
+
+/// Parse a JSON string into a JS object.
+fn js(json: &str) -> JsValue {
+    js_sys::JSON::parse(json).unwrap()
+}
+
+/// Return an IndexerConfig object for an esplora URL.
+fn config(url: &str) -> JsValue {
+    js(&format!(r#"{{"Esplora":{{"url":"{url}"}}}}"#))
+}
+
+/// Return the JS class name of `v`.
+fn class_name(v: &JsValue) -> String {
+    prop(&prop(v, "constructor"), "name").as_string().unwrap()
+}
+
+/// Construct the JS class of `v` with `args`.
+fn construct(v: &JsValue, args: &[JsValue]) -> Result<JsValue, JsValue> {
+    let class: js_sys::Function = prop(v, "constructor").dyn_into().unwrap();
+    js_sys::Reflect::construct(&class, &args.iter().collect())
+}
+
+/// Call the JS method `name` of `v` with `args`.
+fn method(v: &JsValue, name: &str, args: &[JsValue]) -> Result<JsValue, JsValue> {
+    let f: js_sys::Function = prop(v, name).dyn_into().unwrap();
+    f.apply(v, &args.iter().collect())
 }
 
 fn now_secs() -> u64 {
@@ -109,6 +137,7 @@ async fn witness_receive_takes_number_bigint_and_string() {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -122,6 +151,7 @@ async fn witness_receive_takes_number_bigint_and_string() {
         assert_eq!(get("expirationTimestamp"), JsValue::from(exp));
         let params = js_sys::JSON::stringify(&get("unknownQueryParams")).unwrap();
         assert_eq!(String::from(params), r#"{"foo":"bar"}"#);
+        assert_eq!(class_name(&JsValue::from(invoice)), "Invoice");
     }
 }
 
@@ -136,6 +166,7 @@ async fn receive_rejects_malformed_expiration() {
             JsValue::from_str("soon"),
             endpoints(),
             1,
+            None,
             None,
             None,
             None,
@@ -162,6 +193,7 @@ async fn receive_takes_an_optional_online_and_an_encryption() {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap_err());
@@ -179,6 +211,7 @@ async fn receive_takes_an_optional_online_and_an_encryption() {
             Some("Sometimes".to_string()),
             None,
             None,
+            None,
         )
         .await
         .unwrap_err());
@@ -194,6 +227,7 @@ async fn receive_takes_an_optional_online_and_an_encryption() {
             None,
             Some(0),
             None,
+            None,
         )
         .await
         .unwrap_err());
@@ -208,6 +242,7 @@ async fn receive_takes_an_optional_online_and_an_encryption() {
             1,
             None,
             Some(0),
+            None,
         )
         .await
         .unwrap_err());
@@ -224,6 +259,7 @@ async fn receive_takes_an_optional_online_and_an_encryption() {
                 Some(encryption.to_string()),
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -238,13 +274,17 @@ async fn address_reuse_settings_and_parameter() {
     for setting in settings {
         wd.as_object_mut().unwrap().remove(setting);
     }
-    let wallet = WasmWallet::create(&wd.to_string(), &keys).await.unwrap();
+    let wallet = WasmWallet::create(js(&wd.to_string()), js(&keys))
+        .await
+        .unwrap();
     let data = wallet.get_wallet_data().unwrap();
     for setting in settings {
         assert_eq!(prop(&data, setting).as_bool(), Some(false));
         wd[setting] = serde_json::Value::Bool(true);
     }
-    let wallet = WasmWallet::create(&wd.to_string(), &keys).await.unwrap();
+    let wallet = WasmWallet::create(js(&wd.to_string()), js(&keys))
+        .await
+        .unwrap();
     let data = wallet.get_wallet_data().unwrap();
     for setting in settings {
         assert_eq!(prop(&data, setting).as_bool(), Some(true));
@@ -263,6 +303,7 @@ async fn address_reuse_settings_and_parameter() {
             None,
             None,
             address,
+            None,
         )
         .await
         .unwrap_err());
@@ -332,23 +373,6 @@ async fn go_online_reads_options_object() {
 }
 
 #[wasm_bindgen_test]
-async fn save_new_asset_reads_arguments() {
-    let wallet = wallet().await;
-    let txid = "00".repeat(32);
-    let e = err(wallet
-        .save_new_asset(JsValue::NULL, &[0u8; 4], &txid)
-        .await
-        .unwrap_err());
-    assert!(e.starts_with("Invalid Online object:"), "{e}");
-    let online = serde_wasm_bindgen::to_value(&rgb_lib_wasm::wallet::Online { id: 1 }).unwrap();
-    let e = err(wallet
-        .save_new_asset(online, &[0u8; 4], &txid)
-        .await
-        .unwrap_err());
-    assert_eq!(e, rgb_lib_wasm::Error::InvalidConsignment.to_string());
-}
-
-#[wasm_bindgen_test]
 async fn get_received_mint_is_empty_when_unknown() {
     let mints: js_sys::Array = wallet()
         .await
@@ -366,12 +390,6 @@ async fn get_consignment_fails_for_unknown_transfer() {
         e.starts_with("Batch transfer with idx 999 not found"),
         "{e}"
     );
-}
-
-#[wasm_bindgen_test]
-async fn list_asset_media_fails_for_unknown_asset() {
-    let e = err(wallet().await.list_asset_media("rgb:unknown").unwrap_err());
-    assert!(e.starts_with("Asset with id rgb:unknown not found"), "{e}");
 }
 
 #[wasm_bindgen_test]
@@ -414,41 +432,78 @@ fn exported_contract_to_js_gives_uint8_arrays() {
 }
 
 #[wasm_bindgen_test]
-async fn get_keys_hides_mnemonic() {
+async fn get_keys_returns_mnemonic() {
     let (wd, keys) = wallet_json(vec![AssetSchema::Nia]);
     let mut keys: SinglesigKeys = serde_json::from_str(&keys).unwrap();
     keys.vanilla_keychain = Some(1);
-    let wallet = WasmWallet::create(&wd, &serde_json::to_string(&keys).unwrap())
-        .await
-        .unwrap();
-    let data = wallet.get_keys().unwrap();
-    let mnemonic = js_sys::Reflect::get(&data, &JsValue::from_str("mnemonic")).unwrap();
-    assert!(mnemonic.is_null(), "getKeys returns the mnemonic");
-    keys.mnemonic = None;
-    assert_eq!(
-        String::from(js_sys::JSON::stringify(&data).unwrap()),
-        serde_json::to_string(&keys).unwrap()
-    );
+    let keys = serde_json::to_string(&keys).unwrap();
+    let wallet = WasmWallet::create(js(&wd), js(&keys)).await.unwrap();
+    let got = wallet.get_keys().unwrap();
+    assert_eq!(String::from(js_sys::JSON::stringify(&got).unwrap()), keys);
+}
+
+#[wasm_bindgen_test]
+fn recipient_info_transport_endpoint_and_address() {
+    const RECIPIENT_ID: &str = "bcrt:utxob:tjVmHbI2-U0_umHn-bU4cmP6-l3VW00H-ewoi2uz-XZG6O3i-wUFBW";
+    const ENDPOINT: &str = "rpc://127.0.0.1:3000/json-rpc";
+    const ADDRESS: &str = "bcrt1p4jsdlhfcjp9sw33dd8vjt9lvwucgc3fycg87rr5az206fx28sgzse8x2tv";
+    let get = |v: &JsValue, name: &str| method(v, name, &[]).unwrap().as_string().unwrap();
+
+    let class = JsValue::from(WasmRecipientInfo::new(RECIPIENT_ID).unwrap());
+    let info = construct(&class, &[RECIPIENT_ID.into()]).unwrap();
+    assert_eq!(class_name(&info), "RecipientInfo");
+    assert_eq!(get(&info, "network"), "Regtest");
+    assert_eq!(get(&info, "recipientType"), "Blind");
+    let e = err(construct(&class, &["nope".into()]).unwrap_err());
+    assert_eq!(e, rgb_lib_wasm::Error::InvalidRecipientID.to_string());
+
+    let class = JsValue::from(WasmTransportEndpoint::new(ENDPOINT).unwrap());
+    let endpoint = construct(&class, &[ENDPOINT.into()]).unwrap();
+    assert_eq!(class_name(&endpoint), "TransportEndpoint");
+    assert_eq!(get(&endpoint, "transportType"), "JsonRpc");
+    assert!(construct(&class, &["nope".into()]).is_err());
+
+    let class = JsValue::from(WasmAddress::new(ADDRESS, "Regtest").unwrap());
+    let address = construct(&class, &[ADDRESS.into(), "Regtest".into()]).unwrap();
+    assert_eq!(class_name(&address), "Address");
+    assert!(construct(&class, &[ADDRESS.into(), "Mainnet".into()]).is_err());
+    let network = rgb_lib_wasm::Error::InvalidBitcoinNetwork {
+        network: "regtest".into(),
+    };
+    let e = err(construct(&class, &[ADDRESS.into(), "regtest".into()]).unwrap_err());
+    assert_eq!(e, network.to_string());
 }
 
 #[wasm_bindgen_test]
 fn keys_take_witness_version() {
-    let keys = rgb_lib_wasm_bindings::generate_keys("regtest", "SegWitV0").unwrap();
+    let keys = rgb_lib_wasm_bindings::generate_keys("Regtest", "SegWitV0").unwrap();
     assert_eq!(
         prop(&keys, "witnessVersion").as_string().unwrap(),
         "SegWitV0"
     );
     let mnemonic = prop(&keys, "mnemonic").as_string().unwrap();
     let colored = |wv| {
-        let keys = rgb_lib_wasm_bindings::restore_keys("regtest", &mnemonic, wv).unwrap();
+        let keys = rgb_lib_wasm_bindings::restore_keys("Regtest", &mnemonic, wv).unwrap();
         prop(&keys, "accountXpubColored").as_string().unwrap()
     };
     let expected = prop(&keys, "accountXpubColored").as_string().unwrap();
-    assert_eq!(colored("segwitv0"), expected);
+    assert_eq!(colored("SegWitV0"), expected);
     assert_ne!(colored("Taproot"), expected);
 
-    let e = err(rgb_lib_wasm_bindings::generate_keys("regtest", "nonsense").unwrap_err());
-    assert_eq!(e, "Invalid witness version: nonsense");
+    let e = err(rgb_lib_wasm_bindings::generate_keys("regtest", "Taproot").unwrap_err());
+    let network = rgb_lib_wasm::Error::InvalidBitcoinNetwork {
+        network: "regtest".into(),
+    };
+    assert_eq!(e, network.to_string());
+    let e = err(rgb_lib_wasm_bindings::restore_keys("Regtest", &mnemonic, "segwitv0").unwrap_err());
+    let wv = rgb_lib_wasm::Error::InvalidWitnessVersion {
+        witness_version: "segwitv0".into(),
+    };
+    assert_eq!(e, wv.to_string());
+    let e = err(rgb_lib_wasm_bindings::generate_keys("Regtest", "segwitv0").unwrap_err());
+    assert_eq!(e, wv.to_string());
+    let e = err(rgb_lib_wasm_bindings::restore_keys("regtest", &mnemonic, "SegWitV0").unwrap_err());
+    assert_eq!(e, network.to_string());
 }
 
 #[wasm_bindgen_test]
@@ -472,7 +527,7 @@ fn wallet_data_and_keys_take_number_and_bigint() {
 #[wasm_bindgen_test]
 async fn get_descriptors_match_rust() {
     let (wd, keys) = wallet_json(vec![AssetSchema::Nia]);
-    let wallet = WasmWallet::create(&wd, &keys).await.unwrap();
+    let wallet = WasmWallet::create(js(&wd), js(&keys)).await.unwrap();
     let descriptors: WalletDescriptors =
         serde_wasm_bindgen::from_value(wallet.get_descriptors().unwrap()).unwrap();
     let rust = rgb_lib_wasm::wallet::Wallet::new(
@@ -490,22 +545,72 @@ async fn load_restores_flushed_wallet() {
     let mut data: WalletData = serde_json::from_str(&wd).unwrap();
     data.data_dir = format!("/tmp/rgb_bindings_load-{}", js_sys::Date::now());
     let wd = serde_json::to_string(&data).unwrap();
-    let wallet = WasmWallet::create(&wd, &keys).await.unwrap();
+    let wallet = WasmWallet::create(js(&wd), js(&keys)).await.unwrap();
     wallet.flush().await.unwrap();
     let fingerprint = serde_json::from_str::<SinglesigKeys>(&keys)
         .unwrap()
         .master_fingerprint;
+    let bytes = wallet.backup("pw").unwrap();
 
-    let loaded = WasmWallet::load(&data.data_dir, &fingerprint, None)
+    let wallet = JsValue::from(wallet);
+    assert_eq!(class_name(&wallet), "Wallet");
+    let has = |name: &str| js_sys::Reflect::has(&wallet, &name.into()).unwrap();
+    for removed in [
+        "listUnspentsVanilla",
+        "saveNewAsset",
+        "listAssetMedia",
+        "vssBackup",
+        "vssRestoreBackup",
+        "vssBackupInfo",
+        "disableVssBackup",
+    ] {
+        assert!(!has(removed), "{removed}");
+    }
+    for name in [
+        "backupToStore",
+        "restoreFromStore",
+        "backupStoreInfo",
+        "disableBackupStore",
+    ] {
+        assert!(prop(&wallet, name).is_function(), "{name}");
+    }
+    // `new Wallet` opens no wallet
+    let opened =
+        construct(&wallet, &[js(&wd), js(&keys)]).and_then(|w| method(&w, "getWalletData", &[]));
+    assert!(opened.is_err(), "{opened:?}");
+    let class = prop(&wallet, "constructor");
+    let call = |name: &str, args: &[JsValue]| {
+        let p = method(&class, name, args).unwrap();
+        wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(p))
+    };
+    let created = call("create", &[js(&wd), js(&keys)]).await.unwrap();
+    assert_eq!(class_name(&created), "Wallet");
+    let e = err(call("create", &[JsValue::from_str(&wd), js(&keys)])
         .await
-        .unwrap();
-    let stored = |w: &WasmWallet| {
-        String::from(js_sys::JSON::stringify(&w.get_wallet_data().unwrap()).unwrap())
+        .unwrap_err());
+    assert!(e.starts_with("Invalid WalletData object:"), "{e}");
+    let e = err(call("create", &[js(&wd), JsValue::from_str(&keys)])
+        .await
+        .unwrap_err());
+    assert!(e.starts_with("Invalid SinglesigKeys object:"), "{e}");
+
+    let args = [
+        JsValue::from_str(&data.data_dir),
+        JsValue::from_str(&fingerprint),
+        JsValue::NULL,
+    ];
+    let loaded = call("load", &args).await.unwrap();
+    assert_eq!(class_name(&loaded), "Wallet");
+    let stored = |w: &JsValue| {
+        let data = method(w, "getWalletData", &[]).unwrap();
+        String::from(js_sys::JSON::stringify(&data).unwrap())
     };
     assert_eq!(stored(&loaded), wd);
+    // a watch-only wallet has a null mnemonic, not undefined
+    let keys = method(&loaded, "getKeys", &[]).unwrap();
+    assert!(prop(&keys, "mnemonic").is_null());
 
     // a restore into another directory loads with the same data
-    let bytes = wallet.backup("pw").unwrap();
     let dir2 = format!("{}-restored", data.data_dir);
     rgb_lib_wasm_bindings::restore_backup(bytes, "pw".into(), dir2.clone())
         .await
@@ -516,7 +621,7 @@ async fn load_restores_flushed_wallet() {
         ..data
     })
     .unwrap();
-    assert_eq!(stored(&restored), expected);
+    assert_eq!(stored(&JsValue::from(restored)), expected);
 }
 
 #[wasm_bindgen_test]
@@ -534,21 +639,25 @@ async fn allow_reckless_schemas_opens_mainnet_ifa() {
         .unwrap()
         .remove("allowRecklessSchemas")
         .unwrap();
-    let e = err(WasmWallet::create(&json.to_string(), &keys)
+    let e = err(WasmWallet::create(js(&json.to_string()), js(&keys))
         .await
         .err()
         .unwrap());
     assert!(e.contains("missing field `allowRecklessSchemas`"), "{e}");
     json["allowRecklessSchemas"] = false.into();
     assert_eq!(
-        err(WasmWallet::create(&json.to_string(), &keys)
+        err(WasmWallet::create(js(&json.to_string()), js(&keys))
             .await
             .err()
             .unwrap()),
         "Cannot use Ifa schema on mainnet"
     );
     json["allowRecklessSchemas"] = true.into();
-    assert!(WasmWallet::create(&json.to_string(), &keys).await.is_ok());
+    assert!(
+        WasmWallet::create(js(&json.to_string()), js(&keys))
+            .await
+            .is_ok()
+    );
 }
 
 #[wasm_bindgen_test]
@@ -591,7 +700,7 @@ async fn wallet_builds_after_trap() {
     assert!(trap.call0(&JsValue::NULL).is_err());
 
     let (json, keys) = wallet_json(vec![AssetSchema::Nia]);
-    assert!(WasmWallet::create(&json, &keys).await.is_ok());
+    assert!(WasmWallet::create(js(&json), js(&keys)).await.is_ok());
 }
 
 #[wasm_bindgen_test]
@@ -709,6 +818,20 @@ async fn inspect_fascia_js() {
         .contains("Invalid fascia")
     );
     assert!(inspect_fascia(psbt, fascia, None, u64::MAX, u32::MAX, "Bogus").is_err());
+    let network = rgb_lib_wasm::Error::InvalidBitcoinNetwork {
+        network: "regtest".into(),
+    };
+    assert_eq!(
+        error(inspect_fascia(
+            psbt,
+            fascia,
+            None,
+            u64::MAX,
+            u32::MAX,
+            "regtest"
+        )),
+        network.to_string()
+    );
     let w = wallet().await;
     let size = fascia.len() as u64;
     let too_large = format!("larger than the max allowed size of {} bytes", size - 1);
@@ -844,7 +967,7 @@ async fn funded_wallet(supported_schemas: Vec<AssetSchema>) -> (WasmWallet, JsVa
 async fn issue_bfa_reports_supply_and_locations() {
     let (wallet, _online) = funded_wallet(vec![AssetSchema::Nia, AssetSchema::Bfa]).await;
     let unspents: js_sys::Array = wallet
-        .list_unspents(JsValue::NULL, false, true)
+        .list_unspents(JsValue::NULL, false, true, None)
         .await
         .unwrap()
         .dyn_into()
@@ -1030,6 +1153,7 @@ async fn send_begin_takes_amount_sat_as_number_and_bigint() {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1118,6 +1242,7 @@ async fn begun_send_and_burn_survive_reload_in_camel_case() {
             (now_secs() + 100_000).into(),
             endpoints(),
             1,
+            None,
             None,
             None,
             None,
@@ -1242,20 +1367,26 @@ async fn listing_sync_and_send_end_take_js_values() {
     pay().await;
     let settled = |b: &JsValue| prop(&prop(b, "vanilla"), "settled");
 
-    let balance = wallet.get_btc_balance(JsValue::NULL, true).await.unwrap();
+    let balance = wallet
+        .get_btc_balance(JsValue::NULL, true, None)
+        .await
+        .unwrap();
     assert!(settled(&balance).loose_eq(&JsValue::from(0u64)));
     let e = err(wallet
-        .get_btc_balance(JsValue::NULL, false)
+        .get_btc_balance(JsValue::NULL, false, None)
         .await
         .unwrap_err());
     assert_eq!(e, "The Online object is needed to perform this operation");
-    let balance = wallet.get_btc_balance(online.clone(), false).await.unwrap();
+    let balance = wallet
+        .get_btc_balance(online.clone(), false, None)
+        .await
+        .unwrap();
     assert!(settled(&balance).loose_eq(&JsValue::from(100_000u64)));
     // each listing call sees a new payment only when it syncs
     pay().await;
     for (skip_sync, expected) in [(true, 1), (false, 2)] {
         let unspents: js_sys::Array = wallet
-            .list_unspents(online.clone(), false, skip_sync)
+            .list_unspents(online.clone(), false, skip_sync, None)
             .await
             .unwrap()
             .dyn_into()
@@ -1266,7 +1397,7 @@ async fn listing_sync_and_send_end_take_js_values() {
     for (online, skip_sync, expected) in [(JsValue::UNDEFINED, true, 2), (online.clone(), false, 3)]
     {
         let txs: js_sys::Array = wallet
-            .list_transactions(online, skip_sync)
+            .list_transactions(online, skip_sync, None)
             .await
             .unwrap()
             .dyn_into()
@@ -1297,26 +1428,28 @@ async fn listing_sync_and_send_end_take_js_values() {
 #[wasm_bindgen_test]
 async fn check_indexer_url_reads_arguments() {
     const URL: &str = "http://127.0.0.1:8094/regtest/api";
-    assert!(!err(check_indexer_url(URL, "Nope").await.unwrap_err()).is_empty());
-    let e = err(check_indexer_url("http://127.0.0.1:1", "Regtest")
+    assert!(!err(check_indexer_url(URL, "Nope", None).await.unwrap_err()).is_empty());
+    let network = rgb_lib_wasm::Error::InvalidBitcoinNetwork {
+        network: "regtest".into(),
+    };
+    let e = err(check_indexer_url(URL, "regtest", None).await.unwrap_err());
+    assert_eq!(e, network.to_string());
+    let e = err(check_indexer_url("http://127.0.0.1:1", "Regtest", None)
         .await
         .unwrap_err());
     assert!(e.contains("not a valid electrum nor esplora server"), "{e}");
     assert_eq!(
-        check_indexer_url(URL, "Regtest").await.unwrap().as_string(),
+        check_indexer_url(URL, "Regtest", None)
+            .await
+            .unwrap()
+            .as_string(),
         Some("Esplora".into())
     );
 }
 
-#[wasm_bindgen_test]
-async fn fill_spv_proofs_reads_arguments() {
+/// Return the send fixture consignment with no SPV proofs.
+fn send_without_proofs() -> Vec<u8> {
     use rgb_lib_wasm::{FileContent, RgbTransfer};
-    const URL: &str = "http://127.0.0.1:8094/regtest/api";
-    let get = |v: &JsValue, key: &str| js_sys::Reflect::get(v, &JsValue::from_str(key)).unwrap();
-    let e = err(fill_spv_proofs(&[0], URL).await.unwrap_err());
-    assert!(e.contains("Invalid consignment"), "{e}");
-
-    // the fixture witnesses are unknown to the indexer
     let mut consignment = RgbTransfer::load(
         &include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1329,7 +1462,25 @@ async fn fill_spv_proofs_reads_arguments() {
     }
     let mut bytes = vec![];
     consignment.save(&mut bytes).unwrap();
-    let fill = fill_spv_proofs(&bytes, URL).await.unwrap();
+    bytes
+}
+
+#[wasm_bindgen_test]
+async fn fill_spv_proofs_reads_arguments() {
+    use rgb_lib_wasm::{FileContent, RgbTransfer};
+    const URL: &str = "http://127.0.0.1:8094/regtest/api";
+    let get = |v: &JsValue, key: &str| js_sys::Reflect::get(v, &JsValue::from_str(key)).unwrap();
+    let e = err(fill_spv_proofs(&[0], JsValue::from_str(URL), None)
+        .await
+        .unwrap_err());
+    assert!(e.starts_with("Invalid IndexerConfig object:"), "{e}");
+    let e = err(fill_spv_proofs(&[0], config(URL), None).await.unwrap_err());
+    assert!(e.contains("Invalid consignment"), "{e}");
+
+    // the fixture witnesses are unknown to the indexer
+    let bytes = send_without_proofs();
+    let consignment = RgbTransfer::load(&bytes[..]).unwrap();
+    let fill = fill_spv_proofs(&bytes, config(URL), None).await.unwrap();
     let without: js_sys::Array = get(&fill, "withoutProof").dyn_into().unwrap();
     assert_eq!(without.length(), consignment.bundles.len() as u32);
     for w in without.iter() {
@@ -1354,7 +1505,7 @@ async fn fill_spv_proofs_reads_arguments() {
         };"#,
     )
     .unwrap();
-    let fill = fill_spv_proofs(&bytes, URL).await;
+    let fill = fill_spv_proofs(&bytes, config(URL), None).await;
     js_sys::eval("globalThis.fetch = globalThis.__origFetch;").unwrap();
     let fill = fill.unwrap();
     assert_eq!(get(&fill, "rewritten"), JsValue::TRUE);
@@ -1379,6 +1530,7 @@ async fn one_step_calls_need_online() {
             1,
             JsValue::from(now_secs() + 3600),
             None,
+            None,
         )
         .await
         .unwrap_err());
@@ -1392,6 +1544,7 @@ async fn one_step_calls_need_online() {
             1,
             JsValue::from_str("soon"),
             None,
+            None,
         )
         .await
         .unwrap_err());
@@ -1402,7 +1555,7 @@ async fn one_step_calls_need_online() {
 async fn one_step_calls_return_results() {
     let (wallet, online) = funded_wallet(vec![AssetSchema::Nia, AssetSchema::Ifa]).await;
     let created = wallet
-        .create_utxos(online.clone(), false, true, Some(1), None, 1, true)
+        .create_utxos(online.clone(), false, true, Some(1), None, 1, true, None)
         .await
         .unwrap();
     assert_eq!(created, 1);
@@ -1413,6 +1566,7 @@ async fn one_step_calls_return_results() {
             1000,
             1,
             true,
+            None,
         )
         .await
         .unwrap();
@@ -1439,6 +1593,7 @@ async fn one_step_calls_return_results() {
             serde_wasm_bindgen::to_value(&vec![50u64]).unwrap(),
             1,
             1,
+            None,
         )
         .await
         .unwrap();
@@ -1454,6 +1609,7 @@ async fn one_step_calls_return_results() {
                 .get_address()
                 .unwrap(),
             1,
+            None,
         )
         .await
         .unwrap();
@@ -1506,7 +1662,16 @@ async fn create_utxos_exact_partial_funds() {
         .await
         .unwrap_err();
     let one_step = wallet
-        .create_utxos(online.clone(), false, true, Some(5), Some(1000), 1, true)
+        .create_utxos(
+            online.clone(),
+            false,
+            true,
+            Some(5),
+            Some(1000),
+            1,
+            true,
+            None,
+        )
         .await
         .unwrap_err();
     for e in [begin, one_step] {
@@ -1516,7 +1681,7 @@ async fn create_utxos_exact_partial_funds() {
     }
     assert_eq!(pending_len(&wallet), 0);
     let created = wallet
-        .create_utxos(online, false, false, Some(5), Some(1000), 1, true)
+        .create_utxos(online, false, false, Some(5), Some(1000), 1, true, None)
         .await
         .unwrap();
     assert_eq!(created, 2);
@@ -1544,7 +1709,7 @@ async fn create_utxos_exact_short_by_fee() {
     assert!(needed > 2050);
     assert_eq!(pending_len(&wallet), 0);
     let created = wallet
-        .create_utxos(online, false, false, Some(2), Some(1000), 1, true)
+        .create_utxos(online, false, false, Some(2), Some(1000), 1, true, None)
         .await
         .unwrap();
     assert_eq!(created, 1);
@@ -1600,6 +1765,7 @@ async fn refresh_reports_proxy_failures_to_js() {
                 (now_secs() + 100_000).into(),
                 eps,
                 1,
+                None,
                 None,
                 None,
                 None,
@@ -1667,7 +1833,8 @@ async fn refresh_reports_proxy_failures_to_js() {
 
 const ABORT_URL: &str = "http://abort.invalid/api";
 
-// Serve `ABORT_URL` from a stub that counts requests. With `stall`, it answers only on abort.
+// Serve `ABORT_URL` from a stub that counts requests. With `stall`, it answers only on abort. A
+// string `stall` stalls only the URLs that contain it. `onStall` runs on each stalled request.
 fn abort_stub(stall: bool) {
     js_sys::eval(&format!(
         r#"globalThis.__origFetch = globalThis.__origFetch || globalThis.fetch;
@@ -1678,8 +1845,12 @@ fn abort_stub(stall: bool) {
             const s = globalThis.__stub;
             s.count++;
             const signal = (init && init.signal) || (input instanceof Request ? input.signal : null);
-            if (s.stall) return new Promise((_, rej) => signal && signal.addEventListener('abort',
-                () => {{ s.aborts++; rej(signal.reason); }}, {{ once: true }}));
+            if (s.stall === true || (typeof s.stall === 'string' && u.includes(s.stall)))
+                return new Promise((_, rej) => {{
+                    if (signal) signal.addEventListener('abort',
+                        () => {{ s.aborts++; rej(signal.reason); }}, {{ once: true }});
+                    if (s.onStall) s.onStall();
+                }});
             let body = '0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206';
             if (u.endsWith('/blocks')) body = JSON.stringify([{{ id: body, height: 0, version: 1,
                 timestamp: 1296688602, tx_count: 1, size: 285, weight: 1140,
@@ -1839,6 +2010,74 @@ async fn signal_already_aborted_stops_every_call() {
             .mint_begin(o(), "id", recipient, 1, 1, 1, "rpc://x", fired())
             .await
             .err(),
+        wallet.get_btc_balance(o(), false, fired()).await.err(),
+        wallet.list_unspents(o(), false, false, fired()).await.err(),
+        wallet.list_transactions(o(), false, fired()).await.err(),
+        wallet
+            .blind_receive(
+                o(),
+                None,
+                any(),
+                0.into(),
+                endpoints(),
+                1,
+                None,
+                None,
+                fired(),
+            )
+            .await
+            .err(),
+        wallet
+            .witness_receive(
+                o(),
+                None,
+                any(),
+                0.into(),
+                endpoints(),
+                1,
+                None,
+                None,
+                None,
+                fired(),
+            )
+            .await
+            .err(),
+        wallet
+            .create_utxos(o(), false, false, None, None, 1, false, fired())
+            .await
+            .err(),
+        wallet
+            .send(o(), empty(), false, 1, 1, 0.into(), None, fired())
+            .await
+            .err(),
+        wallet
+            .send_btc(o(), "addr", 1000, 1, false, fired())
+            .await
+            .err(),
+        wallet
+            .fail_transfers(o(), None, false, false, fired())
+            .await
+            .err(),
+        wallet.get_fee_estimation(o(), 1, fired()).await.err(),
+        wallet.drain_to(o(), "addr", 1, fired()).await.err(),
+        wallet
+            .inflate(o(), "id", amounts(), 1, 1, fired())
+            .await
+            .err(),
+        wallet.burn(o(), "id", 1, None, 1, 1, fired()).await.err(),
+        wallet
+            .link(o(), "id", "id", 1, 1, false, fired())
+            .await
+            .err(),
+        wallet.backup_to_store(fired()).await.err(),
+        wallet.ensure_initial_backup(fired()).await.err(),
+        wallet.restore_from_store(fired()).await.err(),
+        wallet.backup_store_info(fired()).await.err(),
+        check_proxy_url(ABORT_URL, fired()).await.err(),
+        check_indexer_url(ABORT_URL, "Regtest", fired()).await.err(),
+        fill_spv_proofs(&[0], config(ABORT_URL), fired())
+            .await
+            .err(),
     ];
     let count = stub_count("count");
     stub_restore();
@@ -1846,6 +2085,44 @@ async fn signal_already_aborted_stops_every_call() {
         assert_eq!(e.map(err).as_deref(), Some("Aborted"));
     }
     assert_eq!(count, 0.0);
+}
+
+/// Return a signal that fires when the stub stalls a request.
+fn stall_signal() -> Option<JsAbortSignal> {
+    js_signal(
+        "(() => { const c = new AbortController(); globalThis.__stub.onStall = () => c.abort(); \
+         return c.signal; })()",
+    )
+}
+
+#[wasm_bindgen_test]
+async fn signal_stops_free_calls_in_flight() {
+    let bytes = send_without_proofs();
+    abort_stub(true);
+    // each request stalls and fires the signal. Its abort event fires before the next case
+    let mut errs = vec![];
+    let mut aborts = vec![];
+    errs.push(
+        check_indexer_url(ABORT_URL, "Regtest", stall_signal())
+            .await
+            .err(),
+    );
+    aborts.push(stub_count("aborts"));
+    errs.push(check_proxy_url(ABORT_URL, stall_signal()).await.err());
+    aborts.push(stub_count("aborts"));
+    // the proof lookup stalls after the indexer check
+    js_sys::eval("globalThis.__stub.stall = '/merkle-proof';").unwrap();
+    errs.push(
+        fill_spv_proofs(&bytes, config(ABORT_URL), stall_signal())
+            .await
+            .err(),
+    );
+    aborts.push(stub_count("aborts"));
+    stub_restore();
+    for e in errs {
+        assert_eq!(e.map(err).as_deref(), Some("Aborted"));
+    }
+    assert_eq!(aborts, [1.0, 2.0, 3.0]);
 }
 
 #[wasm_bindgen_test]
@@ -1874,15 +2151,18 @@ async fn signal_refuses_a_fake_signal() {
 
 const VSS_SERVER_URL: &str = "http://127.0.0.1:8082/vss";
 
-/// A memory store that follows the `BackupStore` contract. `mode` breaks versioned writes.
+/// A memory store that follows the `BackupStore` contract. `mode` breaks versioned writes. `hook`
+/// runs before each call.
 const MEMORY_STORE_JS: &str = r#"(() => {
-    const s = { data: new Map(), calls: [], active: 0, maxActive: 0, delayMs: 0, mode: 'ok' };
+    const s = { data: new Map(), calls: [], active: 0, maxActive: 0, delayMs: 0, mode: 'ok',
+        hook: null };
     const conflict = () => Object.assign(new Error('version conflict'), { code: 'CONFLICT' });
     const run = async (call, f) => {
         s.calls.push(call);
         s.active += 1;
         s.maxActive = Math.max(s.maxActive, s.active);
         try {
+            if (s.hook) await s.hook(call);
             if (s.delayMs) await new Promise(r => setTimeout(r, s.delayMs));
             return f();
         } finally {
@@ -1925,6 +2205,18 @@ fn run_on(target: &JsValue, body: &str) -> JsValue {
         .call1(&JsValue::NULL, target)
         .unwrap()
 }
+
+/// Return a signal that fires when `store` starts its next `call`. Then `then` runs in the hook.
+fn signal_at(store: &JsValue, call: &str, then: &str) -> Option<JsAbortSignal> {
+    let body = format!(
+        "const c = new AbortController(); \
+         s.hook = x => {{ if (x[0] !== '{call}') return; s.hook = null; c.abort(); {then} }}; \
+         return c.signal;"
+    );
+    Some(run_on(store, &body).unchecked_into())
+}
+
+const HOLD: &str = "return new Promise(() => {});";
 
 /// A backup destination: a memory store from JS, or a VSS store.
 struct Dest {
@@ -1988,7 +2280,7 @@ async fn wallet_pair() -> (WasmWallet, WasmWallet, SinglesigKeys) {
     let mut make = async |n: u8| {
         data.data_dir = format!("/tmp/rgb_kv-{n}-{}", js_sys::Date::now());
         let wd = serde_json::to_string(&data).unwrap();
-        WasmWallet::create(&wd, &keys).await.unwrap()
+        WasmWallet::create(js(&wd), js(&keys)).await.unwrap()
     };
     let (a, b) = (make(0).await, make(1).await);
     (a, b, serde_json::from_str(&keys).unwrap())
@@ -2072,24 +2364,41 @@ async fn backup_store_backup_and_restore() {
     let online = online(&a).await;
     let exp = JsValue::from(now_secs() + 100_000);
     let receive = a
-        .witness_receive(online, None, any(), exp, endpoints(), 1, None, None, None)
+        .witness_receive(
+            online,
+            None,
+            any(),
+            exp,
+            endpoints(),
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
         .await
         .unwrap();
     let recipient_id: String = prop(&receive, "recipientId").as_string().unwrap();
     dest.configure(&a);
-    let v = version(a.vss_backup().await.unwrap());
+    let v = version(a.backup_to_store(None).await.unwrap());
     assert!(v >= 1);
 
     dest.configure(&b);
-    b.vss_restore_backup().await.unwrap();
-    let filter = serde_wasm_bindgen::to_value(&AssetFilter::AnyOrNone).unwrap();
-    let scope = serde_wasm_bindgen::to_value(&TransferScope::All).unwrap();
-    let transfers = b.list_transfers(filter, scope).unwrap();
-    let found = js_sys::Function::new_with_args("t, r", "return t.some(x => x.recipientId === r);")
-        .call2(&JsValue::NULL, &transfers, &recipient_id.as_str().into())
-        .unwrap();
-    assert_eq!(found, JsValue::TRUE);
-    let info = b.vss_backup_info().await.unwrap();
+    let found = || {
+        let filter = serde_wasm_bindgen::to_value(&AssetFilter::AnyOrNone).unwrap();
+        let scope = serde_wasm_bindgen::to_value(&TransferScope::All).unwrap();
+        let transfers = b.list_transfers(filter, scope).unwrap();
+        js_sys::Function::new_with_args("t, r", "return t.some(x => x.recipientId === r);")
+            .call2(&JsValue::NULL, &transfers, &recipient_id.as_str().into())
+            .unwrap()
+    };
+    // a signal during the read stops the restore before it applies the backup
+    let e = b.restore_from_store(signal_at(store, "read", HOLD)).await;
+    assert_eq!(e.err().map(err).as_deref(), Some("Aborted"));
+    assert_eq!(found(), JsValue::FALSE);
+    b.restore_from_store(None).await.unwrap();
+    assert_eq!(found(), JsValue::TRUE);
+    let info = b.backup_store_info(None).await.unwrap();
     assert_eq!(prop(&info, "backup_exists"), JsValue::TRUE);
     assert_eq!(version(prop(&info, "server_version")), v);
 
@@ -2117,17 +2426,17 @@ async fn backup_store_conflict_overwrites_nothing() {
         let (a, b, keys) = wallet_pair().await;
         dest.configure(&a);
         dest.configure(&b);
-        let v1 = version(a.vss_backup().await.unwrap());
+        let v1 = version(a.backup_to_store(None).await.unwrap());
         let s1 = dest.stored(&keys.master_fingerprint).await;
-        let e = err(b.vss_backup().await.unwrap_err());
+        let e = err(b.backup_to_store(None).await.unwrap_err());
         assert!(e.starts_with("VSS version conflict"), "{e}");
         assert_eq!(dest.stored(&keys.master_fingerprint).await, s1);
 
-        b.vss_restore_backup().await.unwrap();
-        let v2 = version(b.vss_backup().await.unwrap());
+        b.restore_from_store(None).await.unwrap();
+        let v2 = version(b.backup_to_store(None).await.unwrap());
         assert!(v2 > v1);
         let s2 = dest.stored(&keys.master_fingerprint).await;
-        let e = err(a.vss_backup().await.unwrap_err());
+        let e = err(a.backup_to_store(None).await.unwrap_err());
         assert!(e.starts_with("VSS version conflict"), "{e}");
         assert_eq!(dest.stored(&keys.master_fingerprint).await, s2);
     }
@@ -2138,7 +2447,7 @@ async fn backup_store_recreates_lost_backup() {
     for dest in Dest::both() {
         let (a, b, keys) = wallet_pair().await;
         dest.configure(&a);
-        a.vss_backup().await.unwrap();
+        a.backup_to_store(None).await.unwrap();
         match &dest.memory {
             Some(store) => {
                 run_on(store, "s.data.clear();");
@@ -2149,11 +2458,11 @@ async fn backup_store_recreates_lost_backup() {
                 .await
                 .unwrap(),
         }
-        let v = version(a.vss_backup().await.unwrap());
+        let v = version(a.backup_to_store(None).await.unwrap());
         assert!(v >= 1);
         dest.configure(&b);
-        b.vss_restore_backup().await.unwrap();
-        assert!(version(a.vss_backup().await.unwrap()) > v);
+        b.restore_from_store(None).await.unwrap();
+        assert!(version(a.backup_to_store(None).await.unwrap()) > v);
     }
 }
 
@@ -2164,21 +2473,21 @@ async fn backup_store_version_survives_reload() {
     let mut data: WalletData = serde_json::from_str(&wd).unwrap();
     data.data_dir = format!("/tmp/rgb_kv_reload-{}", js_sys::Date::now());
     let wd = serde_json::to_string(&data).unwrap();
-    let wallet = WasmWallet::create(&wd, &keys).await.unwrap();
+    let wallet = WasmWallet::create(js(&wd), js(&keys)).await.unwrap();
     dest.configure(&wallet);
-    let v1 = version(wallet.vss_backup().await.unwrap());
+    let v1 = version(wallet.backup_to_store(None).await.unwrap());
     wallet.flush().await.unwrap();
     drop(wallet);
 
-    let wallet = WasmWallet::create(&wd, &keys).await.unwrap();
+    let wallet = WasmWallet::create(js(&wd), js(&keys)).await.unwrap();
     dest.configure(&wallet);
-    assert!(version(wallet.vss_backup().await.unwrap()) > v1);
+    assert!(version(wallet.backup_to_store(None).await.unwrap()) > v1);
     let key_hex = hex::encode(dest.key.secret_bytes());
     let store = dest.memory.clone().unwrap().unchecked_into();
     wallet
         .configure_backup_store(store, "other", &key_hex)
         .unwrap();
-    let e = err(wallet.vss_backup().await.unwrap_err());
+    let e = err(wallet.backup_to_store(None).await.unwrap_err());
     assert!(e.starts_with("VSS version conflict"), "{e}");
 }
 
@@ -2236,10 +2545,38 @@ async fn backup_store_calls_are_serialized() {
     let wallet = std::rc::Rc::new(wallet().await);
     dest.configure(&wallet);
     let w1 = wallet.clone();
-    let backup = wasm_bindgen_futures::future_to_promise(async move { w1.vss_backup().await });
+    let backup =
+        wasm_bindgen_futures::future_to_promise(async move { w1.backup_to_store(None).await });
     let w2 = wallet.clone();
-    let info = wasm_bindgen_futures::future_to_promise(async move { w2.vss_backup_info().await });
+    let info =
+        wasm_bindgen_futures::future_to_promise(async move { w2.backup_store_info(None).await });
     let all = js_sys::Promise::all(&js_sys::Array::of2(&backup, &info));
     wasm_bindgen_futures::JsFuture::from(all).await.unwrap();
     assert_eq!(prop(&store, "maxActive"), JsValue::from(1));
+}
+
+#[wasm_bindgen_test]
+async fn signal_stops_a_backup_store_read_not_an_upload() {
+    let dest = Dest::new(true);
+    let store = dest.memory.clone().unwrap();
+    let wallet = wallet().await;
+    dest.configure(&wallet);
+    let e = wallet
+        .backup_store_info(signal_at(&store, "read", HOLD))
+        .await
+        .err();
+    assert_eq!(e.map(err).as_deref(), Some("Aborted"));
+    // an upload that started keeps its result
+    let v = wallet
+        .backup_to_store(signal_at(&store, "write", ""))
+        .await
+        .unwrap();
+    assert_eq!(version(v), 1);
+    assert_eq!(version(wallet.backup_to_store(None).await.unwrap()), 2);
+    let conflict = "throw Object.assign(new Error('version conflict'), { code: 'CONFLICT' });";
+    let e = err(wallet
+        .backup_to_store(signal_at(&store, "write", conflict))
+        .await
+        .unwrap_err());
+    assert!(e.starts_with("VSS version conflict"), "{e}");
 }

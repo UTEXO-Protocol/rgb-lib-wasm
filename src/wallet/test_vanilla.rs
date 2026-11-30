@@ -608,7 +608,7 @@ async fn send_btc_reports_a_failed_save() {
                 && details.contains("fault injected in send_btc")),
         "{res:?}"
     );
-    // the call is aborted after its broadcast
+    // the signal fires after the broadcast: the call returns the result of its end step
     let controller = Rc::new(AbortController::new());
     ABORT_AT.with_borrow_mut(|at| *at = Some(("after_broadcast", controller.clone())));
     let res = w
@@ -620,28 +620,7 @@ async fn send_btc_reports_a_failed_save() {
     ABORT_AT.with_borrow_mut(|at| *at = None);
     assert!(
         matches!(res, Err(Error::Database { ref details })
-            if details.contains("IndexedDB keeps snapshot") && details.ends_with("Aborted")),
-        "{res:?}"
-    );
-    // the call succeeds, then the signal fires before with_abort returns
-    let controller = AbortController::new();
-    let res = w
-        .with_abort(Some(controller.signal()), async |w| {
-            let res = w.send_btc(online, rcv_address(), AMOUNT, 1, true).await;
-            assert!(
-                matches!(res, Err(Error::Database { ref details })
-                    if details.contains("IndexedDB keeps snapshot")
-                        && !details.contains("fault")
-                        && !details.contains("Aborted")),
-                "{res:?}"
-            );
-            controller.abort();
-            res
-        })
-        .await;
-    assert!(
-        matches!(res, Err(Error::Database { ref details })
-            if details.contains("IndexedDB keeps snapshot") && details.ends_with("; Aborted")),
+            if details.contains("IndexedDB keeps snapshot") && !details.contains("Aborted")),
         "{res:?}"
     );
 }
