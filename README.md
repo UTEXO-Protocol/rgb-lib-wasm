@@ -63,7 +63,7 @@ All pages share `examples/lib/shared.js` (WASM init, helpers, regtest utilities)
 import init, {
   generateKeys, restoreKeys, checkProxyUrl, checkIndexerUrl, maxExpirationSecs,
   validateConsignmentOffchain, inspectConsignment, inspectFascia, fillSpvProofs,
-  WasmWallet, WasmInvoice,
+  Wallet, Invoice, RecipientInfo, TransportEndpoint, Address,
 } from './pkg/rgb_lib_wasm.js';
 
 await init();
@@ -101,7 +101,7 @@ const walletKeys = {
 };
 
 // create() opens the wallet stored under <dataDir>/<masterFingerprint>, or creates one
-const wallet = await WasmWallet.create(JSON.stringify(walletData), JSON.stringify(walletKeys));
+const wallet = await Wallet.create(walletData, walletKeys);
 
 // Await durable IndexedDB commit before persisting dependent application state.
 await wallet.flush();
@@ -117,11 +117,11 @@ The field is optional and defaults to `false`. Other networks allow every schema
 - `addressReuseColoredAuto: true`: the UTXOs of `createUtxos` and the change of RGB operations go to the first colored address. The wallet registers them before broadcast, so they are usable at once.
 - Both fields are optional and default to `false`. Reuse links the wallet's payments on-chain.
 - They are fixed when the wallet is created. A snapshot or backup with another value fails with the Rust error `WalletSettingMismatch`.
-  In JavaScript, `create` and `vssRestoreBackup` reject with a message that starts with `Wallet setting '<setting>' cannot be changed`.
+  In JavaScript, `create` and `restoreFromStore` reject with a message that starts with `Wallet setting '<setting>' cannot be changed`.
 
 ### Persistence ordering
 
-`WasmWallet.create()` and Rust `Wallet::new()` open the wallet stored under
+`Wallet.create()` and Rust `Wallet::new()` open the wallet stored under
 `<dataDir>/<masterFingerprint>`, or create one. They finish IndexedDB restoration
 before returning. They return an error instead of silently starting from fresh
 state when a stored snapshot cannot be read or decoded. A stored wallet of
@@ -136,10 +136,10 @@ fails. A wallet saves over a stored snapshot only if it loaded that snapshot
 or wrote it itself.
 
 Every save and backup stores the wallet settings and public keys, without the
-mnemonic. `create` and `vssRestoreBackup` refuse a
+mnemonic. `create` and `restoreFromStore` refuse a
 changed vanilla keychain, account xpub, `addressReuseVanilla` or
 `addressReuseColoredAuto` with `WalletSettingMismatch`.
-`vssRestoreBackup` refuses a backup of another network with
+`restoreFromStore` refuses a backup of another network with
 `BitcoinNetworkMismatch`.
 Other settings changed in `create` are stored with the next save.
 
@@ -255,7 +255,7 @@ An invoice with a quota above 1 is reusable: it can receive that number of trans
 ### Parsing invoices
 
 ```javascript
-const invoice = new WasmInvoice(invoiceString);
+const invoice = new Invoice(invoiceString);
 const data = invoice.invoiceData();
 // data: { recipientId, assetSchema, assetId, assignment, assignmentName, network, expirationTimestamp, transportEndpoints, publicKey, encryption, unknownQueryParams }
 // expirationTimestamp is a BigInt and unknownQueryParams is a plain object
@@ -325,13 +325,13 @@ const needed = wallet.backupInfo(); // true if wallet changed since last backup
 // Restore into a data directory that holds no wallet of this fingerprint,
 // then open it. A directory that holds one gives WalletDirAlreadyExists.
 await restoreBackup(backupBytes, 'my-password', dataDir);
-const restored = await WasmWallet.load(dataDir, masterFingerprint, mnemonic);
+const restored = await Wallet.load(dataDir, masterFingerprint, mnemonic);
 ```
 
 ### VSS cloud backup
 
 [VSS](https://github.com/lightningdevkit/vss-server) (Versioned Storage Service) provides cloud backup with optimistic locking.
-VSS backups are manual: nothing uploads on its own. The app checks `backupInfo()` and calls `vssBackup()`.
+VSS backups are manual: nothing uploads on its own. The app checks `backupInfo()` and calls `backupToStore()`.
 
 ```javascript
 // Configure (signing key is a 32-byte hex-encoded secp256k1 secret key)
@@ -342,18 +342,18 @@ await wallet.ensureInitialBackup();
 
 // Upload
 if (wallet.backupInfo()) {
-  const version = await wallet.vssBackup();
+  const version = await wallet.backupToStore();
 }
 
 // Check status
-const info = await wallet.vssBackupInfo();
+const info = await wallet.backupStoreInfo();
 // info: { backupExists, serverVersion, backupRequired }
 
 // Restore
-await wallet.vssRestoreBackup();
+await wallet.restoreFromStore();
 
 // Disable
-wallet.disableVssBackup();
+wallet.disableBackupStore();
 ```
 
 #### Own backup store
@@ -363,7 +363,7 @@ methods, each of which may return a promise:
 
 ```js
 wallet.configureBackupStore(store, 'my-store', encryptionKeyHex);
-await wallet.vssBackup();
+await wallet.backupToStore();
 ```
 
 - `read(namespace, key)` returns `{ value, version }`, or `null` when the key is absent.
@@ -376,7 +376,7 @@ await wallet.vssBackup();
 
 The store receives only encrypted data. It must honour expected versions: the library relies on
 them to never overwrite a newer backup. On a conflict, call
-`vssRestoreBackup()` to take the stored backup; the library never overwrites it.
+`restoreFromStore()` to take the stored backup; the library never overwrites it.
 The backup of each wallet is at key `wallet/<fingerprint>/<network>` of namespace `backup`, so
 one store keeps one backup per network.
 
@@ -406,7 +406,11 @@ await wallet.sync(online, { keychain: 'Colored', strategy: 'FullScan' }, control
 await wallet.refresh(online, null, [], false, AbortSignal.timeout(30000));
 ```
 
-- `goOnline`, `sync`, `refresh` and the `*Begin` calls take an `AbortSignal` as their last argument. When it fires, the call stops its requests.
+- Every call that fetches takes an `AbortSignal` as its last argument, except the `*End` calls. When it fires, the call stops its requests.
+- A one-shot call (`createUtxos`, `send`, `sendBtc`, `drainTo`, `inflate`, `burn`, `link`) stops only before its end step. After that, it returns the result of that step: success or its own error.
+- `backupToStore` and `ensureInitialBackup` stop only before the upload. `restoreFromStore` stops only before it applies the backup.
+- `failTransfers` fails no batch after the signal fires. It keeps the batches it handled when it made a proxy write, as `refresh` does.
+- `blindReceive` and `witnessReceive` drop their local changes, but a proxy reservation they made stays.
 - The promise rejects with `"Aborted"` after the wallet is restored. The wallet can make the call again.
 - A `refresh` that already broadcast a TX or wrote to a proxy keeps that change, as a failure at that point does.
 
@@ -434,7 +438,7 @@ const fasciaInspection = inspectFascia(begin.psbt, new Uint8Array(begin.details.
 
 // Fill in the SPV proofs a transfer consignment misses, from an esplora indexer
 // consignment is null when no proof was set
-const { withoutProof, rewritten, consignment } = await fillSpvProofs(consignmentBytes, 'http://localhost:8094/regtest/api');
+const { withoutProof, rewritten, consignment } = await fillSpvProofs(consignmentBytes, { Esplora: { url: 'http://localhost:8094/regtest/api' } });
 
 // PSBT signing and finalization (standalone)
 const signed = wallet.signPsbt(unsignedPsbtBase64);
@@ -443,7 +447,7 @@ const finalized = wallet.finalizePsbt(signedPsbtBase64);
 
 ## Security
 
-The wallet trusts every script on its page. A script in the same page can call every wallet method, read the wasm memory, which holds the mnemonic while the wallet exists, and read the IndexedDB snapshot, which holds the wallet database without the mnemonic. `getWalletData`, `getKeys` and `Debug` output do not show the mnemonic. `getDescriptors` of a signing wallet returns the account private keys. This stops accidental leaks, not a hostile script.
+The wallet trusts every script on its page. A script in the same page can call every wallet method, read the wasm memory, which holds the mnemonic while the wallet exists, and read the IndexedDB snapshot, which holds the wallet database without the mnemonic. `getWalletData` and `Debug` output do not show the mnemonic. `getKeys` returns it, and null on a watch-only wallet. `getDescriptors` of a signing wallet returns the account private keys. This stops accidental leaks, not a hostile script.
 
 To protect a wallet:
 
@@ -460,15 +464,17 @@ To protect a wallet:
 | `generateKeys(network, witnessVersion)` | Generate a new BIP39 mnemonic and derive xpubs; `witnessVersion` is `'Taproot'` (BIP86, P2TR) or `'SegWitV0'` (BIP84, P2WPKH) |
 | `maxExpirationSecs()` | Maximum seconds in the future an expiration can be |
 | `restoreKeys(network, mnemonic, witnessVersion)` | Restore xpubs from a mnemonic |
-| `restoreBackup(bytes, password, dataDir)` | Restore an encrypted backup into `dataDir` (async); open it with `WasmWallet.load` |
-| `checkProxyUrl(url)` | Validate an RGB proxy server URL |
-| `checkIndexerUrl(url, network)` | Validate an indexer URL for the network and return its protocol ('Esplora') |
+| `restoreBackup(bytes, password, dataDir)` | Restore an encrypted backup into `dataDir` (async); open it with `Wallet.load` |
+| `checkProxyUrl(url, signal?)` | Validate an RGB proxy server URL |
+| `checkIndexerUrl(url, network, signal?)` | Validate an indexer URL for the network and return its protocol ('Esplora') |
 | `validateConsignmentOffchain(bytes, txid, network)` | Validate an RGB consignment using bundled witness data |
 | `inspectConsignment(bytes, bundleFilter)` | Inspect an RGB consignment without a wallet |
 | `inspectFascia(psbt, fascia, entropy?, maxFasciaSize, maxBundles, network)` | Check that a PSBT commits to the fascia of its RGB operation and inspect the operation, without a wallet. Refuses a fascia larger than `maxFasciaSize` bytes (BigInt) or with more than `maxBundles` bundles |
-| `fillSpvProofs(bytes, indexerUrl)` | Fill in the SPV proofs a transfer consignment misses, from an esplora indexer |
+| `fillSpvProofs(bytes, indexerConfig, signal?)` | Fill in the SPV proofs a transfer consignment misses, from an esplora indexer. `indexerConfig` is `{ Esplora: { url } }`. Returns `{ withoutProof, rewritten, consignment }` |
 
-### `WasmInvoice`
+Network and witness version arguments take the exact names: `'Mainnet'`, `'Testnet'`, `'Testnet4'`, `'Signet'`, `'Regtest'`, `'SignetCustom'`; `'Taproot'`, `'SegWitV0'`.
+
+### `Invoice`
 
 | Method | Description |
 |--------|-------------|
@@ -476,66 +482,71 @@ To protect a wallet:
 | `invoiceData()` | Return parsed `InvoiceData` as a JS object |
 | `invoiceString()` | Return the original invoice string |
 
-### `WasmWallet` methods
+### `RecipientInfo`, `TransportEndpoint`, `Address`
+
+| Method | Description |
+|--------|-------------|
+| `new RecipientInfo(recipientId)` | Parse a recipient ID; `network()` and `recipientType()` (`'Blind'` or `'Witness'`) |
+| `new TransportEndpoint(endpoint)` | Parse a transport endpoint; `transportType()` (`'JsonRpc'`) |
+| `new Address(address, network)` | Check that an address is valid for the network |
+
+### `Wallet` methods
 
 | Method | Async | Description |
 |--------|-------|-------------|
-| `create(walletDataJson, keysJson)` | yes | Open the stored wallet or create one; fails if restore fails |
+| `create(walletData, keys)` | yes | Open the stored wallet or create one from a WalletData and a SinglesigKeys object; fails if restore fails |
 | `load(dataDir, masterFingerprint, mnemonic?)` | yes | Load a saved wallet with its saved settings; `mnemonic` null loads it watch-only |
 | `flush()` | yes | Durably commit current wallet state to IndexedDB |
 | `getWalletData()` | no | Return WalletData as JS object |
-| `getKeys()` | no | Return SinglesigKeys; `mnemonic` is null |
+| `getKeys()` | no | Return SinglesigKeys with the mnemonic; `mnemonic` is null on a watch-only wallet |
 | `getDescriptors()` | no | Return `{colored, vanilla}`; a signing wallet's descriptors hold its account private keys |
 | `getAddress()` | no | Get a new Bitcoin address, or the first one when `addressReuseVanilla` is on |
-| `getBtcBalance(online?, skipSync)` | yes | Get BTC balance, after a sync unless `skipSync` |
+| `getBtcBalance(online?, skipSync, signal?)` | yes | Get BTC balance, after a sync unless `skipSync` |
 | `getAssetBalance(assetId)` | no | Get balance for an RGB asset |
 | `getAssetMetadata(assetId)` | no | Get metadata for an RGB asset (name, ticker, precision, supply, etc.) |
-| `listAssetMedia(assetId)` | no | List the media of an RGB asset |
 | `exportContract(assetId)` | no | Export the contract of an RGB asset (bytes, no bundles) with the bytes of its media |
 | `importContract(contract, media)` | no | Import the contract of an RGB asset (bytes, no bundles); its media comes from the wallet or from `media` (Uint8Array[]) |
 | `listAssets(schemas)` | no | List known RGB assets |
 | `listTransfers(assetFilter, scope)` | no | List RGB transfers by asset filter and scope |
-| `listUnspents(online?, settledOnly, skipSync)` | yes | List unspent outputs with RGB allocations, after a sync unless `skipSync` |
-| `listTransactions(online?, skipSync)` | yes | List Bitcoin transactions, newest first, after a sync unless `skipSync` |
+| `listUnspents(online?, settledOnly, skipSync, signal?)` | yes | List unspent outputs with RGB allocations, after a sync unless `skipSync` |
+| `listTransactions(online?, skipSync, signal?)` | yes | List Bitcoin transactions, newest first, after a sync unless `skipSync` |
 | `listPendingVanillaTxs()` | no | List begun vanilla operations that are not ended or aborted |
 | `abortPendingVanillaTx(txid)` | yes | Abort a begun vanilla operation: delete it and release its inputs |
 | `goOnline(onlineOptions, signal?)` | yes | Connect to an Esplora indexer. `evmChains` is a required `Map` from an EVM chain ID to `{rpcUrl, minMintLockBlocks, maxMintLockBlocks}`, for BFA; it is empty when unused. Unless `skipConsistencyCheck` is true, it checks the wallet's data against the RGB stock and a full scan, and fails on a mismatch. `failedWitnessReceiveGraceSecs` is how long, in seconds, the script of a failed witness receive stays tracked; a payment to it becomes an ordinary UTXO. `vanillaSyncLookback` is how many vanilla addresses before the last used one a `FastSync` checks. |
 | `sync(online, {keychain, strategy}, signal?)` | yes | Sync one keychain (`"Colored"` or `{Vanilla: {lookback}}`) with the indexer, by `"FullScan"`, `"FullSync"` or `"FastSync"` |
-| `createUtxos(online, upTo, exact, num?, size?, feeRate, skipSync)` | yes | Create colored UTXOs, signing with the wallet keys |
+| `createUtxos(online, upTo, exact, num?, size?, feeRate, skipSync, signal?)` | yes | Create colored UTXOs, signing with the wallet keys |
 | `createUtxosBegin(online, upTo, exact, num?, size?, feeRate, skipSync, dryRun, signal?)` | yes | Prepare PSBT to create colored UTXOs, reserve its inputs unless dryRun |
 | `createUtxosEnd(online, psbt)` | yes | Broadcast UTXO creation PSBT |
 | `issueAssetNia(ticker, name, precision, amounts)` | no | Issue a Non-Inflatable Asset |
 | `issueAssetIfa(ticker, name, precision, amounts, inflationAmounts, rejectListUrl?, linkRight, linkedFromContract?, skipContractChecks)` | no | Issue an Inflatable Fungible Asset, with its link right if `linkRight`; `skipContractChecks` skips the checks on `linkedFromContract` |
 | `issueAssetBfa(ticker, name, precision, mintRights, chainId, contractAddress, rejectListAddress?, linkRight, linkedFromContract?, skipContractChecks)` | no | Issue a Bridged Fungible Asset with mint rights and no units, with its link right if `linkRight`; `skipContractChecks` skips the checks on `linkedFromContract` |
-| `blindReceive(..., quota?)` | yes | Create a blind receive invoice and reserve it on the proxies. `quota` is the number of transfers it can receive (default 1) |
-| `witnessReceive(..., quota?, address?)` | yes | Create a witness receive invoice and reserve it on the proxies. `quota` is the number of transfers it can receive (default 1). `address` reuses the address of an earlier witness receive |
-| `send(online, recipientMap, donation, feeRate, minConf, expiration, senderEndpoint?)` | yes | Send RGB assets, signing with the wallet keys |
+| `blindReceive(..., quota?, signal?)` | yes | Create a blind receive invoice and reserve it on the proxies. `quota` is the number of transfers it can receive (default 1) |
+| `witnessReceive(..., quota?, address?, signal?)` | yes | Create a witness receive invoice and reserve it on the proxies. `quota` is the number of transfers it can receive (default 1). `address` reuses the address of an earlier witness receive |
+| `send(online, recipientMap, donation, feeRate, minConf, expiration, senderEndpoint?, signal?)` | yes | Send RGB assets, signing with the wallet keys |
 | `sendBegin(..., signal?)` | yes | Prepare RGB send PSBT, save it as Initiated unless dryRun |
 | `sendEnd(online, psbt)` | yes | Broadcast RGB send PSBT |
-| `sendBtc(online, addr, amount, feeRate, skipSync)` | yes | Send BTC, signing with the wallet keys |
+| `sendBtc(online, addr, amount, feeRate, skipSync, signal?)` | yes | Send BTC, signing with the wallet keys |
 | `sendBtcBegin(..., signal?)` | yes | Prepare BTC send PSBT, reserve its inputs unless dryRun |
 | `sendBtcEnd(online, psbt)` | yes | Broadcast BTC send PSBT |
-| `getFeeEstimation(online, blocks)` | yes | Estimate fee rate for target blocks |
-| `drainTo(online, addr, feeRate)` | yes | Drain all wallet funds, signing with the wallet keys |
+| `getFeeEstimation(online, blocks, signal?)` | yes | Estimate fee rate for target blocks |
+| `drainTo(online, addr, feeRate, signal?)` | yes | Drain all wallet funds, signing with the wallet keys |
 | `drainToBegin(online, addr, feeRate, dryRun, signal?)` | yes | Prepare drain PSBT, reserve its inputs unless dryRun |
 | `drainToEnd(online, psbt)` | yes | Broadcast drain PSBT |
-| `inflate(online, assetId, amounts, feeRate, minConf)` | yes | Inflate an IFA asset, signing with the wallet keys |
+| `inflate(online, assetId, amounts, feeRate, minConf, signal?)` | yes | Inflate an IFA asset, signing with the wallet keys |
 | `inflateBegin(online, assetId, amounts, feeRate, minConf, dryRun, signal?)` | yes | Prepare IFA inflation PSBT, save it as Initiated unless dryRun |
 | `inflateEnd(online, psbt)` | yes | Broadcast IFA inflation PSBT |
-| `burn(online, assetId, amount, burnReason?, feeRate, minConf)` | yes | Burn IFA or BFA units, signing with the wallet keys |
+| `burn(online, assetId, amount, burnReason?, feeRate, minConf, signal?)` | yes | Burn IFA or BFA units, signing with the wallet keys |
 | `burnBegin(online, assetId, amount, burnReason?, feeRate, minConf, dryRun, signal?)` | yes | Prepare burn PSBT. `burnReason` is an optional hex-encoded 32-byte value |
 | `burnEnd(online, psbt)` | yes | Broadcast burn PSBT |
-| `link(online, assetId, linkedToContract, feeRate, minConf, skipContractChecks)` | yes | Link an IFA or BFA asset to another contract, spending its link right, signing with the wallet keys |
+| `link(online, assetId, linkedToContract, feeRate, minConf, skipContractChecks, signal?)` | yes | Link an IFA or BFA asset to another contract, spending its link right, signing with the wallet keys |
 | `linkBegin(online, assetId, linkedToContract, feeRate, minConf, skipContractChecks, dryRun, signal?)` | yes | Prepare link PSBT |
 | `linkEnd(online, psbt)` | yes | Broadcast link PSBT |
 | `mintBegin(online, assetId, recipient, beforeBlock, feeRate, minConf, senderEndpoint, signal?)` | yes | Prepare BFA mint PSBT and post the consignment to the recipient. The lock has to be included before `beforeBlock` |
 | `mintEnd(online, psbt)` | yes | Broadcast mint PSBT once the lock on the EVM chain is finalized |
 | `getReceivedMint(recipientId)` | no | Return what the lock of each checked mint received on a recipient ID has to match (`lockId`, `amount`, `beforeBlock`), one per transfer; an empty array if none |
-| `listUnspentsVanilla(online, minConf, skipSync)` | yes | List non-colored UTXOs |
 | `getConsignment(transferIdx)` | no | Return the consignment of a transfer (`Uint8Array`) or `null` |
 | `refresh(online, assetId?, filter, skipSync, signal?)` | yes | Refresh pending transfers |
-| `saveNewAsset(online, consignmentBytes, txid)` | yes | Import the asset of a transfer consignment with zero balance, so the wallet can make invoices for it |
-| `failTransfers(online, batchIdx?, noAssetOnly, skipSync)` | yes | Fail pending transfers |
+| `failTransfers(online, batchIdx?, noAssetOnly, skipSync, signal?)` | yes | Fail pending transfers |
 | `deleteTransfers(batchIdx?, noAssetOnly)` | no | Delete failed transfers |
 | `signPsbt(psbt, signOptions?)` | no | Sign a PSBT. `signOptions` (`SignOptions`) takes `trustWitnessUtxo`, `assumeHeight`, `allowAllSighashes`, `tryFinalize`, `signWithTapInternalKey`, `allowGrinding`; an omitted field takes the BDK default |
 | `finalizePsbt(psbt)` | no | Finalize a signed PSBT |
@@ -545,11 +556,11 @@ To protect a wallet:
 | `backupInfo()` | no | Check if backup is needed |
 | `configureVssBackup(url, storeId, keyHex)` | no | Configure VSS cloud backup |
 | `configureBackupStore(store, storeId, keyHex)` | no | Configure an own backup store |
-| `disableVssBackup()` | no | Disable the backup store |
-| `vssBackup()` | yes | Upload backup to VSS server |
-| `ensureInitialBackup()` | yes | Upload a VSS backup if the wallet has changes |
-| `vssRestoreBackup()` | yes | Restore from VSS server |
-| `vssBackupInfo()` | yes | Query VSS backup status |
+| `disableBackupStore()` | no | Disable the backup store |
+| `backupToStore(signal?)` | yes | Upload a backup to the backup store |
+| `ensureInitialBackup(signal?)` | yes | Upload a backup if the wallet has changes |
+| `restoreFromStore(signal?)` | yes | Restore from the backup store |
+| `backupStoreInfo(signal?)` | yes | Query the backup store status |
 
 ## Cargo features
 

@@ -359,9 +359,11 @@ impl super::Wallet {
         let target = self.backup_target()?;
         let _guard = target.lock.lock().await;
 
+        crate::abort::check()?;
         let prev = self.database.get_backup_info()?;
         self.update_backup_info(true)?;
-        let res = async {
+        // an upload that started runs to its end
+        let res = crate::abort::end(async {
             let payload_json = self.serialize_backup_payload()?;
             let blob =
                 encode_backup_blob(&payload_json, &self.keys.master_fingerprint, &target.key)?;
@@ -386,7 +388,7 @@ impl super::Wallet {
                 }
             }
             res
-        }
+        })
         .await;
         match &res {
             Ok(version) => {
@@ -424,23 +426,24 @@ impl super::Wallet {
         let _guard = target.lock.lock().await;
 
         let key = self.store_key();
-        let stored = target
-            .store
-            .read(BACKUP_NAMESPACE, &key)
+        let stored = crate::abort::race(target.store.read(BACKUP_NAMESPACE, &key))
             .await?
             .ok_or(Error::VssBackupNotFound)?;
-        let payload_json =
-            decode_backup_blob(&stored.value, &self.keys.master_fingerprint, &target.key)?;
-        self.restore_payload(parse_payload(&payload_json)?)?;
-        self.backup_versions
-            .borrow_mut()
-            .insert(target.id.clone(), stored.version);
+        crate::abort::end(async {
+            let payload_json =
+                decode_backup_blob(&stored.value, &self.keys.master_fingerprint, &target.key)?;
+            self.restore_payload(parse_payload(&payload_json)?)?;
+            self.backup_versions
+                .borrow_mut()
+                .insert(target.id.clone(), stored.version);
 
-        // Persist restored state to IndexedDB so it survives page reloads
-        self.flush().await?;
-        super::idb_store::request_persistent_storage();
+            // Persist restored state to IndexedDB so it survives page reloads
+            self.flush().await?;
+            super::idb_store::request_persistent_storage();
 
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     /// Query the backup status of the configured backup store.
@@ -448,9 +451,7 @@ impl super::Wallet {
         let target = self.backup_target()?;
         let _guard = target.lock.lock().await;
         let key = self.store_key();
-        let server_version = target
-            .store
-            .read(BACKUP_NAMESPACE, &key)
+        let server_version = crate::abort::race(target.store.read(BACKUP_NAMESPACE, &key))
             .await?
             .map(|r| r.version);
         let backup_required = self.backup_info()?;

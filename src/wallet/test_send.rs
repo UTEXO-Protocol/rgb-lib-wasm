@@ -594,20 +594,28 @@ async fn send_one_step() {
     assert_eq!(r.get_asset_balance(asset_id.clone()).unwrap().settled, 100);
 
     // a donation applies its TX locally, with no sync
+    // the signal fires after the broadcast: the call keeps the result of its end step
     let rid = invoice(&mut r, &r_on, Assignment::Fungible(50), &[PROXY_URL]).await;
     INDEXER_SYNCS.set(0);
+    let controller = Rc::new(AbortController::new());
+    ABORT_AT.with_borrow_mut(|at| *at = Some(("after_broadcast", controller.clone())));
     let res = a
-        .send(
-            a_on.clone(),
-            map(&rid, 50),
-            true,
-            1,
-            1,
-            default_send_expiration(),
-            Some(transport_endpoint(PROXY_URL)),
-        )
-        .await
-        .unwrap();
+        .with_abort(Some(controller.signal()), async |w| {
+            w.send(
+                a_on.clone(),
+                map(&rid, 50),
+                true,
+                1,
+                1,
+                default_send_expiration(),
+                Some(transport_endpoint(PROXY_URL)),
+            )
+            .await
+        })
+        .await;
+    ABORT_AT.with_borrow_mut(|at| *at = None);
+    assert!(controller.signal().aborted());
+    let res = res.unwrap();
     assert_eq!(INDEXER_SYNCS.get(), 0);
     assert!(
         a.database

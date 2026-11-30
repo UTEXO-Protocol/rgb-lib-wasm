@@ -11,7 +11,6 @@ use rgb_lib_wasm::wallet::Wallet;
 use rgb_lib_wasm::wallet::{
     Online, OnlineOptions, Recipient, RefreshFilter, SinglesigKeys, SyncOptions, WalletData,
 };
-use rgb_lib_wasm::{FileContent, RgbTransfer};
 
 /// Serialize to JsValue using BigInt for u64/i64 values that exceed Number.MAX_SAFE_INTEGER.
 fn to_js<T: Serialize>(val: &T) -> Result<JsValue, JsValue> {
@@ -238,6 +237,41 @@ fn js_to_u64(value: JsValue) -> Result<u64, JsValue> {
     .map_err(|e| JsValue::from_str(&format!("Invalid expiration timestamp: {e}")))
 }
 
+/// Read a network from its exact enum name.
+fn js_to_network(s: &str) -> Result<rgb_lib_wasm::BitcoinNetwork, JsValue> {
+    serde_wasm_bindgen::from_value(JsValue::from_str(s)).map_err(|_| {
+        JsValue::from_str(
+            &rgb_lib_wasm::Error::InvalidBitcoinNetwork {
+                network: s.to_string(),
+            }
+            .to_string(),
+        )
+    })
+}
+
+/// Read a witness version from its exact enum name.
+fn js_to_witness_version(s: &str) -> Result<rgb_lib_wasm::keys::WitnessVersion, JsValue> {
+    serde_wasm_bindgen::from_value(JsValue::from_str(s)).map_err(|_| {
+        JsValue::from_str(
+            &rgb_lib_wasm::Error::InvalidWitnessVersion {
+                witness_version: s.to_string(),
+            }
+            .to_string(),
+        )
+    })
+}
+
+/// Run `fut` with the JS `signal`.
+async fn abortable<T>(
+    signal: Option<JsAbortSignal>,
+    fut: impl std::future::Future<Output = Result<T, rgb_lib_wasm::Error>>,
+) -> Result<T, JsValue> {
+    let abort = JsAbort::new(signal)?;
+    rgb_lib_wasm::AbortSignal::run(JsAbort::signal(&abort), fut)
+        .await
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
 #[wasm_bindgen(js_namespace = console)]
 extern "C" {
     #[wasm_bindgen(js_name = error)]
@@ -274,12 +308,8 @@ pub fn max_expiration_secs() -> u32 {
 
 #[wasm_bindgen(js_name = "generateKeys")]
 pub fn generate_keys(network: &str, witness_version: &str) -> Result<JsValue, JsValue> {
-    let bitcoin_network = network
-        .parse::<rgb_lib_wasm::BitcoinNetwork>()
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let witness_version = witness_version
-        .parse::<rgb_lib_wasm::keys::WitnessVersion>()
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let bitcoin_network = js_to_network(network)?;
+    let witness_version = js_to_witness_version(witness_version)?;
     let keys = rgb_lib_wasm::keys::generate_keys(bitcoin_network, witness_version);
     to_js(&keys)
 }
@@ -290,19 +320,15 @@ pub fn restore_keys(
     mnemonic: &str,
     witness_version: &str,
 ) -> Result<JsValue, JsValue> {
-    let bitcoin_network = network
-        .parse::<rgb_lib_wasm::BitcoinNetwork>()
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let witness_version = witness_version
-        .parse::<rgb_lib_wasm::keys::WitnessVersion>()
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let bitcoin_network = js_to_network(network)?;
+    let witness_version = js_to_witness_version(witness_version)?;
     let keys =
         rgb_lib_wasm::keys::restore_keys(bitcoin_network, mnemonic.to_string(), witness_version)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
     to_js(&keys)
 }
 
-/// Restore an encrypted backup into `dataDir`. Open the wallet with `WasmWallet.load`.
+/// Restore an encrypted backup into `dataDir`. Open the wallet with `Wallet.load`.
 #[wasm_bindgen(js_name = "restoreBackup")]
 pub async fn restore_backup(
     backup_bytes: Vec<u8>,
@@ -314,21 +340,21 @@ pub async fn restore_backup(
         .map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
-#[wasm_bindgen]
+#[wasm_bindgen(js_name = "Wallet")]
 pub struct WasmWallet {
     inner: RefCell<Wallet>,
 }
 
-#[wasm_bindgen]
+#[wasm_bindgen(js_class = "Wallet")]
 impl WasmWallet {
     /// Open the wallet stored under `<dataDir>/<masterFingerprint>`, or create one, from a
-    /// JSON-encoded WalletData and SinglesigKeys.
+    /// WalletData object and a SinglesigKeys object.
     #[wasm_bindgen(js_name = "create")]
-    pub async fn create(wallet_data_json: &str, keys_json: &str) -> Result<WasmWallet, JsValue> {
-        let wd: WalletData = serde_json::from_str(wallet_data_json)
-            .map_err(|e| JsValue::from_str(&format!("Invalid WalletData JSON: {e}")))?;
-        let keys: SinglesigKeys = serde_json::from_str(keys_json)
-            .map_err(|e| JsValue::from_str(&format!("Invalid SinglesigKeys JSON: {e}")))?;
+    pub async fn create(wallet_data: JsValue, keys: JsValue) -> Result<WasmWallet, JsValue> {
+        let wd: WalletData = serde_wasm_bindgen::from_value(wallet_data)
+            .map_err(|e| JsValue::from_str(&format!("Invalid WalletData object: {e}")))?;
+        let keys: SinglesigKeys = serde_wasm_bindgen::from_value(keys)
+            .map_err(|e| JsValue::from_str(&format!("Invalid SinglesigKeys object: {e}")))?;
         let wallet = Wallet::new(wd, keys)
             .await
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
@@ -375,14 +401,14 @@ impl WasmWallet {
         to_js(&self.inner.borrow().get_wallet_data())
     }
 
-    /// Return the SinglesigKeys as a JS object.
-    /// The mnemonic is not returned: `mnemonic` is null.
+    /// Return the SinglesigKeys as a JS object. `mnemonic` is null on a watch-only wallet.
     #[wasm_bindgen(js_name = "getKeys")]
     pub fn get_keys(&self) -> Result<JsValue, JsValue> {
-        let mut keys = self.inner.borrow().get_keys();
-        keys.mnemonic = None;
+        let keys = self.inner.borrow().get_keys();
         let data = to_js(&keys)?;
-        js_sys::Reflect::set(&data, &JsValue::from_str("mnemonic"), &JsValue::NULL)?;
+        if keys.mnemonic.is_none() {
+            js_sys::Reflect::set(&data, &JsValue::from_str("mnemonic"), &JsValue::NULL)?;
+        }
         Ok(data)
     }
 
@@ -502,14 +528,11 @@ impl WasmWallet {
         &self,
         online_js: JsValue,
         skip_sync: bool,
+        signal: Option<JsAbortSignal>,
     ) -> Result<JsValue, JsValue> {
         let online = js_to_online_opt(online_js)?;
-        let balance = self
-            .inner
-            .borrow_mut()
-            .get_btc_balance(online, skip_sync)
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let mut wallet = self.inner.borrow_mut();
+        let balance = abortable(signal, wallet.get_btc_balance(online, skip_sync)).await?;
         to_js(&balance)
     }
 
@@ -522,17 +545,6 @@ impl WasmWallet {
             .get_asset_metadata(asset_id.to_string())
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         to_js(&metadata)
-    }
-
-    /// List the media of an RGB asset.
-    #[wasm_bindgen(js_name = "listAssetMedia")]
-    pub fn list_asset_media(&self, asset_id: &str) -> Result<JsValue, JsValue> {
-        let medias = self
-            .inner
-            .borrow()
-            .list_asset_media(asset_id.to_string())
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        to_js(&medias)
     }
 
     /// Export the contract of an RGB asset with its media.
@@ -615,14 +627,15 @@ impl WasmWallet {
         online_js: JsValue,
         settled_only: bool,
         skip_sync: bool,
+        signal: Option<JsAbortSignal>,
     ) -> Result<JsValue, JsValue> {
         let online = js_to_online_opt(online_js)?;
-        let unspents = self
-            .inner
-            .borrow_mut()
-            .list_unspents(online, settled_only, skip_sync)
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let mut wallet = self.inner.borrow_mut();
+        let unspents = abortable(
+            signal,
+            wallet.list_unspents(online, settled_only, skip_sync),
+        )
+        .await?;
         to_js(&unspents)
     }
 
@@ -632,14 +645,11 @@ impl WasmWallet {
         &self,
         online_js: JsValue,
         skip_sync: bool,
+        signal: Option<JsAbortSignal>,
     ) -> Result<JsValue, JsValue> {
         let online = js_to_online_opt(online_js)?;
-        let txs = self
-            .inner
-            .borrow_mut()
-            .list_transactions(online, skip_sync)
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let mut wallet = self.inner.borrow_mut();
+        let txs = abortable(signal, wallet.list_transactions(online, skip_sync)).await?;
         to_js(&txs)
     }
 
@@ -748,6 +758,7 @@ impl WasmWallet {
         min_confirmations: u8,
         encryption: Option<String>,
         quota: Option<u32>,
+        signal: Option<JsAbortSignal>,
     ) -> Result<JsValue, JsValue> {
         let online = js_to_online_opt(online_js)?;
         let expiration_timestamp = js_to_u64(expiration_timestamp_js)?;
@@ -758,8 +769,9 @@ impl WasmWallet {
                 .map_err(|e| JsValue::from_str(&format!("Invalid transport endpoints: {e}")))?;
         let encryption = parse_encryption(encryption)?;
         let mut wallet = self.inner.borrow_mut();
-        let data = wallet
-            .blind_receive(
+        let data = abortable(
+            signal,
+            wallet.blind_receive(
                 online,
                 asset_id,
                 assignment,
@@ -768,9 +780,9 @@ impl WasmWallet {
                 min_confirmations,
                 encryption,
                 quota,
-            )
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+            ),
+        )
+        .await?;
         to_js(&data)
     }
 
@@ -795,6 +807,7 @@ impl WasmWallet {
         encryption: Option<String>,
         quota: Option<u32>,
         address: Option<String>,
+        signal: Option<JsAbortSignal>,
     ) -> Result<JsValue, JsValue> {
         let online = js_to_online_opt(online_js)?;
         let expiration_timestamp = js_to_u64(expiration_timestamp_js)?;
@@ -805,8 +818,9 @@ impl WasmWallet {
                 .map_err(|e| JsValue::from_str(&format!("Invalid transport endpoints: {e}")))?;
         let encryption = parse_encryption(encryption)?;
         let mut wallet = self.inner.borrow_mut();
-        let data = wallet
-            .witness_receive(
+        let data = abortable(
+            signal,
+            wallet.witness_receive(
                 online,
                 asset_id,
                 assignment,
@@ -816,9 +830,9 @@ impl WasmWallet {
                 encryption,
                 quota,
                 address,
-            )
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+            ),
+        )
+        .await?;
         to_js(&data)
     }
 
@@ -902,14 +916,16 @@ impl WasmWallet {
         size: Option<u32>,
         fee_rate: u64,
         skip_sync: bool,
+        signal: Option<JsAbortSignal>,
     ) -> Result<u8, JsValue> {
         let online: Online = serde_wasm_bindgen::from_value(online_js)
             .map_err(|e| JsValue::from_str(&format!("Invalid Online object: {e}")))?;
         let mut wallet = self.inner.borrow_mut();
-        wallet
-            .create_utxos(online, up_to, exact, num, size, fee_rate, skip_sync)
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))
+        abortable(
+            signal,
+            wallet.create_utxos(online, up_to, exact, num, size, fee_rate, skip_sync),
+        )
+        .await
     }
 
     /// Create UTXOs (begin): prepare a PSBT to create new UTXOs for RGB allocations.
@@ -978,6 +994,7 @@ impl WasmWallet {
         min_confirmations: u8,
         expiration_timestamp_js: JsValue,
         sender_transport_endpoint: Option<String>,
+        signal: Option<JsAbortSignal>,
     ) -> Result<JsValue, JsValue> {
         let expiration_timestamp = js_to_u64(expiration_timestamp_js)?;
         let online: Online = serde_wasm_bindgen::from_value(online_js)
@@ -986,8 +1003,9 @@ impl WasmWallet {
             serde_wasm_bindgen::from_value(recipient_map_js)
                 .map_err(|e| JsValue::from_str(&format!("Invalid recipient map: {e}")))?;
         let mut wallet = self.inner.borrow_mut();
-        let result = wallet
-            .send(
+        let result = abortable(
+            signal,
+            wallet.send(
                 online,
                 recipient_map,
                 donation,
@@ -995,9 +1013,9 @@ impl WasmWallet {
                 min_confirmations,
                 expiration_timestamp,
                 sender_transport_endpoint,
-            )
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+            ),
+        )
+        .await?;
         to_js(&result)
     }
 
@@ -1078,14 +1096,16 @@ impl WasmWallet {
         amount: u64,
         fee_rate: u64,
         skip_sync: bool,
+        signal: Option<JsAbortSignal>,
     ) -> Result<String, JsValue> {
         let online: Online = serde_wasm_bindgen::from_value(online_js)
             .map_err(|e| JsValue::from_str(&format!("Invalid Online object: {e}")))?;
         let mut wallet = self.inner.borrow_mut();
-        wallet
-            .send_btc(online, address.to_string(), amount, fee_rate, skip_sync)
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))
+        abortable(
+            signal,
+            wallet.send_btc(online, address.to_string(), amount, fee_rate, skip_sync),
+        )
+        .await
     }
 
     /// Send BTC (begin): prepare a PSBT. Returns the unsigned PSBT string.
@@ -1164,26 +1184,6 @@ impl WasmWallet {
         to_js(&result)
     }
 
-    /// Import the asset of a transfer consignment (raw bytes) with its witness TXID, with zero
-    /// balance, so the wallet can make invoices for it.
-    #[wasm_bindgen(js_name = "saveNewAsset")]
-    pub async fn save_new_asset(
-        &self,
-        online_js: JsValue,
-        consignment_bytes: &[u8],
-        txid: &str,
-    ) -> Result<(), JsValue> {
-        let online: Online = serde_wasm_bindgen::from_value(online_js)
-            .map_err(|e| JsValue::from_str(&format!("Invalid Online object: {e}")))?;
-        let consignment = RgbTransfer::load(consignment_bytes)
-            .map_err(|_| JsValue::from_str(&rgb_lib_wasm::Error::InvalidConsignment.to_string()))?;
-        let wallet = self.inner.borrow();
-        wallet
-            .save_new_asset(online, consignment, txid.to_string())
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))
-    }
-
     /// Fail pending transfers. Returns true if any transfers were failed.
     #[wasm_bindgen(js_name = "failTransfers")]
     pub async fn fail_transfers(
@@ -1192,14 +1192,16 @@ impl WasmWallet {
         batch_transfer_idx: Option<i32>,
         no_asset_only: bool,
         skip_sync: bool,
+        signal: Option<JsAbortSignal>,
     ) -> Result<bool, JsValue> {
         let online: Online = serde_wasm_bindgen::from_value(online_js)
             .map_err(|e| JsValue::from_str(&format!("Invalid Online object: {e}")))?;
         let mut wallet = self.inner.borrow_mut();
-        wallet
-            .fail_transfers(online, batch_transfer_idx, no_asset_only, skip_sync)
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))
+        abortable(
+            signal,
+            wallet.fail_transfers(online, batch_transfer_idx, no_asset_only, skip_sync),
+        )
+        .await
     }
 
     /// Get fee estimation for a target number of blocks.
@@ -1208,14 +1210,12 @@ impl WasmWallet {
         &self,
         online_js: JsValue,
         blocks: u16,
+        signal: Option<JsAbortSignal>,
     ) -> Result<f64, JsValue> {
         let online: Online = serde_wasm_bindgen::from_value(online_js)
             .map_err(|e| JsValue::from_str(&format!("Invalid Online object: {e}")))?;
         let wallet = self.inner.borrow();
-        wallet
-            .get_fee_estimation(online, blocks)
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))
+        abortable(signal, wallet.get_fee_estimation(online, blocks)).await
     }
 
     /// Drain all wallet funds: begin, sign with the wallet keys and end. Returns the txid string.
@@ -1226,14 +1226,16 @@ impl WasmWallet {
         online_js: JsValue,
         address: &str,
         fee_rate: u64,
+        signal: Option<JsAbortSignal>,
     ) -> Result<String, JsValue> {
         let online: Online = serde_wasm_bindgen::from_value(online_js)
             .map_err(|e| JsValue::from_str(&format!("Invalid Online object: {e}")))?;
         let mut wallet = self.inner.borrow_mut();
-        wallet
-            .drain_to(online, address.to_string(), fee_rate)
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))
+        abortable(
+            signal,
+            wallet.drain_to(online, address.to_string(), fee_rate),
+        )
+        .await
     }
 
     /// Drain all wallet funds (begin): prepare a PSBT. Returns the unsigned PSBT string.
@@ -1289,22 +1291,24 @@ impl WasmWallet {
         inflation_amounts_js: JsValue,
         fee_rate: u64,
         min_confirmations: u8,
+        signal: Option<JsAbortSignal>,
     ) -> Result<JsValue, JsValue> {
         let online: Online = serde_wasm_bindgen::from_value(online_js)
             .map_err(|e| JsValue::from_str(&format!("Invalid Online object: {e}")))?;
         let inflation_amounts: Vec<u64> = serde_wasm_bindgen::from_value(inflation_amounts_js)
             .map_err(|e| JsValue::from_str(&format!("Invalid inflation_amounts array: {e}")))?;
         let mut wallet = self.inner.borrow_mut();
-        let result = wallet
-            .inflate(
+        let result = abortable(
+            signal,
+            wallet.inflate(
                 online,
                 asset_id.to_string(),
                 inflation_amounts,
                 fee_rate,
                 min_confirmations,
-            )
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+            ),
+        )
+        .await?;
         to_js(&result)
     }
 
@@ -1370,6 +1374,7 @@ impl WasmWallet {
     ///
     /// `burn_reason` is an optional hex-encoded 32-byte value.
     #[wasm_bindgen(js_name = "burn")]
+    #[allow(clippy::too_many_arguments)]
     pub async fn burn(
         &self,
         online_js: JsValue,
@@ -1378,21 +1383,23 @@ impl WasmWallet {
         burn_reason: Option<String>,
         fee_rate: u64,
         min_confirmations: u8,
+        signal: Option<JsAbortSignal>,
     ) -> Result<JsValue, JsValue> {
         let online: Online = serde_wasm_bindgen::from_value(online_js)
             .map_err(|e| JsValue::from_str(&format!("Invalid Online object: {e}")))?;
         let mut wallet = self.inner.borrow_mut();
-        let result = wallet
-            .burn(
+        let result = abortable(
+            signal,
+            wallet.burn(
                 online,
                 asset_id.to_string(),
                 amount,
                 burn_reason,
                 fee_rate,
                 min_confirmations,
-            )
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+            ),
+        )
+        .await?;
         to_js(&result)
     }
 
@@ -1463,6 +1470,7 @@ impl WasmWallet {
     /// Link an IFA or BFA asset to another contract: begin, sign with the wallet keys and end.
     /// Returns an OperationResult JS object.
     #[wasm_bindgen(js_name = "link")]
+    #[allow(clippy::too_many_arguments)]
     pub async fn link(
         &self,
         online_js: JsValue,
@@ -1471,21 +1479,23 @@ impl WasmWallet {
         fee_rate: u64,
         min_confirmations: u8,
         skip_contract_checks: bool,
+        signal: Option<JsAbortSignal>,
     ) -> Result<JsValue, JsValue> {
         let online: Online = serde_wasm_bindgen::from_value(online_js)
             .map_err(|e| JsValue::from_str(&format!("Invalid Online object: {e}")))?;
         let mut wallet = self.inner.borrow_mut();
-        let result = wallet
-            .link(
+        let result = abortable(
+            signal,
+            wallet.link(
                 online,
                 asset_id.to_string(),
                 linked_to_contract.to_string(),
                 fee_rate,
                 min_confirmations,
                 skip_contract_checks,
-            )
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+            ),
+        )
+        .await?;
         to_js(&result)
     }
 
@@ -1611,24 +1621,6 @@ impl WasmWallet {
         to_js(&received_mints)
     }
 
-    /// List vanilla (non-colored) unspent outputs. Returns a JS array of LocalOutput objects.
-    #[wasm_bindgen(js_name = "listUnspentsVanilla")]
-    pub async fn list_unspents_vanilla(
-        &self,
-        online_js: JsValue,
-        min_confirmations: u8,
-        skip_sync: bool,
-    ) -> Result<JsValue, JsValue> {
-        let online: Online = serde_wasm_bindgen::from_value(online_js)
-            .map_err(|e| JsValue::from_str(&format!("Invalid Online object: {e}")))?;
-        let mut wallet = self.inner.borrow_mut();
-        let unspents = wallet
-            .list_unspents_vanilla(online, min_confirmations, skip_sync)
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        to_js(&unspents)
-    }
-
     /// Create an encrypted backup of the wallet state. Returns backup bytes as Uint8Array.
     pub fn backup(&self, password: &str) -> Result<Vec<u8>, JsValue> {
         self.inner
@@ -1697,65 +1689,61 @@ impl WasmWallet {
     }
 
     /// Disable the configured backup store (VSS or the app's).
-    #[wasm_bindgen(js_name = "disableVssBackup")]
-    pub fn disable_vss_backup(&self) {
+    #[wasm_bindgen(js_name = "disableBackupStore")]
+    pub fn disable_backup_store(&self) {
         self.inner.borrow_mut().disable_backup_store();
     }
 
     /// Upload an encrypted backup to the configured backup store (VSS or the app's).
     /// Returns the store version.
-    #[wasm_bindgen(js_name = "vssBackup")]
-    pub async fn vss_backup(&self) -> Result<JsValue, JsValue> {
+    /// The upload stops on `signal` only before it starts.
+    #[wasm_bindgen(js_name = "backupToStore")]
+    pub async fn backup_to_store(&self, signal: Option<JsAbortSignal>) -> Result<JsValue, JsValue> {
         let wallet = self.inner.borrow();
-        let version = wallet
-            .backup_to_store()
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let version = abortable(signal, wallet.backup_to_store()).await?;
         Ok(JsValue::from_f64(version as f64))
     }
 
     /// Upload a backup when the wallet has changes not yet backed up.
     /// Returns the server version, or null when no upload is needed.
     #[wasm_bindgen(js_name = "ensureInitialBackup")]
-    pub async fn ensure_initial_backup(&self) -> Result<JsValue, JsValue> {
+    pub async fn ensure_initial_backup(
+        &self,
+        signal: Option<JsAbortSignal>,
+    ) -> Result<JsValue, JsValue> {
         let wallet = self.inner.borrow();
-        let version = wallet
-            .ensure_initial_backup()
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let version = abortable(signal, wallet.ensure_initial_backup()).await?;
         Ok(version.map_or(JsValue::NULL, |v| JsValue::from_f64(v as f64)))
     }
 
     /// Download and restore wallet state from the configured backup store (VSS or the app's).
-    #[wasm_bindgen(js_name = "vssRestoreBackup")]
-    pub async fn vss_restore_backup(&self) -> Result<(), JsValue> {
-        self.inner
-            .borrow_mut()
-            .restore_from_store()
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))
+    /// The restore stops on `signal` only before it applies the backup.
+    #[wasm_bindgen(js_name = "restoreFromStore")]
+    pub async fn restore_from_store(&self, signal: Option<JsAbortSignal>) -> Result<(), JsValue> {
+        let mut wallet = self.inner.borrow_mut();
+        abortable(signal, wallet.restore_from_store()).await
     }
 
     /// Query the status of the configured backup store (VSS or the app's).
     /// Returns { backup_exists, server_version, backup_required }.
-    #[wasm_bindgen(js_name = "vssBackupInfo")]
-    pub async fn vss_backup_info(&self) -> Result<JsValue, JsValue> {
+    #[wasm_bindgen(js_name = "backupStoreInfo")]
+    pub async fn backup_store_info(
+        &self,
+        signal: Option<JsAbortSignal>,
+    ) -> Result<JsValue, JsValue> {
         let wallet = self.inner.borrow();
-        let info = wallet
-            .backup_store_info()
-            .await
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let info = abortable(signal, wallet.backup_store_info()).await?;
         to_js(&info)
     }
 }
 
 /// An RGB invoice parsed from a string. Exposes structured invoice data to JavaScript.
-#[wasm_bindgen]
+#[wasm_bindgen(js_name = "Invoice")]
 pub struct WasmInvoice {
     inner: rgb_lib_wasm::wallet::Invoice,
 }
 
-#[wasm_bindgen]
+#[wasm_bindgen(js_class = "Invoice")]
 impl WasmInvoice {
     /// Parse an RGB invoice string. Throws if the string is not a valid RGB invoice.
     #[wasm_bindgen(constructor)]
@@ -1785,41 +1773,119 @@ impl WasmInvoice {
     }
 }
 
+/// The network and type of a recipient ID.
+#[wasm_bindgen(js_name = "RecipientInfo")]
+pub struct WasmRecipientInfo {
+    inner: rgb_lib_wasm::wallet::RecipientInfo,
+}
+
+#[wasm_bindgen(js_class = "RecipientInfo")]
+impl WasmRecipientInfo {
+    /// Parse a recipient ID. Throws if it is not valid.
+    #[wasm_bindgen(constructor)]
+    pub fn new(recipient_id: &str) -> Result<WasmRecipientInfo, JsValue> {
+        let inner = rgb_lib_wasm::wallet::RecipientInfo::new(recipient_id.to_string())
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(WasmRecipientInfo { inner })
+    }
+
+    /// Return the BitcoinNetwork name.
+    pub fn network(&self) -> Result<JsValue, JsValue> {
+        to_js(&self.inner.network)
+    }
+
+    /// Return the RecipientType name.
+    #[wasm_bindgen(js_name = "recipientType")]
+    pub fn recipient_type(&self) -> Result<JsValue, JsValue> {
+        to_js(&self.inner.recipient_type)
+    }
+}
+
+/// A transport endpoint.
+#[wasm_bindgen(js_name = "TransportEndpoint")]
+pub struct WasmTransportEndpoint {
+    inner: rgb_lib_wasm::wallet::TransportEndpoint,
+}
+
+#[wasm_bindgen(js_class = "TransportEndpoint")]
+impl WasmTransportEndpoint {
+    /// Parse a transport endpoint string. Throws if it is not valid.
+    #[wasm_bindgen(constructor)]
+    pub fn new(transport_endpoint: &str) -> Result<WasmTransportEndpoint, JsValue> {
+        let inner = rgb_lib_wasm::wallet::TransportEndpoint::new(transport_endpoint.to_string())
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(WasmTransportEndpoint { inner })
+    }
+
+    /// Return the TransportType name.
+    #[wasm_bindgen(js_name = "transportType")]
+    pub fn transport_type(&self) -> Result<JsValue, JsValue> {
+        to_js(&self.inner.transport_type())
+    }
+}
+
+/// A Bitcoin address checked against a network.
+#[wasm_bindgen(js_name = "Address")]
+pub struct WasmAddress {}
+
+#[wasm_bindgen(js_class = "Address")]
+impl WasmAddress {
+    /// Parse an address of `bitcoinNetwork`. Throws if it is not valid for that network.
+    #[wasm_bindgen(constructor)]
+    pub fn new(address_string: &str, bitcoin_network: &str) -> Result<WasmAddress, JsValue> {
+        let network = js_to_network(bitcoin_network)?;
+        rgb_lib_wasm::wallet::Address::new(address_string.to_string(), network)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(WasmAddress {})
+    }
+}
+
 /// Check whether the provided URL points to a valid RGB proxy server.
 #[wasm_bindgen(js_name = "checkProxyUrl")]
-pub async fn check_proxy_url(proxy_url: &str) -> Result<(), JsValue> {
-    rgb_lib_wasm::wallet::rust_only::check_proxy_url(proxy_url)
-        .await
-        .map_err(|e| JsValue::from_str(&e.to_string()))
+pub async fn check_proxy_url(
+    proxy_url: &str,
+    signal: Option<JsAbortSignal>,
+) -> Result<(), JsValue> {
+    abortable(
+        signal,
+        rgb_lib_wasm::wallet::rust_only::check_proxy_url(proxy_url),
+    )
+    .await
 }
 
 /// Check that the URL points to a valid indexer for the network. Return its protocol.
 #[wasm_bindgen(js_name = "checkIndexerUrl")]
-pub async fn check_indexer_url(indexer_url: &str, network: &str) -> Result<JsValue, JsValue> {
-    let bitcoin_network = network
-        .parse::<rgb_lib_wasm::BitcoinNetwork>()
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let protocol = rgb_lib_wasm::wallet::check_indexer_url(indexer_url, bitcoin_network)
-        .await
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+pub async fn check_indexer_url(
+    indexer_url: &str,
+    network: &str,
+    signal: Option<JsAbortSignal>,
+) -> Result<JsValue, JsValue> {
+    let bitcoin_network = js_to_network(network)?;
+    let protocol = abortable(
+        signal,
+        rgb_lib_wasm::wallet::check_indexer_url(indexer_url, bitcoin_network),
+    )
+    .await?;
     to_js(&protocol)
 }
 
 /// Fill in the SPV proofs a transfer consignment misses, from an esplora indexer.
+/// `indexerConfig` is `{ Esplora: { url } }`.
 /// Returns { withoutProof: [{ txid, details }], rewritten, consignment: Uint8Array | null }.
 #[wasm_bindgen(js_name = "fillSpvProofs")]
 pub async fn fill_spv_proofs(
     consignment_bytes: &[u8],
-    indexer_url: &str,
+    indexer_config: JsValue,
+    signal: Option<JsAbortSignal>,
 ) -> Result<JsValue, JsValue> {
-    let (fill, bytes) = rgb_lib_wasm::no_wallet::fill_spv_proofs(
-        consignment_bytes,
-        &rgb_lib_wasm::no_wallet::IndexerConfig::Esplora {
-            url: indexer_url.to_string(),
-        },
+    let indexer_config: rgb_lib_wasm::no_wallet::IndexerConfig =
+        serde_wasm_bindgen::from_value(indexer_config)
+            .map_err(|e| JsValue::from_str(&format!("Invalid IndexerConfig object: {e}")))?;
+    let (fill, bytes) = abortable(
+        signal,
+        rgb_lib_wasm::no_wallet::fill_spv_proofs(consignment_bytes, &indexer_config),
     )
-    .await
-    .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    .await?;
     let obj = to_js(&fill)?;
     let consignment = bytes.map_or(JsValue::NULL, |b| js_sys::Uint8Array::from(&b[..]).into());
     js_sys::Reflect::set(&obj, &"consignment".into(), &consignment)?;
@@ -1878,9 +1944,7 @@ pub fn inspect_fascia(
     max_bundles: u32,
     network: &str,
 ) -> Result<JsValue, JsValue> {
-    let bitcoin_network = network
-        .parse::<rgb_lib_wasm::BitcoinNetwork>()
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let bitcoin_network = js_to_network(network)?;
     let inspection = rgb_lib_wasm::no_wallet::inspect_fascia(
         psbt.to_string(),
         fascia,

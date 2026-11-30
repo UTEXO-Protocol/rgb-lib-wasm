@@ -111,10 +111,10 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       <div>
         <label for="setup-network">Network</label>
         <select id="setup-network">
-          <option value="regtest" selected>Regtest</option>
-          <option value="testnet">Testnet</option>
-          <option value="signet">Signet</option>
-          <option value="mainnet">Mainnet</option>
+          <option value="Regtest" selected>Regtest</option>
+          <option value="Testnet">Testnet</option>
+          <option value="Signet">Signet</option>
+          <option value="Mainnet">Mainnet</option>
         </select>
       </div>
       <div>
@@ -469,8 +469,8 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       initWasm,
       generateKeys,
       restoreKeys,
-      WasmWallet,
-      WasmInvoice,
+      Wallet,
+      Invoice,
       state,
       ESPLORA_API,
       PROXY_URL,
@@ -560,7 +560,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
         const wd = fillWalletData(network);
         const sk = fillWalletKeys(keys);
         log('Auto setup: creating wallet...', 'log-warn');
-        state.wallet = await WasmWallet.create(JSON.stringify(wd), JSON.stringify(sk));
+        state.wallet = await Wallet.create(wd, sk);
         log('Wallet created', 'log-ok');
 
         const url = document.getElementById('setup-indexer-url').value.trim();
@@ -610,7 +610,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       }
       try {
         log('Creating wallet...', 'log-warn');
-        state.wallet = await WasmWallet.create(walletDataJson, keysJson);
+        state.wallet = await Wallet.create(JSON.parse(walletDataJson), JSON.parse(keysJson));
         showResult('setup-output', 'setup-result', 'Wallet created.\n\n' + json(state.wallet.getWalletData()));
         enableBtns(walletBtns);
         log('Wallet created', 'log-ok');
@@ -754,7 +754,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       }
       try {
         log('Decoding invoice...', 'log-warn');
-        const invoice = new WasmInvoice(invoiceStr);
+        const invoice = new Invoice(invoiceStr);
         const data = invoice.invoiceData();
         showJson('decode-invoice-output', 'decode-invoice-result', data);
         log('Invoice decoded', 'log-ok');
