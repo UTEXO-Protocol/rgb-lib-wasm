@@ -1848,31 +1848,41 @@ pub async fn fill_spv_proofs(
     Ok(obj)
 }
 
-/// Validate an RGB consignment using witness data bundled in the consignment (offchain).
-///
-/// Works before the witness transaction is broadcast. Takes the raw consignment
-/// bytes (strict-encoded, not base64), the witness transaction ID, and the Bitcoin network.
-///
-/// Returns a JS object: `{ valid: boolean, warnings?: string[], error?: string, details?: string }`
+/// Validate a consignment without a wallet, as rgb-lib does.
+/// `evmRpcUrls` maps an EVM chain ID to its RPC URL.
 #[wasm_bindgen(
-    js_name = "validateConsignmentOffchain",
-    unchecked_return_type = "ValidateConsignmentResult"
+    js_name = "validateConsignment",
+    unchecked_return_type = "ConsignmentValidation"
 )]
-pub fn validate_consignment_offchain(
+pub async fn validate_consignment(
     consignment_bytes: &[u8],
-    txid: &str,
-    network: &str,
+    #[wasm_bindgen(unchecked_param_type = "IndexerConfig")] indexer_config: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "Map<bigint | number, string>")] evm_rpc_urls: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "number | null")] min_confirmations: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "ValidationOptions")] options: JsValue,
+    signal: Option<JsAbortSignal>,
 ) -> Result<JsValue, JsValue> {
-    let bitcoin_network = network
-        .parse::<rgb_lib_wasm::BitcoinNetwork>()
-        .map_err(js_err)?;
-    let result = rgb_lib_wasm::wallet::rust_only::validate_consignment_offchain(
-        consignment_bytes,
-        txid,
-        bitcoin_network,
+    if !evm_rpc_urls.is_instance_of::<js_sys::Map>() {
+        return Err(arg_err("Invalid evmRpcUrls: it must be a Map".to_string()));
+    }
+    let indexer_config: rgb_lib_wasm::no_wallet::IndexerConfig =
+        from_js(indexer_config, "IndexerConfig object")?;
+    let evm_rpc_urls: HashMap<u64, String> = from_js(evm_rpc_urls, "evmRpcUrls")?;
+    let options: rgb_lib_wasm::no_wallet::ValidationOptions =
+        from_js(options, "ValidationOptions object")?;
+    let min_confirmations: Option<u8> = from_js(min_confirmations, "minConfirmations")?;
+    let validation = abortable(
+        signal,
+        rgb_lib_wasm::no_wallet::validate_consignment(
+            consignment_bytes,
+            &indexer_config,
+            &evm_rpc_urls,
+            min_confirmations,
+            &options,
+        ),
     )
-    .map_err(js_err)?;
-    to_js(&result)
+    .await?;
+    to_js(&validation)
 }
 
 /// Inspect an RGB consignment (raw bytes) without a wallet.

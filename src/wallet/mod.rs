@@ -37,7 +37,10 @@ pub mod vss;
 
 pub use crate::database::enums::{TypeOfAssignment, TypeOfTransition};
 #[cfg(feature = "esplora")]
-pub use crate::no_wallet::{IndexerConfig, IndexerProtocol, SpvProofFill, WitnessWithoutProof};
+pub use crate::no_wallet::{
+    ConsignmentValidation, IndexerConfig, IndexerProtocol, SpvProofFill, ValidatedWitness,
+    ValidationOptions, ValidationWarning, WitnessValidationStatus, WitnessWithoutProof,
+};
 pub use crate::no_wallet::{
     Invoice, InvoiceData, Outpoint, RecipientInfo, RecipientType, RgbInputInfo, RgbInspection,
     RgbOperationInfo, RgbOutputInfo, RgbTransitionInfo, TransitionGlobal, TransitionMetadata,

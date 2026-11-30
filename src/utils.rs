@@ -960,8 +960,8 @@ impl Drop for RgbRuntime {
 pub(crate) struct PreFetchResolver {
     witness_cache: HashMap<RgbTxid, WitnessStatus>,
     headers: HashMap<NonZeroU32, BlockHeader>,
-    tx_errors: HashMap<RgbTxid, String>,
-    header_errors: HashMap<NonZeroU32, String>,
+    tx_errors: HashMap<RgbTxid, WitnessResolverError>,
+    header_errors: HashMap<NonZeroU32, WitnessResolverError>,
     chain_net: ChainNet,
 }
 
@@ -985,8 +985,8 @@ impl PreFetchResolver {
     /// Keep the error of each failed TX and header lookup, to return it to the stock.
     pub(crate) fn with_lookup_errors(
         mut self,
-        tx_errors: HashMap<RgbTxid, String>,
-        header_errors: HashMap<NonZeroU32, String>,
+        tx_errors: HashMap<RgbTxid, WitnessResolverError>,
+        header_errors: HashMap<NonZeroU32, WitnessResolverError>,
     ) -> Self {
         self.tx_errors = tx_errors;
         self.header_errors = header_errors;
@@ -1000,19 +1000,16 @@ impl ResolveWitness for PreFetchResolver {
         if let Some(status) = self.witness_cache.get(&witness_id) {
             return Ok(status.clone());
         }
-        let msg = self
-            .tx_errors
-            .get(&witness_id)
-            .cloned()
-            .unwrap_or_else(|| s!("witness not pre-fetched"));
-        Err(WitnessResolverError::ResolverIssue(Some(witness_id), msg))
+        Err(self.tx_errors.get(&witness_id).cloned().unwrap_or_else(|| {
+            WitnessResolverError::ResolverIssue(Some(witness_id), s!("witness not pre-fetched"))
+        }))
     }
     fn get_block_header(&self, height: NonZeroU32) -> Result<BlockHeader, WitnessResolverError> {
         if let Some(header) = self.headers.get(&height) {
             return Ok(*header);
         }
-        if let Some(msg) = self.header_errors.get(&height) {
-            return Err(WitnessResolverError::ResolverIssue(None, msg.clone()));
+        if let Some(e) = self.header_errors.get(&height) {
+            return Err(e.clone());
         }
         // a missing header makes the validator fetch the witness TX
         Err(WitnessResolverError::NotSupported)
@@ -1047,7 +1044,7 @@ pub(crate) fn spv_proof_from_esplora(proof: esplora_client::MerkleProof) -> Opti
 /// Checks the consignment first for the specific witness ID, then falls back to PreFetchResolver.
 #[cfg(feature = "esplora")]
 pub(crate) struct OffchainResolverWasm<'a, 'cons, const TRANSFER: bool> {
-    pub(crate) witness_id: RgbTxid,
+    pub(crate) witness_id: Option<RgbTxid>,
     pub(crate) consignment: &'cons Consignment<TRANSFER>,
     pub(crate) fallback: &'a PreFetchResolver,
 }
@@ -1055,7 +1052,7 @@ pub(crate) struct OffchainResolverWasm<'a, 'cons, const TRANSFER: bool> {
 #[cfg(feature = "esplora")]
 impl<const TRANSFER: bool> ResolveWitness for OffchainResolverWasm<'_, '_, TRANSFER> {
     fn resolve_witness(&self, witness_id: RgbTxid) -> Result<WitnessStatus, WitnessResolverError> {
-        if witness_id != self.witness_id {
+        if Some(witness_id) != self.witness_id {
             return self.fallback.resolve_witness(witness_id);
         }
         self.consignment
@@ -1673,6 +1670,7 @@ mod tests {
         use super::super::{
             build_indexer, no_store_fetch, no_store_fetch_hold, no_store_fetch_release,
         };
+        use crate::api::reject_list::RejectListClient;
         use crate::wallet::{IndexerProtocol, check_indexer_url};
         use crate::{BitcoinNetwork, Error};
         use wasm_bindgen::JsValue;
@@ -1824,6 +1822,23 @@ mod tests {
                 out.as_string().unwrap(),
                 "5,no-store,no-store,POST,tx,true,true,false,TimeoutError,AbortError"
             );
+        }
+
+        #[wasm_bindgen_test]
+        async fn reject_list_is_not_cached() {
+            js(&format!(
+                "{SAVE} g.fetch = (input) => {{ g.__seen.push(input.cache); \
+                 return Promise.resolve(res(input, '', 200)); }};"
+            ))
+            .await;
+            let client = RejectListClient::new("http://127.0.0.1:1/list").unwrap();
+            let list = client.get_reject_list().await;
+            let out = js(&format!(
+                "const g = globalThis; const out = g.__seen.join(); {RESTORE} return out;"
+            ))
+            .await;
+            assert_eq!(list, Ok(String::new()));
+            assert_eq!(out.as_string().unwrap(), "no-store");
         }
 
         // A chunk n holds n bytes of value n. Chunk 0 ends the stream. Else the stream stays open.

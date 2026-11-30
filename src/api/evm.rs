@@ -1180,7 +1180,7 @@ pub(crate) mod tests {
     }
 
     /// The `getFundsInBlock` call data for the lock with ID `lock_id` and `amount`.
-    fn funds_in_call(lock_id: &LockId, amount: u64) -> String {
+    pub(crate) fn funds_in_call(lock_id: &LockId, amount: u64) -> String {
         format!(
             "{FUNDS_IN_BLOCK_SELECTOR}{}{amount:064x}",
             hex::encode(lock_id.to_byte_array())
@@ -1188,7 +1188,7 @@ pub(crate) mod tests {
     }
 
     /// Mock an `eth_call` at `block` with the given call `data`, expected `hits` times.
-    fn mock_eth_call_hits(
+    pub(crate) fn mock_eth_call_hits(
         server: &mut mockito::Server,
         block: &str,
         data: &str,

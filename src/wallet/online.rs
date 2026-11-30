@@ -627,14 +627,14 @@ impl From<RejectListLocation> for RejectListSource {
 }
 
 /// The reject and allow opouts of a reject list.
-type RejectList = (HashSet<Opout>, HashSet<Opout>);
+pub(crate) type RejectList = (HashSet<Opout>, HashSet<Opout>);
 
 /// The reject and allow opouts of each reject list fetched by an operation.
 type RejectLists = HashMap<RejectListSource, RejectList>;
 
 /// Parse a URL list: one opout per line, `!` marks an allow, the last line for an opout wins.
 /// Trim lines, skip empty ones, and count invalid ones.
-fn parse_reject_list(list: &str) -> (RejectList, usize) {
+pub(crate) fn parse_reject_list(list: &str) -> (RejectList, usize) {
     let mut opout_map = HashMap::new();
     let mut invalid = 0;
     for line in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -660,7 +660,7 @@ fn parse_reject_list(list: &str) -> (RejectList, usize) {
 /// The latest finalized entry for an opout decides it.
 /// A pending reject also rejects it.
 /// A pending allow does not count until final, as a reorg can drop or reorder it.
-fn reject_list_from_evm(list: &EvmRejectList) -> Result<RejectList, Error> {
+pub(crate) fn reject_list_from_evm(list: &EvmRejectList) -> Result<RejectList, Error> {
     if list.finalized > list.entries.len() {
         return Err(Error::InvalidRejectList {
             details: format!(
@@ -701,7 +701,7 @@ fn reject_list_from_evm(list: &EvmRejectList) -> Result<RejectList, Error> {
 
 /// Return where the reject list of the asset is published, if any.
 /// The genesis is already validated, so an invalid global is an internal error.
-fn genesis_reject_list_source_validated(
+pub(crate) fn genesis_reject_list_source_validated(
     asset_schema: AssetSchema,
     genesis: &Genesis,
 ) -> Result<Option<RejectListSource>, Error> {
@@ -726,6 +726,39 @@ fn genesis_reject_list_source_validated(
     source.map_err(|e| Error::Internal {
         details: format!("invalid reject list in a validated genesis: {e}"),
     })
+}
+
+/// The opouts among `check_opouts` with a rejected opout on an unshielded path.
+pub(crate) fn rejected_opouts(
+    ops_dag: &OpsDag,
+    reject_opouts: &HashSet<Opout>,
+    allow_opouts: &HashSet<Opout>,
+    check_opouts: &HashSet<Opout>,
+) -> Result<HashSet<Opout>, Error> {
+    let mut to_reject = HashSet::new();
+    // Shared by the walks: a common history is walked once.
+    let mut rejected = HashMap::new();
+
+    // for each opout we are checking, traverse its ancestor chain
+    for check_opout in check_opouts {
+        // allow shields this path upward: do not traverse this branch further
+        if allow_opouts.contains(check_opout) {
+            continue;
+        }
+        // encountering a reject opout on an unshielded path: reject
+        if reject_opouts.contains(check_opout) {
+            to_reject.insert(*check_opout);
+            continue;
+        }
+        let op_node = ops_dag.op_node(&check_opout.op).ok_or(Error::Internal {
+            details: s!("opout not found in DAG"),
+        })?;
+
+        if history_rejected(ops_dag, reject_opouts, allow_opouts, op_node, &mut rejected) {
+            to_reject.insert(*check_opout);
+        }
+    }
+    Ok(to_reject)
 }
 
 /// Whether an opout the reject list rejects is on an unshielded path, caching each operation.
@@ -970,6 +1003,128 @@ pub(crate) fn pending_claims<const TRANSFER: bool>(
         bridge_location,
         claims,
     }))
+}
+
+/// Confirm the claims. Return the ones not confirmed yet. An expired mint gives
+/// [`Error::MintLockExpired`].
+pub(crate) fn resolve_claims<const TRANSFER: bool>(
+    pending: &mut PendingConsignment<TRANSFER>,
+    resolver: &MintClaimResolver,
+    checked: &CheckedClaimResolver<&MintClaimResolver>,
+    claims: &[Claim],
+) -> Result<Vec<OpId>, Error> {
+    let mut unconfirmed = vec![];
+    for claim in claims {
+        match pending.resolve_claim(checked, claim) {
+            Ok(()) => {}
+            Err(ClaimResolverError::Unconfirmed(opid)) if resolver.is_expired(&opid) => {
+                let Claim::Lock { before_block, .. } = claim;
+                return Err(Error::MintLockExpired {
+                    opid: opid.to_string(),
+                    before_block: *before_block,
+                });
+            }
+            Err(ClaimResolverError::Unconfirmed(opid)) => unconfirmed.push(opid),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(unconfirmed)
+}
+
+/// Prefetch the SPV proof headers. Prefetch the status of each witness without a valid proof,
+/// except `skip`. Keep each failed lookup for the validator to report.
+pub(crate) async fn prefetch_proven(
+    indexer: &Indexer,
+    chain_net: ChainNet,
+    candidates: impl IntoIterator<Item = (RgbTxid, Option<SpvProof>)>,
+    skip: Option<RgbTxid>,
+    status: impl AsyncFn(RgbTxid) -> Result<Result<WitnessStatus, WitnessResolverError>, Error>,
+) -> Result<PreFetchResolver, Error> {
+    let layer1 = chain_net.layer1();
+    let mut cache = HashMap::new();
+    let mut headers = HashMap::new();
+    let mut tx_errors = HashMap::new();
+    let mut header_errors = HashMap::new();
+    for (id, proof) in candidates {
+        if let Some(proof) = proof {
+            let height = proof.block_height;
+            if !headers.contains_key(&height) && !header_errors.contains_key(&height) {
+                match indexer.get_block_header(height).await {
+                    Ok(header) => {
+                        headers.insert(height, header);
+                    }
+                    Err(Error::Aborted) => return Err(Error::Aborted),
+                    Err(e) => {
+                        header_errors.insert(
+                            height,
+                            WitnessResolverError::ResolverIssue(None, e.to_string()),
+                        );
+                    }
+                }
+            }
+            // the validator reports a failed header lookup and does not fetch the TX
+            if header_errors.contains_key(&height) {
+                continue;
+            }
+            if matches!(
+                proof.verified_pos(id, &headers[&height], layer1),
+                Ok(Some(_))
+            ) {
+                continue;
+            }
+        }
+        if Some(id) == skip {
+            continue;
+        }
+        match status(id).await? {
+            Ok(status) => {
+                cache.insert(id, status);
+            }
+            Err(e) => {
+                tx_errors.insert(id, e);
+            }
+        }
+    }
+    Ok(PreFetchResolver::new(cache, chain_net)
+        .with_headers(headers)
+        .with_lookup_errors(tx_errors, header_errors))
+}
+
+/// Check the inputs and outputs of the terminal operations against the reject list.
+pub(crate) fn check_terminal_opouts<const TRANSFER: bool>(
+    consignment: &ValidConsignment<TRANSFER>,
+    reject_opouts: &HashSet<Opout>,
+    allow_opouts: &HashSet<Opout>,
+) -> Result<(), Error> {
+    let terminal_ops = consignment.terminal_ops();
+    let mut origins = HashSet::new();
+    for KnownTransition { opid, transition } in consignment
+        .bundles
+        .iter()
+        .flat_map(|wb| wb.bundle.known_transitions.iter())
+        .filter(|kt| terminal_ops.contains(&kt.opid))
+    {
+        origins.extend(transition.inputs.iter().copied());
+        for (ass_type, typed) in transition.assignments.iter() {
+            for no in 0..typed.len_u16() {
+                origins.insert(Opout::new(*opid, *ass_type, no));
+            }
+        }
+    }
+    let ops_dag = consignment
+        .validation_status()
+        .ops_dag
+        .as_ref()
+        .ok_or_else(|| Error::Internal {
+            details: s!("no operations DAG to check against the reject list"),
+        })?;
+    let rejected = rejected_opouts(ops_dag, reject_opouts, allow_opouts, &origins)?;
+    if rejected.is_empty() {
+        return Ok(());
+    }
+    let mut opouts: Vec<String> = rejected.iter().map(|o| o.to_string()).collect();
+    opouts.sort();
+    Err(Error::ConsignmentRejected { opouts })
 }
 
 /// Whether a received mint pays what the invoice requests. A mint pays only a fungible amount.
@@ -1906,49 +2061,20 @@ impl Wallet {
                 })
                 .collect()
         };
-        let layer1 = self.chain_net().layer1();
-        let mut cache = HashMap::new();
-        let mut headers = HashMap::new();
-        let mut tx_errors = HashMap::new();
-        let mut header_errors = HashMap::new();
-        for (id, proof) in candidates {
-            if let Some(proof) = proof {
-                let height = proof.block_height;
-                if !headers.contains_key(&height) && !header_errors.contains_key(&height) {
-                    match self.indexer().get_block_header(height).await {
-                        Ok(header) => {
-                            headers.insert(height, header);
-                        }
-                        Err(Error::Aborted) => return Err(Error::Aborted),
-                        Err(e) => {
-                            header_errors.insert(height, e.to_string());
-                        }
-                    }
+        prefetch_proven(
+            self.indexer(),
+            self.chain_net(),
+            candidates,
+            None,
+            async |id| match self.fetch_witness_status(id).await {
+                Err(Error::Aborted) => Err(Error::Aborted),
+                res => {
+                    Ok(res
+                        .map_err(|e| WitnessResolverError::ResolverIssue(Some(id), e.to_string())))
                 }
-                // the stock reports a failed header lookup and does not fetch the TX
-                if header_errors.contains_key(&height) {
-                    continue;
-                }
-                if matches!(
-                    proof.verified_pos(id, &headers[&height], layer1),
-                    Ok(Some(_))
-                ) {
-                    continue;
-                }
-            }
-            match self.fetch_witness_status(id).await {
-                Ok(status) => {
-                    cache.insert(id, status);
-                }
-                Err(Error::Aborted) => return Err(Error::Aborted),
-                Err(e) => {
-                    tx_errors.insert(id, e.to_string());
-                }
-            }
-        }
-        Ok(PreFetchResolver::new(cache, self.chain_net())
-            .with_headers(headers)
-            .with_lookup_errors(tx_errors, header_errors))
+            },
+        )
+        .await
     }
 
     /// Return the header at `height`, fetching it once.
@@ -2887,39 +3013,6 @@ impl Wallet {
             ),
         };
         Ok((destination, seal))
-    }
-
-    fn _check_dag(
-        &self,
-        ops_dag: &OpsDag,
-        reject_opouts: &HashSet<Opout>,
-        allow_opouts: &HashSet<Opout>,
-        check_opouts: &HashSet<Opout>,
-    ) -> Result<HashSet<Opout>, Error> {
-        let mut to_reject = HashSet::new();
-        // Shared by the walks: a common history is walked once.
-        let mut rejected = HashMap::new();
-
-        // for each opout we are checking, traverse its ancestor chain
-        for check_opout in check_opouts {
-            // allow shields this path upward: do not traverse this branch further
-            if allow_opouts.contains(check_opout) {
-                continue;
-            }
-            // encountering a reject opout on an unshielded path: reject
-            if reject_opouts.contains(check_opout) {
-                to_reject.insert(*check_opout);
-                continue;
-            }
-            let op_node = ops_dag.op_node(&check_opout.op).ok_or(Error::Internal {
-                details: s!("opout not found in DAG"),
-            })?;
-
-            if history_rejected(ops_dag, reject_opouts, allow_opouts, op_node, &mut rejected) {
-                to_reject.insert(*check_opout);
-            }
-        }
-        Ok(to_reject)
     }
 
     /// Register an output of a TX the wallet builds and return its TXO idx.
@@ -4767,7 +4860,7 @@ impl Wallet {
                     .unwrap();
                 let asset_input_opouts = asset_opouts.keys().cloned().collect();
                 let to_reject =
-                    self._check_dag(&ops_dag, reject_opouts, allow_opouts, &asset_input_opouts)?;
+                    rejected_opouts(&ops_dag, reject_opouts, allow_opouts, &asset_input_opouts)?;
                 if !to_reject.is_empty() {
                     warn!(
                         self.logger,
@@ -4994,21 +5087,7 @@ impl Wallet {
             }
             Err(e) => return Err(e.into()),
         };
-        let mut unconfirmed = vec![];
-        for claim in claims {
-            match pending.resolve_claim(&checked, claim) {
-                Ok(()) => {}
-                Err(ClaimResolverError::Unconfirmed(opid)) if resolver.is_expired(&opid) => {
-                    let Claim::Lock { before_block, .. } = claim;
-                    return Err(Error::MintLockExpired {
-                        opid: opid.to_string(),
-                        before_block: *before_block,
-                    });
-                }
-                Err(ClaimResolverError::Unconfirmed(opid)) => unconfirmed.push(opid),
-                Err(e) => return Err(e.into()),
-            }
-        }
+        let unconfirmed = resolve_claims(pending, &resolver, &checked, claims)?;
         Ok(ClaimsResolution::Resolved {
             evm_client,
             chain_id,
@@ -5801,7 +5880,7 @@ impl Wallet {
         Ok(true)
     }
 
-    fn validation_error(e: ValidationError) -> Error {
+    pub(crate) fn validation_error(e: ValidationError) -> Error {
         match e {
             ValidationError::InvalidConsignment(e) => Error::ConsignmentValidationFailed {
                 details: e.to_string(),
@@ -5841,7 +5920,7 @@ impl Wallet {
         }
         let chain_resolver = self.prefetch_consignment_witnesses(consignment).await?;
         let resolver = OffchainResolverWasm {
-            witness_id,
+            witness_id: Some(witness_id),
             consignment,
             fallback: &chain_resolver,
         };
@@ -5916,7 +5995,7 @@ impl Wallet {
                 },
             })?;
         let resolver = OffchainResolverWasm {
-            witness_id,
+            witness_id: Some(witness_id),
             consignment,
             fallback: &chain_resolver,
         };
@@ -5943,7 +6022,7 @@ impl Wallet {
         if let Some(source) = &reject_list_source {
             let (reject_opouts, allow_opouts) = self._get_reject_list_async(source).await?;
 
-            let to_reject = self._check_dag(
+            let to_reject = rejected_opouts(
                 validation_status
                     .ops_dag
                     .as_ref()
@@ -8372,37 +8451,7 @@ impl Wallet {
             genesis_reject_list_source_validated(asset_schema, &consignment.genesis)?;
         if let Some(source) = &reject_list_source {
             let (reject_opouts, allow_opouts) = self._get_reject_list_async(source).await?;
-            // check from the inputs and outputs of the terminal operations
-            let terminal_ops = consignment.terminal_ops();
-            let mut origins = HashSet::new();
-            for KnownTransition { opid, transition } in consignment
-                .bundles
-                .iter()
-                .flat_map(|wb| wb.bundle.known_transitions.iter())
-                .filter(|kt| terminal_ops.contains(&kt.opid))
-            {
-                origins.extend(transition.inputs.iter().copied());
-                for (ass_type, typed) in transition.assignments.iter() {
-                    for no in 0..typed.len_u16() {
-                        origins.insert(Opout::new(*opid, *ass_type, no));
-                    }
-                }
-            }
-            let rejected = self._check_dag(
-                valid_consignment
-                    .validation_status()
-                    .ops_dag
-                    .as_ref()
-                    .expect("build_ops_dag is true"),
-                &reject_opouts,
-                &allow_opouts,
-                &origins,
-            )?;
-            if !rejected.is_empty() {
-                let mut opouts: Vec<String> = rejected.iter().map(|o| o.to_string()).collect();
-                opouts.sort();
-                return Err(Error::ConsignmentRejected { opouts });
-            }
+            check_terminal_opouts(&valid_consignment, &reject_opouts, &allow_opouts)?;
         }
 
         // rgb-lib fails on the unique asset ID after it validates
@@ -19702,14 +19751,13 @@ mod bfa_tests {
             dag.connect_input(test_opout(parent), test_opout(child).op);
         }
         let check = |opouts: &[u8]| {
-            wallet
-                ._check_dag(
-                    &dag,
-                    &reject,
-                    &allow,
-                    &opouts.iter().map(|b| test_opout(*b)).collect(),
-                )
-                .unwrap()
+            rejected_opouts(
+                &dag,
+                &reject,
+                &allow,
+                &opouts.iter().map(|b| test_opout(*b)).collect(),
+            )
+            .unwrap()
         };
         assert_eq!(check(&[3, 4]), HashSet::from([test_opout(3)]));
         assert_eq!(check(&[5]), HashSet::from([test_opout(5)]));

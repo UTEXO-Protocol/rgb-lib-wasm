@@ -1,0 +1,851 @@
+//! Consignment validation without a wallet.
+
+use super::*;
+
+use crate::wallet::online::{
+    PendingClaims, RejectList, RejectListSource, check_terminal_opouts, connect_indexer,
+    genesis_reject_list_source_validated, parse_reject_list, pending_claims, prefetch_proven,
+    reject_list_from_evm, resolve_claims,
+};
+use crate::wallet::{Indexer, Wallet};
+
+/// Options for the [`validate_consignment`] function.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
+pub struct ValidationOptions {
+    /// Bitcoin network the consignment is expected to be for
+    pub bitcoin_network: BitcoinNetwork,
+    /// TXID of a witness to take from the consignment, without a chain check. It can be
+    /// unbroadcast, or conflict with a broadcast TX.
+    pub offchain_txid: Option<String>,
+}
+
+/// Result of validating a valid RGB consignment, see [`validate_consignment`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
+pub struct ConsignmentValidation {
+    /// ID of the consignment
+    pub consignment_id: String,
+    /// Whether this is a transfer consignment (`false` for a contract consignment)
+    pub is_transfer: bool,
+    /// ID of the asset
+    pub asset_id: String,
+    /// Schema of the asset
+    pub asset_schema: AssetSchema,
+    /// [`ValidationWarning::UnsafeHistory`] lists the witnesses that are unmined or mined above
+    /// this height. `None` lists none, so the consignment can rely on a witness never mined
+    pub safe_height: Option<u32>,
+    /// Witness transactions of the consignment, sorted by TXID
+    pub witnesses: Vec<ValidatedWitness>,
+    /// Validation warnings, empty if there's none
+    pub warnings: Vec<ValidationWarning>,
+}
+
+/// A witness transaction of a validated consignment, see [`ConsignmentValidation::witnesses`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
+pub struct ValidatedWitness {
+    /// TXID of the witness transaction
+    pub txid: String,
+    /// Status of the witness transaction
+    pub status: WitnessValidationStatus,
+    /// Whether this is the [`ValidationOptions::offchain_txid`] witness, taken from the
+    /// consignment without a chain check
+    pub from_consignment: bool,
+}
+
+/// Status of a witness transaction of a validated consignment, see [`ValidatedWitness::status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "camel_case", serde(rename_all_fields = "camelCase"))]
+pub enum WitnessValidationStatus {
+    /// Mined in a block
+    Mined {
+        /// Height of the block
+        height: u32,
+        /// Timestamp of the block
+        timestamp: i64,
+    },
+    /// Not mined: in the mempool, or an unbroadcast witness from the consignment
+    Tentative,
+    /// The resolver reports it as ignored
+    Ignored,
+    /// The resolver reports it as archived, e.g. replaced or double spent
+    Archived,
+}
+
+impl From<WitnessOrd> for WitnessValidationStatus {
+    fn from(ord: WitnessOrd) -> Self {
+        match ord {
+            WitnessOrd::Mined(pos) => Self::Mined {
+                height: pos.height().get(),
+                timestamp: pos.timestamp(),
+            },
+            WitnessOrd::Tentative => Self::Tentative,
+            WitnessOrd::Ignored => Self::Ignored,
+            WitnessOrd::Archived => Self::Archived,
+        }
+    }
+}
+
+/// A warning of a validated consignment, see [`ConsignmentValidation::warnings`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "camel_case", serde(rename_all_fields = "camelCase"))]
+pub enum ValidationWarning {
+    /// Witness transactions mined above the [`ConsignmentValidation::safe_height`], or not mined
+    UnsafeHistory {
+        /// TXIDs of the witness transactions, sorted
+        txids: Vec<String>,
+    },
+    /// The consignment has an invalid SPV proof for a bundle. The validator resolves the witness
+    /// without it
+    InvalidSpvProof {
+        /// ID of the bundle
+        bundle_id: String,
+        /// TXID of the witness transaction
+        txid: String,
+    },
+    /// Another warning
+    Other {
+        /// Warning details
+        details: String,
+    },
+}
+
+impl From<&Warning> for ValidationWarning {
+    fn from(warning: &Warning) -> Self {
+        match warning {
+            Warning::UnsafeHistory(unsafe_history) => {
+                let mut txids: Vec<String> = unsafe_history
+                    .values()
+                    .flatten()
+                    .map(|txid| txid.to_string())
+                    .collect();
+                txids.sort();
+                Self::UnsafeHistory { txids }
+            }
+            Warning::InvalidSpvProof(bundle_id, txid) => Self::InvalidSpvProof {
+                bundle_id: bundle_id.to_string(),
+                txid: txid.to_string(),
+            },
+            Warning::Custom(details) => Self::Other {
+                details: details.clone(),
+            },
+        }
+    }
+}
+
+/// Validate a consignment without a wallet. Check each witness against the chain, except the
+/// [`ValidationOptions::offchain_txid`] one. Confirm mint claims through the EVM RPC of their
+/// chain. Check the terminal operations against the asset's reject list.
+pub async fn validate_consignment(
+    consignment_bytes: &[u8],
+    indexer_config: &IndexerConfig,
+    evm_rpc_urls: &HashMap<u64, String>,
+    min_confirmations: Option<u8>,
+    options: &ValidationOptions,
+) -> Result<ConsignmentValidation, Error> {
+    let indexer_url = indexer_config.url();
+    #[cfg(target_arch = "wasm32")]
+    let _hold = crate::utils::NoStoreHold::new(indexer_url);
+    let indexer = connect_indexer(
+        crate::utils::esplora_indexer(indexer_url),
+        options.bitcoin_network,
+        "not a valid esplora server",
+    )
+    .await?;
+    let safe_height = match min_confirmations {
+        Some(m) => NonZeroU32::new(
+            indexer
+                .get_latest_block_height()
+                .await?
+                .saturating_sub(m as u32)
+                + 1,
+        ),
+        None => None,
+    };
+    let offchain_id = options
+        .offchain_txid
+        .as_deref()
+        .map(|txid| RgbTxid::from_str(txid).map_err(|_| Error::InvalidTxid))
+        .transpose()?;
+    match UniversalFile::load(consignment_bytes) {
+        Ok(UniversalFile::Transfer(c)) => {
+            validate_loaded(
+                &c,
+                &indexer,
+                evm_rpc_urls,
+                safe_height,
+                offchain_id,
+                options,
+            )
+            .await
+        }
+        Ok(UniversalFile::Contract(c)) => {
+            validate_loaded(
+                &c,
+                &indexer,
+                evm_rpc_urls,
+                safe_height,
+                offchain_id,
+                options,
+            )
+            .await
+        }
+        _ => Err(Error::InvalidConsignment),
+    }
+}
+
+async fn validate_loaded<const TRANSFER: bool>(
+    consignment: &Consignment<TRANSFER>,
+    indexer: &Indexer,
+    evm_rpc_urls: &HashMap<u64, String>,
+    safe_height: Option<NonZeroU32>,
+    offchain_id: Option<RgbTxid>,
+    options: &ValidationOptions,
+) -> Result<ConsignmentValidation, Error> {
+    if let Some(txid) = offchain_id
+        && !consignment
+            .bundled_witnesses()
+            .any(|bw| bw.witness_id() == txid)
+    {
+        return Err(Error::OffchainTxidNotFound {
+            txid: txid.to_string(),
+        });
+    }
+
+    let asset_schema = AssetSchema::try_from(consignment.schema_id())?;
+    let chain_net: ChainNet = options.bitcoin_network.into();
+    let config = ValidationConfig {
+        chain_net,
+        build_ops_dag: asset_schema.supports_reject_list(),
+        safe_height,
+    };
+    let mut pending = consignment
+        .clone()
+        .validate_deterministic(&asset_schema.schema_rules(), &config)
+        .map_err(Wallet::validation_error)?;
+
+    if let Some(PendingClaims {
+        bridge_location,
+        claims,
+    }) = pending_claims(&mut pending, asset_schema)?
+    {
+        let BridgeLocation::Evm(EvmContract { chain_id, .. }) = &bridge_location;
+        let url = evm_rpc_urls.get(chain_id).ok_or(Error::NoEvmRpcUrl {
+            chain_id: *chain_id,
+        })?;
+        let resolver =
+            MintClaimResolver::fetch(&EvmClient::new(url), &bridge_location, &claims).await?;
+        let checked = CheckedClaimResolver::with(&resolver, bridge_location)?;
+        let unconfirmed = resolve_claims(&mut pending, &resolver, &checked, &claims)?;
+        if let Some(opid) = unconfirmed.first() {
+            return Err(Error::MintLockNotFound {
+                opid: opid.to_string(),
+            });
+        }
+    }
+
+    let chain = prefetch_proven(
+        indexer,
+        chain_net,
+        consignment
+            .bundled_witnesses()
+            .map(|bw| (bw.witness_id(), bw.spv_proof.clone())),
+        offchain_id,
+        async |id| witness_status(indexer, id).await,
+    )
+    .await?;
+    pending
+        .pending()
+        .resolve_all(&OffchainResolverWasm {
+            witness_id: offchain_id,
+            consignment,
+            fallback: &chain,
+        })
+        .map_err(Wallet::validation_error)?;
+    let valid = pending.finalize();
+
+    if let Some(source) = genesis_reject_list_source_validated(asset_schema, &consignment.genesis)?
+    {
+        let (reject, allow) = fetch_reject_list(&source, evm_rpc_urls).await?;
+        check_terminal_opouts(&valid, &reject, &allow)?;
+    }
+
+    let status = valid.validation_status();
+    let mut witnesses: Vec<ValidatedWitness> = status
+        .tx_ord_map
+        .iter()
+        .map(|(txid, ord)| ValidatedWitness {
+            txid: txid.to_string(),
+            status: (*ord).into(),
+            from_consignment: offchain_id == Some(*txid),
+        })
+        .collect();
+    witnesses.sort_by(|a, b| a.txid.cmp(&b.txid));
+    Ok(ConsignmentValidation {
+        consignment_id: valid.consignment_id().to_string(),
+        is_transfer: TRANSFER,
+        asset_id: valid.contract_id().to_string(),
+        asset_schema,
+        safe_height: safe_height.map(NonZeroU32::get),
+        witnesses,
+        warnings: status
+            .warnings
+            .iter()
+            .map(ValidationWarning::from)
+            .collect(),
+    })
+}
+
+/// The status of a witness, as rgb-ops' esplora resolver reports it.
+async fn witness_status(
+    indexer: &Indexer,
+    id: RgbTxid,
+) -> Result<Result<WitnessStatus, WitnessResolverError>, Error> {
+    let (tx, height, time) = match indexer.get_tx_with_status(&id).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return Ok(Ok(WitnessStatus::Unresolved)),
+        Err(Error::Aborted) => return Err(Error::Aborted),
+        Err(e) => {
+            return Ok(Err(WitnessResolverError::ResolverIssue(
+                Some(id),
+                e.to_string(),
+            )));
+        }
+    };
+    let ord = match height.zip(time) {
+        None => WitnessOrd::Tentative,
+        Some((h, t)) => match NonZeroU32::new(h).and_then(|h| WitnessPos::bitcoin(h, t as i64)) {
+            Some(pos) => WitnessOrd::Mined(pos),
+            None => return Ok(Err(WitnessResolverError::InvalidResolverData)),
+        },
+    };
+    Ok(Ok(WitnessStatus::Resolved(tx, ord)))
+}
+
+/// Fetch the reject list at `source`. Check that an EVM endpoint is on the list's chain.
+async fn fetch_reject_list(
+    source: &RejectListSource,
+    evm_rpc_urls: &HashMap<u64, String>,
+) -> Result<RejectList, Error> {
+    match source {
+        RejectListSource::Url(url) => Ok(parse_reject_list(
+            &crate::abort::race(RejectListClient::new(url)?.get_reject_list()).await?,
+        )
+        .0),
+        RejectListSource::Evm(EvmContract { chain_id, address }) => {
+            let url = evm_rpc_urls.get(chain_id).ok_or(Error::NoEvmRpcUrl {
+                chain_id: *chain_id,
+            })?;
+            let client = EvmClient::new(url);
+            let actual = client.chain_id().await?;
+            if actual != *chain_id {
+                return Err(Error::EvmChainIdMismatch {
+                    expected: *chain_id,
+                    actual,
+                });
+            }
+            reject_list_from_evm(&client.reject_list_entries(address).await?)
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::wallet::online::fake_esplora;
+    use bdk_wallet::bitcoin::{CompactTarget, block::Version, consensus::serialize};
+    use std::sync::Mutex;
+
+    const SEND_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/inspection/send.rgbc");
+    const MINT_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/inspection/mint.rgbc");
+    const REGTEST: &[u8] = b"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206";
+    const MAINNET: &[u8] = b"000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f";
+    const TIME: u32 = 1_700_000_000;
+
+    #[derive(Clone, Copy)]
+    enum Chain {
+        Mined(u32),
+        Fails,
+    }
+
+    type Hits = Arc<Mutex<HashMap<String, usize>>>;
+
+    /// The send fixture without SPV proofs.
+    fn send() -> RgbTransfer {
+        without_proofs(SEND_FIXTURE)
+    }
+
+    /// The BFA mint fixture without SPV proofs.
+    fn mint() -> RgbTransfer {
+        without_proofs(MINT_FIXTURE)
+    }
+
+    fn without_proofs(fixture: &[u8]) -> RgbTransfer {
+        let mut transfer = RgbTransfer::load(fixture).unwrap();
+        for wb in transfer.bundles.iter_mut() {
+            wb.spv_proof = None;
+        }
+        transfer
+    }
+
+    /// A fake esplora at tip 110. It serves the given witnesses and headers, and counts requests.
+    fn esplora(
+        txs: Vec<(RgbTxid, Chain)>,
+        headers: Vec<(u32, Option<BlockHeader>)>,
+        genesis: &'static [u8],
+    ) -> (IndexerConfig, Hits) {
+        let (send, mint) = (send(), mint());
+        let raw: HashMap<String, Vec<u8>> = send
+            .bundled_witnesses()
+            .chain(mint.bundled_witnesses())
+            .map(|bw| (bw.witness_id().to_string(), serialize(&bw.tx)))
+            .collect();
+        let hits: Hits = Arc::new(Mutex::new(HashMap::new()));
+        let counter = hits.clone();
+        let txs: HashMap<String, Chain> =
+            txs.into_iter().map(|(id, c)| (id.to_string(), c)).collect();
+        let by_hash: HashMap<String, BlockHeader> = headers
+            .iter()
+            .filter_map(|(_, h)| h.map(|h| (h.block_hash().to_string(), h)))
+            .collect();
+        let headers: HashMap<u32, Option<BlockHeader>> = headers.into_iter().collect();
+        let url = fake_esplora(move |path| {
+            *counter.lock().unwrap().entry(path.to_string()).or_default() += 1;
+            let ok = |body: Vec<u8>| ("200 OK", body);
+            let parts: Vec<&str> = path.split('/').collect();
+            match parts.as_slice() {
+                [.., "block-height", "0"] => ok(genesis.to_vec()),
+                [.., "blocks", "tip", "height"] => ok(b"110".to_vec()),
+                [.., "block-height", h] => match headers.get(&h.parse().unwrap()) {
+                    Some(Some(header)) => ok(header.block_hash().to_string().into_bytes()),
+                    Some(None) => ("400 Bad Request", vec![]),
+                    None => ("404 Not Found", vec![]),
+                },
+                [.., "block", hash, "header"] => {
+                    ok(hex::encode(serialize(&by_hash[*hash])).into_bytes())
+                }
+                [.., "tx", id, kind] => match (txs.get(*id), *kind) {
+                    (Some(Chain::Fails), _) => ("400 Bad Request", vec![]),
+                    (Some(Chain::Mined(_)), "raw") => ok(raw[*id].clone()),
+                    (Some(Chain::Mined(h)), _) => ok(format!(
+                        r#"{{"confirmed":true,"block_height":{h},"block_time":{TIME}}}"#
+                    )
+                    .into_bytes()),
+                    _ => ("404 Not Found", vec![]),
+                },
+                _ => ("404 Not Found", vec![]),
+            }
+        });
+        (IndexerConfig::Esplora { url }, hits)
+    }
+
+    fn hits(hits: &Hits, id: RgbTxid) -> usize {
+        let hits = hits.lock().unwrap();
+        hits.iter()
+            .filter(|(p, _)| p.contains(&id.to_string()))
+            .map(|(_, n)| n)
+            .sum()
+    }
+
+    /// The witness of the terminal operations and the history witness of `send.rgbc`.
+    fn witnesses() -> (RgbTxid, RgbTxid) {
+        let transfer = send();
+        let terminal_ops = transfer.terminal_ops();
+        let (terminal, history): (Vec<_>, Vec<_>) = transfer.bundles.iter().partition(|wb| {
+            wb.bundle
+                .known_transitions
+                .iter()
+                .any(|kt| terminal_ops.contains(&kt.opid))
+        });
+        assert_eq!((terminal.len(), history.len()), (1, 1));
+        (terminal[0].witness_id(), history[0].witness_id())
+    }
+
+    fn validate(
+        bytes: &[u8],
+        indexer: &IndexerConfig,
+        min_confirmations: Option<u8>,
+        offchain_txid: Option<String>,
+    ) -> Result<ConsignmentValidation, Error> {
+        crate::block_on(validate_consignment(
+            bytes,
+            indexer,
+            &HashMap::new(),
+            min_confirmations,
+            &ValidationOptions {
+                bitcoin_network: BitcoinNetwork::Regtest,
+                offchain_txid,
+            },
+        ))
+    }
+
+    fn save(consignment: impl FileContent) -> Vec<u8> {
+        let mut bytes = vec![];
+        consignment.save(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn with_proof(height: u32, txid: RgbTxid) -> (Vec<u8>, BlockHeader) {
+        let mut transfer = send();
+        transfer.modify_bundle(txid, |wb| {
+            wb.spv_proof = Some(SpvProof {
+                block_height: NonZeroU32::new(height).unwrap(),
+                pos: 0,
+                merkle: Confined::try_from(vec![]).unwrap(),
+            })
+        });
+        let header = BlockHeader {
+            version: Version::ONE,
+            prev_blockhash: BlockHash::all_zeros(),
+            merkle_root: TxMerkleNode::from_byte_array(txid.to_byte_array()),
+            time: TIME,
+            bits: CompactTarget::from_consensus(0x207fffff),
+            nonce: 0,
+        };
+        (save(transfer), header)
+    }
+
+    fn mined(txid: RgbTxid, height: u32) -> ValidatedWitness {
+        ValidatedWitness {
+            txid: txid.to_string(),
+            status: WitnessValidationStatus::Mined {
+                height,
+                timestamp: TIME as i64,
+            },
+            from_consignment: false,
+        }
+    }
+
+    fn sorted(mut witnesses: Vec<ValidatedWitness>) -> Vec<ValidatedWitness> {
+        witnesses.sort_by(|a, b| a.txid.cmp(&b.txid));
+        witnesses
+    }
+
+    fn failed(result: Result<ConsignmentValidation, Error>) -> bool {
+        matches!(result, Err(Error::ConsignmentValidationFailed { .. }))
+    }
+
+    fn network(result: Result<ConsignmentValidation, Error>) -> bool {
+        matches!(result, Err(Error::Network { .. }))
+    }
+
+    #[test]
+    fn validate_consignment_fail() {
+        let send_bytes = save(send());
+        let (terminal, history) = witnesses();
+        let all_mined = vec![(terminal, Chain::Mined(110)), (history, Chain::Mined(100))];
+        let (indexer, _) = esplora(all_mined.clone(), vec![], REGTEST);
+
+        assert_eq!(
+            validate(b"not a consignment", &indexer, None, None),
+            Err(Error::InvalidConsignment)
+        );
+        // the magic of the validated copy that rgb-lib keeps
+        let mut validated = send_bytes.clone();
+        assert_eq!(&validated[4..7], b"TFR");
+        validated[4..7].copy_from_slice(b"VTF");
+        serde_json::to_writer(&mut validated, &ValidationStatus::default()).unwrap();
+        assert_eq!(
+            validate(&validated, &indexer, None, None),
+            Err(Error::InvalidConsignment)
+        );
+        let schema = save(NonInflatableAsset::schema_definition());
+        assert_eq!(
+            validate(&schema, &indexer, None, None),
+            Err(Error::InvalidConsignment)
+        );
+        assert_eq!(
+            validate(&send_bytes, &indexer, None, Some(s!("invalid"))),
+            Err(Error::InvalidTxid)
+        );
+        let zeros = "0".repeat(64);
+        assert_eq!(
+            validate(&send_bytes, &indexer, None, Some(zeros.clone())),
+            Err(Error::OffchainTxidNotFound { txid: zeros })
+        );
+        let contract = save(send().into_contract());
+        assert_eq!(
+            validate(&contract, &indexer, None, Some(terminal.to_string())),
+            Err(Error::OffchainTxidNotFound {
+                txid: terminal.to_string()
+            })
+        );
+        // a contract that carries the bundles
+        let transfer = send();
+        let mut contract = transfer.clone().into_contract();
+        contract.bundles = transfer.bundles.clone();
+        assert!(failed(validate(&save(contract), &indexer, None, None)));
+        // a tampered transition
+        let mut transfer = send();
+        let bundle = &mut transfer.bundles[0].bundle;
+        let mut kts = bundle.known_transitions.to_vec();
+        kts[0].transition.nonce ^= 1;
+        bundle.known_transitions = Confined::try_from(kts).unwrap();
+        assert!(failed(validate(&save(transfer), &indexer, None, None)));
+
+        let (mainnet, _) = esplora(all_mined, vec![], MAINNET);
+        assert!(matches!(
+            validate(&send_bytes, &mainnet, None, None),
+            Err(Error::InvalidIndexer { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_consignment_witnesses() {
+        let (terminal, history) = witnesses();
+        let send = send();
+        let send_bytes = save(send.clone());
+        let both = vec![(terminal, Chain::Mined(110)), (history, Chain::Mined(100))];
+        let (indexer, _) = esplora(both, vec![], REGTEST);
+
+        // both mined
+        let valid = validate(&send_bytes, &indexer, None, None).unwrap();
+        assert_eq!(
+            valid,
+            ConsignmentValidation {
+                consignment_id: send.consignment_id().to_string(),
+                is_transfer: true,
+                asset_id: send.contract_id().to_string(),
+                asset_schema: AssetSchema::Nia,
+                safe_height: None,
+                witnesses: sorted(vec![mined(terminal, 110), mined(history, 100)]),
+                warnings: vec![],
+            }
+        );
+        // a witness above the safe height
+        let valid = validate(&send_bytes, &indexer, Some(6), None).unwrap();
+        assert_eq!(valid.safe_height, Some(105));
+        assert_eq!(
+            valid.warnings,
+            vec![ValidationWarning::UnsafeHistory {
+                txids: vec![terminal.to_string()]
+            }]
+        );
+        let valid = validate(&send_bytes, &indexer, Some(1), None).unwrap();
+        assert_eq!((valid.safe_height, valid.warnings), (Some(110), vec![]));
+        assert!(
+            validate(&send_bytes, &indexer, Some(0), None)
+                .unwrap()
+                .warnings
+                .is_empty()
+        );
+        // a contract has no witness
+        let contract = save(send.clone().into_contract());
+        let valid = validate(&contract, &indexer, Some(1), None).unwrap();
+        assert!(!valid.is_transfer && valid.witnesses.is_empty() && valid.warnings.is_empty());
+
+        // a history witness absent from the chain
+        let (indexer, _) = esplora(vec![(terminal, Chain::Mined(110))], vec![], REGTEST);
+        assert!(failed(validate(&send_bytes, &indexer, None, None)));
+        // an unbroadcast terminal witness
+        let (indexer, _) = esplora(vec![(history, Chain::Mined(100))], vec![], REGTEST);
+        assert!(failed(validate(&send_bytes, &indexer, None, None)));
+
+        // an unbroadcast transfer accepted through the offchain TXID, never asked to the indexer
+        let txs = vec![(terminal, Chain::Fails), (history, Chain::Mined(100))];
+        let (indexer, requests) = esplora(txs, vec![], REGTEST);
+        let offchain = Some(terminal.to_string());
+        let valid = validate(&send_bytes, &indexer, None, offchain.clone()).unwrap();
+        let tentative = ValidatedWitness {
+            txid: terminal.to_string(),
+            status: WitnessValidationStatus::Tentative,
+            from_consignment: true,
+        };
+        assert_eq!(
+            valid.witnesses,
+            sorted(vec![tentative, mined(history, 100)])
+        );
+        for min_confirmations in [0, 1] {
+            let valid = validate(
+                &send_bytes,
+                &indexer,
+                Some(min_confirmations),
+                offchain.clone(),
+            );
+            assert_eq!(
+                valid.unwrap().warnings,
+                vec![ValidationWarning::UnsafeHistory {
+                    txids: vec![terminal.to_string()]
+                }]
+            );
+        }
+        assert_eq!(hits(&requests, terminal), 0);
+        // the history is still checked
+        let (indexer, _) = esplora(vec![(terminal, Chain::Fails)], vec![], REGTEST);
+        assert!(failed(validate(&send_bytes, &indexer, None, offchain)));
+
+        // a failed lookup and a mined height of 0 are indexer failures
+        let txs = vec![(terminal, Chain::Mined(110)), (history, Chain::Fails)];
+        let (indexer, _) = esplora(txs, vec![], REGTEST);
+        assert!(network(validate(&send_bytes, &indexer, None, None)));
+        let txs = vec![(terminal, Chain::Mined(110)), (history, Chain::Mined(0))];
+        let (indexer, _) = esplora(txs, vec![], REGTEST);
+        assert!(network(validate(&send_bytes, &indexer, None, None)));
+    }
+
+    #[test]
+    fn validate_consignment_spv() {
+        let (terminal, history) = witnesses();
+        let both = vec![(terminal, Chain::Mined(110)), (history, Chain::Mined(100))];
+
+        // a valid proof spares the TX lookup
+        let (bytes, header) = with_proof(7, history);
+        let (indexer, requests) = esplora(both.clone(), vec![(7, Some(header))], REGTEST);
+        let valid = validate(&bytes, &indexer, None, None).unwrap();
+        assert_eq!(
+            valid.witnesses,
+            sorted(vec![mined(terminal, 110), mined(history, 7)])
+        );
+        assert!(valid.warnings.is_empty());
+        assert_eq!(hits(&requests, history), 0);
+
+        // an invalid proof gives a warning
+        let mut wrong = header;
+        wrong.merkle_root = TxMerkleNode::all_zeros();
+        let (indexer, _) = esplora(both.clone(), vec![(7, Some(wrong))], REGTEST);
+        let valid = validate(&bytes, &indexer, None, None).unwrap();
+        let bundle_id = RgbTransfer::load(&bytes[..])
+            .unwrap()
+            .bundles
+            .iter()
+            .find(|wb| wb.witness_id() == history)
+            .unwrap()
+            .bundle
+            .bundle_id();
+        assert_eq!(
+            valid.warnings,
+            vec![ValidationWarning::InvalidSpvProof {
+                bundle_id: bundle_id.to_string(),
+                txid: history.to_string()
+            }]
+        );
+
+        // a failed header lookup is an indexer failure
+        let (indexer, requests) = esplora(both, vec![(7, None)], REGTEST);
+        assert!(network(validate(&bytes, &indexer, None, None)));
+        assert_eq!(hits(&requests, history), 0);
+
+        // the proof of the offchain witness is checked, its TX is not fetched
+        let (bytes, mut header) = with_proof(8, terminal);
+        header.merkle_root = TxMerkleNode::all_zeros();
+        let txs = vec![(terminal, Chain::Fails), (history, Chain::Mined(100))];
+        let (indexer, requests) = esplora(txs, vec![(8, Some(header))], REGTEST);
+        let valid = validate(&bytes, &indexer, None, Some(terminal.to_string())).unwrap();
+        assert!(
+            valid
+                .witnesses
+                .iter()
+                .any(|w| w.txid == terminal.to_string()
+                    && w.from_consignment
+                    && w.status == WitnessValidationStatus::Tentative)
+        );
+        assert!(matches!(
+            valid.warnings.as_slice(),
+            [ValidationWarning::InvalidSpvProof { txid, .. }] if *txid == terminal.to_string()
+        ));
+        assert_eq!(hits(&requests, terminal), 0);
+        assert_eq!(requests.lock().unwrap().get("/block-height/8"), Some(&1));
+    }
+
+    #[test]
+    fn validate_consignment_mint() {
+        use crate::api::evm::tests::{
+            funds_in_call, mock_eth_call_hits, mock_finalized_block, mock_rpc,
+        };
+
+        let mint = mint();
+        let bytes = save(mint.clone());
+        let txs = mint
+            .bundled_witnesses()
+            .map(|bw| (bw.witness_id(), Chain::Mined(100)))
+            .collect();
+        let (indexer, _) = esplora(txs, vec![], REGTEST);
+        let config = ValidationConfig {
+            chain_net: ChainNet::BitcoinRegtest,
+            build_ops_dag: false,
+            safe_height: None,
+        };
+        let mut pending = mint
+            .clone()
+            .validate_deterministic(&AssetSchema::Bfa.schema_rules(), &config)
+            .unwrap();
+        let claims = pending_claims(&mut pending, AssetSchema::Bfa)
+            .unwrap()
+            .unwrap()
+            .claims;
+        let [
+            Claim::Lock {
+                opid,
+                witness_id,
+                amount,
+                ..
+            },
+        ] = claims[..]
+        else {
+            panic!("one claim expected: {claims:?}");
+        };
+        let call = funds_in_call(&LockId::with(opid, witness_id), amount);
+        let run = |urls: HashMap<u64, String>| {
+            crate::block_on(validate_consignment(
+                &bytes,
+                &indexer,
+                &urls,
+                None,
+                &ValidationOptions {
+                    bitcoin_network: BitcoinNetwork::Regtest,
+                    offchain_txid: None,
+                },
+            ))
+        };
+        // the node on `chain`, finalized at `finalized`, with the lock recorded in block `record`
+        let check = |chain: &str, finalized: u64, record: u64| {
+            let mut server = mockito::Server::new();
+            let _chain_id = mock_rpc(
+                &mut server,
+                r#"{"method":"eth_chainId"}"#,
+                &format!(r#""result":"{chain}""#),
+            );
+            let _finalized = mock_finalized_block(&mut server, finalized);
+            let _record = mock_eth_call_hits(
+                &mut server,
+                &format!("0x{finalized:x}"),
+                &call,
+                &format!("0x{record:064x}"),
+                usize::from(chain == "0x7a69"),
+            );
+            // a lock that is not final does not count
+            let latest =
+                mock_eth_call_hits(&mut server, "latest", &call, &format!("0x{:064x}", 1), 0);
+            let result = run(HashMap::from([(31337, server.url())]));
+            latest.assert();
+            result
+        };
+
+        assert_eq!(
+            run(HashMap::new()),
+            Err(Error::NoEvmRpcUrl { chain_id: 31337 })
+        );
+        assert_eq!(
+            check("0x1", 0x20, 1),
+            Err(Error::EvmChainIdMismatch {
+                expected: 31337,
+                actual: 1
+            })
+        );
+        assert_eq!(
+            check("0x7a69", 1, 0),
+            Err(Error::MintLockNotFound {
+                opid: opid.to_string()
+            })
+        );
+        assert!(matches!(
+            check("0x7a69", 0xffffffff, 0),
+            Err(Error::MintLockExpired { .. })
+        ));
+        let valid = check("0x7a69", 0x20, 1).unwrap();
+        assert_eq!(valid.asset_schema, AssetSchema::Bfa);
+        assert_eq!(valid.asset_id, mint.contract_id().to_string());
+        assert_eq!(valid.witnesses, vec![mined(witness_id, 100)]);
+    }
+}
