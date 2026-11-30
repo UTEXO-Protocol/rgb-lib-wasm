@@ -1,21 +1,21 @@
+//! Receive tests that use crate internals.
+
 use std::{collections::HashMap, str::FromStr};
 
 use wasm_bindgen_test::*;
 
-wasm_bindgen_test_configure!(run_in_browser);
-
-mod utils;
-
+use super::test_bfa::utils::*;
 use rgb_lib_wasm::bitcoin::psbt::Psbt;
+use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
 use rgb_lib_wasm::no_wallet::script_buf_from_recipient_id;
+use rgb_lib_wasm::wallet::TransferKind;
 use rgb_lib_wasm::wallet::{
     Balance, DatabaseType, Online, ReceiveData, Recipient, SinglesigKeys, Wallet, WalletData,
 };
 use rgb_lib_wasm::{
     AssetSchema, Assignment, BitcoinNetwork, Error, FileContent, RgbTransfer, RgbTxid,
-    TransferKind, TransferStatus, WitnessVersion, bitcoin::Amount, generate_keys,
+    TransferStatus, bitcoin::Amount,
 };
-use utils::*;
 
 fn test_wallet_data(schemas: Vec<AssetSchema>) -> (WalletData, SinglesigKeys) {
     let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
@@ -32,21 +32,6 @@ fn test_wallet_data(schemas: Vec<AssetSchema>) -> (WalletData, SinglesigKeys) {
         },
         SinglesigKeys::from_keys(&keys, None),
     )
-}
-
-async fn create_utxos(wallet: &mut Wallet, online: &Online, num: u8) {
-    let unsigned = wallet
-        .create_utxos_begin(online.clone(), true, false, Some(num), None, 1, true, false)
-        .await
-        .unwrap();
-    let signed = wallet.sign_psbt(unsigned, None).unwrap();
-    wallet
-        .create_utxos_end(online.clone(), signed)
-        .await
-        .unwrap();
-    mine_blocks(1).await;
-    wait_for_esplora_sync().await;
-    full_sync(wallet, &online).await;
 }
 
 async fn new_wallet() -> (Wallet, Online) {

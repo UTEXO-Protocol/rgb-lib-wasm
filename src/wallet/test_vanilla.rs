@@ -9,8 +9,7 @@ use crate::wallet::offline::test_wallet::assert_no_partial_change;
 use crate::wallet::online::assert_abort_restores;
 use crate::wallet::vss::VssBackupConfig;
 use crate::wallet::{
-    Online, Outpoint, PendingVanillaTx, SyncKeychain, SyncOptions, SyncStrategy, TransactionType,
-    Wallet,
+    Online, Outpoint, SyncKeychain, SyncOptions, SyncStrategy, TransactionType, Wallet,
 };
 use crate::{AbortController, AssetSchema, Error, TransferStatus, WalletTransactionType};
 use bdk_wallet::KeychainKind;
@@ -78,12 +77,13 @@ fn no_row(w: &Wallet, txid: &str) -> bool {
         .is_none()
 }
 
-fn pending(w: &Wallet) -> Vec<PendingVanillaTx> {
-    w.list_pending_vanilla_txs().unwrap()
+fn pending(w: &Wallet) -> Vec<(String, WalletTransactionType)> {
+    let txs = w.list_pending_vanilla_txs().unwrap();
+    txs.into_iter().map(|p| (p.txid, p.r#type)).collect()
 }
 
 fn pending_types(w: &Wallet) -> Vec<WalletTransactionType> {
-    pending(w).into_iter().map(|p| p.r#type).collect()
+    pending(w).into_iter().map(|(_, t)| t).collect()
 }
 
 fn reserved(w: &Wallet) -> Vec<OutPoint> {
@@ -603,7 +603,7 @@ async fn send_btc_reports_a_failed_save() {
         .await;
     crate::utils::FAULT.with(|f| f.set(None));
     assert!(
-        matches!(res, Err(Error::Persistence { ref details })
+        matches!(res, Err(Error::Database { ref details })
             if details.contains("IndexedDB keeps snapshot")
                 && details.contains("fault injected in send_btc")),
         "{res:?}"
@@ -619,7 +619,7 @@ async fn send_btc_reports_a_failed_save() {
         .await;
     ABORT_AT.with_borrow_mut(|at| *at = None);
     assert!(
-        matches!(res, Err(Error::Persistence { ref details })
+        matches!(res, Err(Error::Database { ref details })
             if details.contains("IndexedDB keeps snapshot") && details.ends_with("Aborted")),
         "{res:?}"
     );
@@ -629,7 +629,7 @@ async fn send_btc_reports_a_failed_save() {
         .with_abort(Some(controller.signal()), async |w| {
             let res = w.send_btc(online, rcv_address(), AMOUNT, 1, true).await;
             assert!(
-                matches!(res, Err(Error::Persistence { ref details })
+                matches!(res, Err(Error::Database { ref details })
                     if details.contains("IndexedDB keeps snapshot")
                         && !details.contains("fault")
                         && !details.contains("Aborted")),
@@ -640,7 +640,7 @@ async fn send_btc_reports_a_failed_save() {
         })
         .await;
     assert!(
-        matches!(res, Err(Error::Persistence { ref details })
+        matches!(res, Err(Error::Database { ref details })
             if details.contains("IndexedDB keeps snapshot") && details.ends_with("; Aborted")),
         "{res:?}"
     );

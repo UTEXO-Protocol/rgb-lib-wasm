@@ -210,10 +210,7 @@ impl super::Wallet {
     /// Restore the wallet and the RGB stock from a backup payload. Both restore paths use it.
     fn restore_payload(&mut self, payload: WalletBackupPayload) -> Result<(), Error> {
         if payload.manifest.bitcoin_network != self.wallet_data.bitcoin_network {
-            return Err(Error::BackupNetworkMismatch {
-                backup_network: payload.manifest.bitcoin_network,
-                wallet_network: self.wallet_data.bitcoin_network,
-            });
+            return Err(Error::BitcoinNetworkMismatch);
         }
         // Without a BDK changeset the restore skips the descriptor check.
         if payload.bdk_changeset.is_none() && self.bdk_database.get_data().is_some() {
@@ -285,7 +282,7 @@ pub async fn restore_backup(
     );
     if super::idb_store::snapshot_exists(&key)
         .await
-        .map_err(|details| Error::Persistence { details })?
+        .map_err(|details| Error::Database { details })?
     {
         return Err(Error::WalletDirAlreadyExists { path: key });
     }
@@ -419,8 +416,9 @@ impl super::Wallet {
     }
 
     /// Download and restore wallet state from the configured backup store.
-    /// A restore that fails changes nothing. When only the save fails, the restored state stays in memory and the call returns a persistence error.
-    /// A backup of another network gives [`Error::BackupNetworkMismatch`].
+    /// A failed restore changes nothing, unless only the save fails.
+    /// Then the restored state stays in memory and the call returns [`Error::Database`].
+    /// A backup of another network gives [`Error::BitcoinNetworkMismatch`].
     pub async fn restore_from_store(&mut self) -> Result<(), Error> {
         let target = self.backup_target()?;
         let _guard = target.lock.lock().await;
@@ -865,10 +863,7 @@ mod tests {
             wallet_from_payload(open_backup(&backup_bytes, password).unwrap(), ":memory:").unwrap();
 
         rebuilt.online_data = Some(OnlineData::for_test(indexer_url));
-        let online = Online {
-            id: 1,
-            indexer_url: indexer_url.to_string(),
-        };
+        let online = Online { id: 1 };
         let result = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -920,10 +915,7 @@ mod tests {
             .expiration;
 
         wallet.online_data = Some(OnlineData::for_test(indexer_url));
-        let online = Online {
-            id: 1,
-            indexer_url: indexer_url.to_string(),
-        };
+        let online = Online { id: 1 };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1017,10 +1009,7 @@ mod tests {
         let [(expired_idx, _), (pending_idx, pending_input)] = <[_; 2]>::try_from(seeded).unwrap();
 
         wallet.online_data = Some(OnlineData::for_test(indexer_url));
-        let online = Online {
-            id: 1,
-            indexer_url: indexer_url.to_string(),
-        };
+        let online = Online { id: 1 };
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -1266,16 +1255,7 @@ mod tests {
 
         let err = assert_failed_restore_keeps_wallet(&mut wallet, &payload);
 
-        assert!(
-            matches!(
-                err,
-                Error::BackupNetworkMismatch {
-                    backup_network: crate::BitcoinNetwork::Signet,
-                    wallet_network: crate::BitcoinNetwork::Regtest
-                }
-            ),
-            "{err:?}"
-        );
+        assert!(matches!(err, Error::BitcoinNetworkMismatch), "{err:?}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1432,20 +1412,8 @@ mod tests {
 
         let err = block_on(s.restore_from_store()).unwrap_err();
 
-        assert!(
-            matches!(
-                err,
-                Error::BackupNetworkMismatch {
-                    backup_network: Regtest,
-                    wallet_network: Signet
-                }
-            ),
-            "{err:?}"
-        );
-        assert_eq!(
-            err.to_string(),
-            "Backup network Regtest does not match the wallet network Signet"
-        );
+        assert!(matches!(err, Error::BitcoinNetworkMismatch), "{err:?}");
+        assert_eq!(err.to_string(), "Bitcoin network mismatch");
         assert_eq!(s.serialize_backup_payload().unwrap(), before);
         assert_eq!(*s.backup_versions.borrow(), versions);
     }

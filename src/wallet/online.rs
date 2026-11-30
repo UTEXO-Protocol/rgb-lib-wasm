@@ -122,6 +122,7 @@ type TransferEndData = (
 
 /// Collection of different RGB assignments.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct AssignmentsCollection {
     /// Fungible assignments
     pub fungible: u64,
@@ -1600,6 +1601,9 @@ pub struct OnlineOptions {
     /// media file in the database must be in the wallet. A mismatch returns
     /// [`Error::Inconsistency`].
     pub skip_consistency_check: bool,
+    /// Number of addresses before the last used (or last revealed if none) address to sync when
+    /// doing an automatic FastSync for the vanilla keychain
+    pub vanilla_sync_lookback: u32,
     /// Seconds after a witness receive fails during which the wallet keeps its script.
     /// A payment to the script in that time becomes an ordinary UTXO.
     /// 0 drops the script at the next sync after the fail.
@@ -1619,11 +1623,7 @@ pub struct OnlineOptions {
     /// ([`Error::InvalidEvmChain`]).
     ///
     /// Only used when the wallet supports the [`AssetSchema::Bfa`] schema.
-    #[serde(default, deserialize_with = "deserialize_evm_chains")]
     pub evm_chains: HashMap<u64, EvmChain>,
-    /// Number of addresses before the last used (or last revealed if none) address to sync when
-    /// doing an automatic FastSync for the vanilla keychain
-    pub vanilla_sync_lookback: u32,
 }
 
 impl std::fmt::Debug for OnlineOptions {
@@ -1631,13 +1631,13 @@ impl std::fmt::Debug for OnlineOptions {
         f.debug_struct("OnlineOptions")
             .field("indexer_config", &self.indexer_config)
             .field("skip_consistency_check", &self.skip_consistency_check)
+            .field("vanilla_sync_lookback", &self.vanilla_sync_lookback)
             .field(
                 "failed_witness_receive_grace_secs",
                 &self.failed_witness_receive_grace_secs,
             )
             .field("proxy_auth_keys", &self.proxy_auth_keys.keys())
             .field("evm_chains", &self.evm_chains)
-            .field("vanilla_sync_lookback", &self.vanilla_sync_lookback)
             .finish()
     }
 }
@@ -1663,55 +1663,6 @@ pub struct EvmChain {
     /// A received mint further than this is refused, unless its lock is already recorded. Minting
     /// refuses it too (see [`Wallet::mint_begin`]). A value below 2 refuses every mint.
     pub max_mint_lock_blocks: u64,
-}
-
-/// Read the chain IDs of [`OnlineOptions::evm_chains`] from object keys, which are strings.
-fn deserialize_evm_chains<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<HashMap<u64, EvmChain>, D::Error> {
-    HashMap::<String, EvmChain>::deserialize(deserializer)?
-        .into_iter()
-        .map(|(chain_id, chain)| Ok((chain_id.parse().map_err(de::Error::custom)?, chain)))
-        .collect()
-}
-
-/// Indexer the wallet connects to, see [`OnlineOptions::indexer_config`].
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub enum IndexerConfig {
-    /// An indexer implementing the esplora protocol.
-    Esplora {
-        /// URL of the esplora server
-        url: String,
-    },
-}
-
-impl IndexerConfig {
-    /// URL of the indexer.
-    pub fn url(&self) -> &str {
-        match self {
-            Self::Esplora { url } => url,
-        }
-    }
-
-    /// Protocol the indexer speaks.
-    pub fn protocol(&self) -> IndexerProtocol {
-        match self {
-            Self::Esplora { .. } => IndexerProtocol::Esplora,
-        }
-    }
-}
-
-/// Indexer protocol
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub enum IndexerProtocol {
-    /// An indexer implementing the esplora protocol
-    Esplora,
-}
-
-impl fmt::Display for IndexerProtocol {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{self:?}")
-    }
 }
 
 pub(crate) async fn connect_indexer(
@@ -1860,13 +1811,13 @@ impl RefreshResultTrait for RefreshResult {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub enum RefreshTransferStatus {
     /// Waiting for the counterparty to take action
-    WaitingCounterparty = 1,
+    WaitingCounterparty,
     /// Waiting for the safe height to be reached
-    WaitingSafeHeight = 6,
+    WaitingSafeHeight,
     /// Waiting for the transfer transaction to be broadcasted
-    WaitingBroadcast = 7,
+    WaitingBroadcast,
     /// Waiting for the transfer transaction to reach the minimum number of confirmations
-    WaitingConfirmations = 2,
+    WaitingConfirmations,
 }
 
 impl TryFrom<TransferStatus> for RefreshTransferStatus {
@@ -2094,8 +2045,7 @@ impl Wallet {
 
     pub(crate) fn check_online(&self, online: Online) -> Result<(), Error> {
         if let Some(online_data) = &self.online_data {
-            if online_data.id != online.id || online_data.indexer_config.url() != online.indexer_url
-            {
+            if online_data.id != online.id {
                 error!(self.logger, "Cannot change online object");
                 return Err(Error::CannotChangeOnline);
             }
@@ -3407,6 +3357,15 @@ impl Wallet {
     }
 }
 
+/// Give a new connection an ID that differs from the current one.
+/// On wasm the clock has a resolution of one second.
+fn next_online_id(now: u64, current: Option<u64>) -> u64 {
+    match current {
+        Some(c) if c >= now => c.wrapping_add(1),
+        _ => now,
+    }
+}
+
 impl Wallet {
     async fn _go_online_wasm(
         &self,
@@ -3414,11 +3373,11 @@ impl Wallet {
     ) -> Result<(Online, OnlineData), Error> {
         let proxy_auth_keys = parse_proxy_auth_keys(&online_options.proxy_auth_keys)?;
         let indexer_url = online_options.indexer_config.url().to_string();
-        let online_id = now().unix_timestamp_nanos() as u64;
-        let online = Online {
-            id: online_id,
-            indexer_url: indexer_url.clone(),
-        };
+        let online_id = next_online_id(
+            now().unix_timestamp_nanos() as u64,
+            self.online_data.as_ref().map(|d| d.id),
+        );
+        let online = Online { id: online_id };
         let indexer = connect_indexer(
             crate::utils::build_indexer(&indexer_url),
             self.bitcoin_network(),
@@ -3454,11 +3413,11 @@ impl Wallet {
         let aborted = || fired.as_ref().is_some_and(AbortSignal::aborted);
         match crate::abort::scope(signal, call(self)).await {
             // a failed save tells the caller to flush before a reload
-            Err(Error::Persistence { mut details }) if aborted() => {
+            Err(Error::Database { mut details }) if aborted() => {
                 if !details.ends_with("Aborted") {
                     details.push_str("; Aborted");
                 }
-                Err(Error::Persistence { details })
+                Err(Error::Database { details })
             }
             Err(_) if aborted() => Err(Error::Aborted),
             res => res,
@@ -3512,17 +3471,14 @@ impl Wallet {
     pub async fn go_online(&mut self, online_options: OnlineOptions) -> Result<Online, Error> {
         info!(self.logger, "Going online...");
         let online = if let Some(online_data) = &self.online_data {
-            let online = Online {
-                id: online_data.id,
-                indexer_url: online_options.indexer_config.url().to_string(),
-            };
+            let online = Online { id: online_data.id };
             if online_data.indexer_config != online_options.indexer_config {
                 let (online, online_data) = self._go_online_wasm(&online_options).await?;
                 self.online_data = Some(online_data);
                 info!(self.logger, "Went online with new indexer");
                 online
             } else {
-                self.check_online(online.clone())?;
+                self.check_online(online)?;
                 // No `..`: a new option must be handled here to compile.
                 let OnlineOptions {
                     indexer_config: _,         // unchanged here
@@ -4055,16 +4011,7 @@ impl Wallet {
         info!(self.logger, "Creating UTXOs...");
         self._check_xprv()?;
         let psbt = self
-            ._create_utxos_begin(
-                online.clone(),
-                up_to,
-                exact,
-                num,
-                size,
-                fee_rate,
-                skip_sync,
-                true,
-            )
+            ._create_utxos_begin(online, up_to, exact, num, size, fee_rate, skip_sync, true)
             .await?;
         let signed_psbt = self.sign_psbt(psbt, None)?;
         let res = self._create_utxos_end(online, signed_psbt).await?;
@@ -8470,7 +8417,7 @@ impl Wallet {
 
         // rgb-lib fails on the unique asset ID after it validates
         if self.database.check_asset_exists(asset_id.clone()).is_ok() {
-            return Err(Error::Persistence {
+            return Err(Error::Database {
                 details: format!("asset {asset_id} already exists"),
             });
         }
@@ -9168,10 +9115,10 @@ impl Wallet {
     ) -> Result<OperationResult, Error> {
         info!(self.logger, "Sending to: {:?}...", recipient_map);
         self._check_xprv()?;
-        self.check_online(online.clone())?;
+        self.check_online(online)?;
         let begin = self
             ._send_begin(
-                online.clone(),
+                online,
                 recipient_map,
                 donation,
                 fee_rate,
@@ -9796,8 +9743,8 @@ impl Wallet {
         }
         if save && let Err(f) = self.flush().await {
             return Err(match e {
-                e @ Error::Persistence { .. } => e,
-                e => Error::Persistence {
+                e @ Error::Database { .. } => e,
+                e => Error::Database {
                     details: format!("{f}; {e}"),
                 },
             });
@@ -10142,7 +10089,7 @@ impl Wallet {
         info!(self.logger, "Sending BTC...");
         self._check_xprv()?;
         let psbt = self
-            ._send_btc_begin(online.clone(), address, amount, fee_rate, skip_sync, true)
+            ._send_btc_begin(online, address, amount, fee_rate, skip_sync, true)
             .await?;
         let signed_psbt = self.sign_psbt(psbt, None)?;
         let res = self._send_btc_end(online, signed_psbt).await?;
@@ -10305,7 +10252,7 @@ impl Wallet {
         info!(self.logger, "Draining to '{}'...", address);
         self._check_xprv()?;
         let psbt = self
-            ._drain_to_begin(online.clone(), address, fee_rate, true)
+            ._drain_to_begin(online, address, fee_rate, true)
             .await?;
         let signed_psbt = self.sign_psbt(psbt, None)?;
         let res = self._drain_to_end(online, signed_psbt).await?;
@@ -10448,10 +10395,10 @@ impl Wallet {
     ) -> Result<OperationResult, Error> {
         info!(self.logger, "Inflating amounts: {:?}...", inflation_amounts);
         self._check_xprv()?;
-        self.check_online(online.clone())?;
+        self.check_online(online)?;
         let begin = self
             ._inflate_begin(
-                online.clone(),
+                online,
                 asset_id,
                 inflation_amounts,
                 fee_rate,
@@ -10772,7 +10719,7 @@ impl Wallet {
         self._check_xprv()?;
         let begin = self
             ._burn_begin(
-                online.clone(),
+                online,
                 asset_id,
                 amount,
                 burn_reason,
@@ -10835,7 +10782,7 @@ impl Wallet {
         dry_run: bool,
     ) -> Result<BurnBeginResult, Error> {
         info!(self.logger, "Burning (begin) amount: {}...", amount);
-        self.check_online(online.clone())?;
+        self.check_online(online)?;
 
         let asset = self.database.check_asset_exists(asset_id)?;
         let schema = asset.schema;
@@ -11134,7 +11081,7 @@ impl Wallet {
         self._check_xprv()?;
         let begin = self
             ._link_begin(
-                online.clone(),
+                online,
                 asset_id,
                 linked_to_contract,
                 fee_rate,
@@ -11204,7 +11151,7 @@ impl Wallet {
             self.logger,
             "Linking (begin) to contract: {}...", linked_to_contract
         );
-        self.check_online(online.clone())?;
+        self.check_online(online)?;
 
         let asset = self.database.check_asset_exists(asset_id)?;
         let schema = asset.schema;
@@ -12082,10 +12029,7 @@ mod go_online_tests {
     fn go_online_replaces_proxy_auth_keys() {
         let mut wallet = make_test_wallet();
         wallet.online_data = Some(OnlineData::for_test(INDEXER_URL));
-        let online = Online {
-            id: 1,
-            indexer_url: INDEXER_URL.to_string(),
-        };
+        let online = Online { id: 1 };
         let seed1 = "11".repeat(32);
         let seed2 = "22".repeat(32);
 
@@ -12121,6 +12065,38 @@ mod go_online_tests {
         assert!(stored_keys(&wallet).is_empty());
         assert_eq!(stored_grace(&wallet), 0);
         assert_eq!(wallet.vanilla_sync_lookback(), 7);
+    }
+
+    #[test]
+    fn next_online_id_never_repeats() {
+        assert_eq!(next_online_id(5, None), 5);
+        assert_eq!(next_online_id(5, Some(4)), 5);
+        assert_eq!(next_online_id(5, Some(5)), 6);
+        assert_eq!(next_online_id(5, Some(9)), 10);
+        assert_eq!(next_online_id(5, Some(u64::MAX)), 0);
+    }
+
+    #[test]
+    fn new_indexer_invalidates_old_online() {
+        let mut wallet = make_test_wallet();
+        // the clock is behind the current ID, as for two connections in one second on wasm
+        wallet.online_data = Some(OnlineData {
+            id: u64::MAX - 1,
+            ..OnlineData::for_test(INDEXER_URL)
+        });
+        let old = Online { id: u64::MAX - 1 };
+        // the regtest genesis hash, so the network check passes
+        let url = fake_esplora(|_: &str| {
+            (
+                "200 OK",
+                b"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206".to_vec(),
+            )
+        });
+        let new = go_online(&mut wallet, options(&url, &[])).unwrap();
+        assert_eq!(new.id, u64::MAX);
+        assert_eq!(wallet.check_online(old), Err(Error::CannotChangeOnline));
+        assert!(wallet.check_online(new).is_ok());
+        assert_eq!(go_online(&mut wallet, options(&url, &[])), Ok(new));
     }
 
     #[test]
@@ -12526,10 +12502,7 @@ mod send_end_tests {
     pub(super) fn setup_at(url: &str) -> (Wallet, Online) {
         let mut wallet = make_test_wallet();
         wallet.online_data = Some(OnlineData::for_test(url));
-        let online = Online {
-            id: 1,
-            indexer_url: url.to_string(),
-        };
+        let online = Online { id: 1 };
         (wallet, online)
     }
 
@@ -13483,13 +13456,10 @@ mod send_end_tests {
         let res = block_on(wallet.fail_transfers(online.clone(), None, false, true));
         assert_eq!(res, Ok(false));
         block_on(wallet.refresh(online.clone(), None, vec![], true)).unwrap();
-        assert_eq!(
-            wallet.list_pending_vanilla_txs().unwrap(),
-            vec![PendingVanillaTx {
-                txid: txid.clone(),
-                r#type: WalletTransactionType::SendBtc
-            }]
-        );
+        let pending = wallet.list_pending_vanilla_txs().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].txid, txid);
+        assert_eq!(pending[0].r#type, WalletTransactionType::SendBtc);
         assert_eq!(
             wallet.get_reserved_vanilla_outpoints().unwrap(),
             vec![input]
@@ -13614,10 +13584,7 @@ mod send_end_tests {
 
     fn use_esplora(wallet: &mut Wallet, url: String) -> Online {
         wallet.online_data = Some(OnlineData::for_test(&url));
-        Online {
-            id: 1,
-            indexer_url: url,
-        }
+        Online { id: 1 }
     }
 
     fn txo_at(wallet: &Wallet, txid: &str, vout: u32) -> DbTxo {
@@ -13860,10 +13827,7 @@ mod send_end_tests {
                 }
             });
             wallet.online_data = Some(OnlineData::for_test(&url));
-            let online = Online {
-                id: 1,
-                indexer_url: url,
-            };
+            let online = Online { id: 1 };
             let input_txid = Txid::from_byte_array([1; 32]).to_string();
             seed_txo(&wallet, &input_txid, 0);
 
@@ -14711,10 +14675,7 @@ mod send_end_tests {
     fn vanilla_unspents_offline_without_indexer() {
         let mut wallet = make_test_wallet();
         fund_vanilla(&mut wallet, 100_000);
-        let online = Online {
-            id: 1,
-            indexer_url: s!("http://unused"),
-        };
+        let online = Online { id: 1 };
         assert_eq!(
             block_on(wallet.list_unspents_vanilla(online.clone(), 1, true)).map(|u| u.len()),
             Err(Error::Offline)
@@ -15074,24 +15035,6 @@ mod send_end_tests {
         data.sort();
         assert_eq!(data, vec![(false, 0), (true, 1)]);
         assert_eq!(ttes_used(&wallet, idx), vec![true]);
-    }
-
-    #[test]
-    fn is_batch_transfer_sent_ignores_initiated() {
-        let (wallet, _) = setup();
-        let idx = seed_batch(&wallet, "t", TransferStatus::Initiated, false, None);
-        assert_eq!(wallet.is_batch_transfer_sent("t"), Ok(false));
-        let mut updated: DbBatchTransferActMod = wallet
-            .database
-            .iter_batch_transfers()
-            .unwrap()
-            .into_iter()
-            .find(|bt| bt.idx == idx)
-            .unwrap()
-            .into();
-        updated.status = ActiveValue::Set(TransferStatus::WaitingCounterparty);
-        wallet.database.update_batch_transfer(&mut updated).unwrap();
-        assert_eq!(wallet.is_batch_transfer_sent("t"), Ok(true));
     }
 
     fn last_operation(wallet: &Wallet) -> Option<i128> {
@@ -18362,10 +18305,7 @@ mod send_end_tests {
             paths.lock().unwrap().clear();
         }
         // the vanilla listing checks the online object only when it syncs
-        let other = Online {
-            id: online.id + 1,
-            indexer_url: online.indexer_url.clone(),
-        };
+        let other = Online { id: online.id + 1 };
         assert!(block_on(wallet.list_unspents_vanilla(other.clone(), 0, true)).is_ok());
         assert!(requested().is_empty());
         assert_eq!(
@@ -19510,10 +19450,7 @@ mod bfa_tests {
         wallet.wallet_data.supported_schemas = vec![AssetSchema::Nia, AssetSchema::Ifa];
         let url = "http://127.0.0.1:1";
         wallet.online_data = Some(OnlineData::for_test(url));
-        let online = Online {
-            id: 1,
-            indexer_url: url.to_string(),
-        };
+        let online = Online { id: 1 };
         let ifa = ContractId::copy_from_slice([9; 32]).unwrap().to_string();
         let unrelated = ContractId::copy_from_slice([7; 32]).unwrap().to_string();
         let mislinked = ContractId::copy_from_slice([6; 32]).unwrap().to_string();
@@ -19968,10 +19905,7 @@ mod bfa_tests {
         wallet.wallet_data.supported_schemas = vec![AssetSchema::Nia, AssetSchema::Ifa];
         let url = "http://127.0.0.1:1";
         wallet.online_data = Some(OnlineData::for_test(url));
-        let online = Online {
-            id: 1,
-            indexer_url: url.to_string(),
-        };
+        let online = Online { id: 1 };
         for (id, schema) in [("rgb:ifa", AssetSchema::Ifa), ("rgb:nia", AssetSchema::Nia)] {
             wallet
                 .database
@@ -20051,10 +19985,7 @@ mod bfa_tests {
             .get_address()
             .unwrap();
         let url = "http://127.0.0.1:1";
-        let online = Online {
-            id: 1,
-            indexer_url: url.to_string(),
-        };
+        let online = Online { id: 1 };
 
         assert!(wallet.online_data.is_none());
         for err in all(&mut wallet, &online, &addr) {
@@ -20068,10 +19999,7 @@ mod bfa_tests {
         wallet.watch_only = false;
 
         wallet.online_data = Some(OnlineData::for_test(url));
-        let other = Online {
-            id: 2,
-            indexer_url: url.to_string(),
-        };
+        let other = Online { id: 2 };
         for err in all(&mut wallet, &other, &addr) {
             assert_eq!(err, Error::CannotChangeOnline);
         }
@@ -20192,10 +20120,7 @@ mod bfa_tests {
                 })
                 .unwrap();
         }
-        let online = Online {
-            id: 1,
-            indexer_url: url.to_string(),
-        };
+        let online = Online { id: 1 };
         (wallet, online)
     }
 
@@ -20207,8 +20132,8 @@ mod bfa_tests {
         let endpoint = "rpc://127.0.0.1:3000/json-rpc";
         let exp = now().unix_timestamp() as u64 + 100_000;
         let unknown = s!("rgb:unknown");
-        let (mut wallet, online) = order_wallet(&[]);
-        let wrong = Online { id: 2, ..online };
+        let (mut wallet, _) = order_wallet(&[]);
+        let wrong = Online { id: 2 };
         let errors = [
             block_on(wallet.blind_receive(
                 Some(wrong.clone()),
@@ -20324,10 +20249,7 @@ mod bfa_tests {
         let minter = |mint_rights| {
             let mut wallet = crate::wallet::offline::export_contract_tests::exporting_wallet();
             wallet.online_data = Some(OnlineData::for_test("http://127.0.0.1:1"));
-            let online = Online {
-                id: 1,
-                indexer_url: s!("http://127.0.0.1:1"),
-            };
+            let online = Online { id: 1 };
             let asset = wallet
                 .issue_asset_bfa(
                     s!("BFA"),
@@ -20495,7 +20417,8 @@ mod bfa_tests {
                 }
             )])
         );
-        assert!(options("").unwrap().evm_chains.is_empty());
+        let e = options("").unwrap_err().to_string();
+        assert!(e.contains("missing field `evm_chains`"), "{e}");
         assert!(options(&format!(r#","evm_chains":{{"mainnet":{chain}}}"#)).is_err());
     }
 }
@@ -20511,10 +20434,7 @@ mod save_new_asset_tests {
     fn save_new_asset_refuses_bad_input() {
         let url = "http://127.0.0.1:1";
         let mut wallet = make_test_wallet();
-        let online = Online {
-            id: 1,
-            indexer_url: url.to_string(),
-        };
+        let online = Online { id: 1 };
         let txid = "00".repeat(32);
         let save = |w: &Wallet, txid: &str| {
             let consignment = RgbTransfer::load(

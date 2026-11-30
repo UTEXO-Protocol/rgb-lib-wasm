@@ -6,13 +6,14 @@ wasm_bindgen_test_configure!(run_in_browser);
 
 mod utils;
 
+use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
+use rgb_lib_wasm::wallet::TransferKind;
 use rgb_lib_wasm::wallet::{
     AssetFilter, DatabaseType, Outpoint, Recipient, SinglesigKeys, SyncKeychain, SyncOptions,
     SyncStrategy, TransferScope, Wallet, WalletData, WitnessData,
 };
 use rgb_lib_wasm::{
-    AssetSchema, Assignment, BitcoinNetwork, Encryption, Error, TransferKind, TransferStatus,
-    WitnessVersion, bitcoin::Psbt, generate_keys,
+    AssetSchema, Assignment, BitcoinNetwork, Encryption, Error, TransferStatus, bitcoin::Psbt,
 };
 use utils::*;
 
@@ -736,10 +737,6 @@ async fn test_full_wallet_flow() {
         .compute_txid()
         .to_string();
     let send_result = wallet.send_end(online.clone(), signed_psbt).await.unwrap();
-    // the consignment is validated before the broadcast
-    let consignment_bytes = wallet
-        .send_consignment_bytes(&signed_txid, &nia.asset_id)
-        .unwrap();
     assert!(!send_result.txid.is_empty());
     let sent = wallet
         .list_transfers(
@@ -748,6 +745,8 @@ async fn test_full_wallet_flow() {
         )
         .unwrap();
     let sent = sent.iter().find(|t| t.kind == TransferKind::Send).unwrap();
+    // the consignment is validated before the broadcast
+    let consignment_bytes = wallet.get_consignment(sent.idx).unwrap().unwrap();
     assert_eq!(sent.expiration_timestamp, Some(send_exp));
     // send_end updates the begun records and adds none
     let ended = wallet
@@ -983,12 +982,18 @@ async fn test_full_wallet_flow() {
         "Sender BTC should decrease after send"
     );
 
-    // Fee estimation: regtest esplora returns empty fee map
+    // Fee estimation: the regtest fee map can be empty or have no key at or below the target.
+    // rgb-lib also reports this as an internal error.
     let fee_result = wallet.get_fee_estimation(online.clone(), 1).await;
     assert!(
-        fee_result.is_ok()
-            || format!("{:?}", fee_result.unwrap_err()).contains("CannotEstimateFees"),
-        "Fee estimation should succeed or return CannotEstimateFees in regtest"
+        match &fee_result {
+            Ok(_) | Err(Error::CannotEstimateFees) => true,
+            Err(Error::Internal { details }) => {
+                details.contains("esplora map doesn't contain the expected keys")
+            }
+            Err(_) => false,
+        },
+        "unexpected fee estimation result: {fee_result:?}"
     );
 
     // IFA inflation: inflate the IFA asset by 500

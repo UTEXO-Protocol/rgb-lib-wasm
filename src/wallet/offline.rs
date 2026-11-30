@@ -136,7 +136,7 @@ pub(crate) fn contract_link(
 /// balances.
 /// The spendable balances include the settled balance and also the untrusted and trusted pending
 /// balances.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct BtcBalance {
     /// Funds that will never hold RGB assets
@@ -241,7 +241,7 @@ pub struct Metadata {
 }
 
 /// A Non-Inflatable Asset.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct AssetNIA {
     /// ID of the asset
@@ -504,7 +504,7 @@ pub struct Assets {
 ///
 /// An RGB balance above `u64::MAX` is capped to `u64::MAX`. For example, pending incoming
 /// transfers that double-spend each other can make the future balance exceed it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct Balance {
     /// Settled balance, based on operations that have reached the final status
@@ -518,7 +518,7 @@ pub struct Balance {
 }
 
 /// Data to receive an RGB transfer.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct ReceiveData {
     /// Invoice string
@@ -597,13 +597,11 @@ impl Address {
 ///
 /// <div class="warning">This should not be manually constructed but should be obtained from the
 /// [`Wallet::go_online`] method.</div>
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct Online {
     /// Unique ID for this object
     pub id: u64,
-    /// URL of the indexer server to be used for online operations
-    pub indexer_url: String,
 }
 
 impl From<DbTxo> for Outpoint {
@@ -739,6 +737,7 @@ pub struct Transaction {
 
 /// Block height and timestamp of a block.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct BlockTime {
     /// Confirmation block height
     pub height: u32,
@@ -747,7 +746,7 @@ pub struct BlockTime {
 }
 
 /// The type of a transaction.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub enum TransactionType {
     /// Transaction used to perform an RGB send
     RgbSend,
@@ -812,7 +811,7 @@ pub struct PsbtInspection {
 }
 
 /// A begun vanilla operation that is not ended or aborted.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct PendingVanillaTx {
     /// Transaction ID
@@ -1073,8 +1072,6 @@ pub struct WalletData {
     pub supported_schemas: Vec<AssetSchema>,
     /// When `false`, a mainnet wallet that supports IFA or BFA fails with
     /// [`crate::Error::CannotUseSchemaOnMainnet`]. When `true`, it is created and a warning is logged.
-    /// Default: `false`
-    #[serde(default)]
     pub allow_reckless_schemas: bool,
     /// Whether the wallet reuses its first vanilla address. When set, `get_address` always returns
     /// it and the bitcoin change of the wallet's transactions goes to it. This links all the
@@ -1106,6 +1103,7 @@ pub struct SinglesigKeys {
     /// Wallet master fingerprint
     pub master_fingerprint: String,
     /// Witness version these keys were derived with
+    #[serde(default)]
     pub witness_version: WitnessVersion,
     /// Wallet mnemonic phrase
     pub mnemonic: Option<Zeroizing<String>>,
@@ -1415,7 +1413,7 @@ impl Wallet {
         let key = idb_key_for(&PathBuf::from(&wallet_data.data_dir).join(&keys.master_fingerprint));
         let snapshot = super::idb_store::load_snapshot(&key)
             .await
-            .map_err(|details| Error::Persistence { details })?;
+            .map_err(|details| Error::Database { details })?;
         if let Some(snapshot) = &snapshot {
             snapshot
                 .manifest
@@ -1436,7 +1434,7 @@ impl Wallet {
         let key = idb_key_for(&PathBuf::from(data_dir).join(master_fingerprint));
         let snapshot = super::idb_store::load_snapshot(&key)
             .await
-            .map_err(|details| Error::Persistence { details })?
+            .map_err(|details| Error::Database { details })?
             .ok_or(Error::InexistentWalletManifest { path: key })?;
         if snapshot.manifest.master_fingerprint != master_fingerprint {
             return Err(Error::FingerprintMismatch);
@@ -4982,7 +4980,7 @@ impl Wallet {
     }
 
     /// Return the IndexedDB key of this wallet: its directory.
-    pub fn idb_key(&self) -> String {
+    pub(crate) fn idb_key(&self) -> String {
         idb_key_for(&self.wallet_dir)
     }
 
@@ -5008,21 +5006,18 @@ impl Wallet {
                 web_sys::console::error_1(&format!("IDB save error: {e}").into());
             }
         });
-        failed.map_or(Ok(()), |details| Err(Error::Persistence { details }))
+        failed.map_or(Ok(()), |details| Err(Error::Database { details }))
     }
 
     pub(crate) fn snapshot(&self) -> Result<super::idb_store::WalletSnapshot, Error> {
-        let stock = self
-            .rgb_stock
-            .try_borrow()
-            .map_err(|_| Error::Persistence {
-                details: s!("RGB runtime is active; wallet state cannot be snapshotted"),
-            })?;
-        let stock = stock.as_ref().ok_or_else(|| Error::Persistence {
+        let stock = self.rgb_stock.try_borrow().map_err(|_| Error::Database {
+            details: s!("RGB runtime is active; wallet state cannot be snapshotted"),
+        })?;
+        let stock = stock.as_ref().ok_or_else(|| Error::Database {
             details: s!("RGB runtime is active; wallet state cannot be snapshotted"),
         })?;
         let rgb_store =
-            super::idb_store::serialize_stock(stock).ok_or_else(|| Error::Persistence {
+            super::idb_store::serialize_stock(stock).ok_or_else(|| Error::Database {
                 details: s!("failed to serialize RGB stock"),
             })?;
 
@@ -5062,14 +5057,14 @@ impl Wallet {
         self.idb_queue
             .write(&self.idb_key(), &snapshot, self.idb_loaded)
             .await
-            .map_err(|details| Error::Persistence { details })
+            .map_err(|details| Error::Database { details })
     }
 
     /// Restore wallet state from an IndexedDB snapshot.
     /// It refuses a snapshot of other fixed settings with [`Error::WalletSettingMismatch`].
     /// It changes nothing when it fails.
     #[allow(clippy::arc_with_non_send_sync)] // wasm32 is single-threaded; Arc matches native API
-    pub fn restore_from_snapshot(
+    pub(crate) fn restore_from_snapshot(
         &mut self,
         snapshot: super::idb_store::WalletSnapshot,
     ) -> Result<(), Error> {
@@ -5134,12 +5129,12 @@ impl Wallet {
         let bdk_wallet = match wallet_params.load_wallet(&mut bdk_database) {
             Ok(Some(wallet)) => wallet,
             Ok(None) => {
-                return Err(Error::Persistence {
+                return Err(Error::Database {
                     details: s!("persisted BDK changeset did not contain a loadable wallet"),
                 });
             }
             Err(error) => {
-                return Err(Error::Persistence {
+                return Err(Error::Database {
                     details: format!("failed to load persisted BDK wallet: {error}"),
                 });
             }
@@ -5261,14 +5256,14 @@ impl Wallet {
                 if !self.broadcast_txs.is_empty()
                     && let Err(f) = self.flush().await
                 {
-                    return Err(Error::Persistence {
+                    return Err(Error::Database {
                         details: format!("{f}; {e}"),
                     });
                 }
                 Err(e)
             }
             res => match (self.flush().await, res) {
-                (Err(f), Err(e)) => Err(Error::Persistence {
+                (Err(f), Err(e)) => Err(Error::Database {
                     details: format!("{f}; {e}"),
                 }),
                 (Err(f), Ok(_)) => Err(f),
@@ -5726,24 +5721,23 @@ mod keys_and_settings_tests {
     }
 
     #[test]
-    fn keys_need_witness_version() {
+    fn keys_default_to_taproot() {
         let field = if cfg!(feature = "camel_case") {
             "witnessVersion"
         } else {
             "witness_version"
         };
-        let missing = format!("missing field `{field}`");
         let keys = generate_keys(NET, WitnessVersion::SegWitV0);
 
         let mut v = serde_json::to_value(&keys).unwrap();
         v.as_object_mut().unwrap().remove(field).unwrap();
-        let err = serde_json::from_value::<Keys>(v).unwrap_err();
-        assert_eq!(err.to_string(), missing);
+        let keys_read = serde_json::from_value::<Keys>(v).unwrap();
+        assert_eq!(keys_read.witness_version, WitnessVersion::Taproot);
 
         let mut v = serde_json::to_value(SinglesigKeys::from_keys(&keys, None)).unwrap();
         v.as_object_mut().unwrap().remove(field).unwrap();
-        let err = serde_json::from_value::<SinglesigKeys>(v).unwrap_err();
-        assert_eq!(err.to_string(), missing);
+        let singlesig = serde_json::from_value::<SinglesigKeys>(v).unwrap();
+        assert_eq!(singlesig.witness_version, WitnessVersion::Taproot);
     }
 
     #[test]
@@ -5991,10 +5985,7 @@ mod receive_expiration_tests {
 
     fn online(wallet: &mut Wallet) -> Online {
         wallet.online_data = Some(OnlineData::for_test(INDEXER_URL));
-        Online {
-            id: 1,
-            indexer_url: INDEXER_URL.to_string(),
-        }
+        Online { id: 1 }
     }
 
     // A proxy that answers `server.info` with `grace` and `invoice.prepare` for `quota`.

@@ -294,6 +294,7 @@ export function fillWalletData(network) {
     databaseType: 'Sqlite',
     maxAllocationsPerUtxo: 5,
     supportedSchemas: ['Nia', 'Ifa'],
+    allowRecklessSchemas: false,
   };
   const el = document.getElementById('wallet-data');
   if (el) el.value = json(wd);

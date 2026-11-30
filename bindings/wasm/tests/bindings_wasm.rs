@@ -5,15 +5,14 @@ use wasm_bindgen_test::*;
 wasm_bindgen_test_configure!(run_in_browser);
 
 use rgb_lib_wasm::bdk_wallet::bitcoin::secp256k1::{Secp256k1, SecretKey, rand::rngs::OsRng};
-use rgb_lib_wasm::wallet::backup_store::{
-    BACKUP_NAMESPACE, JsKvStore, KvStore, StoredValue, backup_key, decode_backup_blob,
-};
+use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
+use rgb_lib_wasm::wallet::backup_store::{JsKvStore, KvStore, StoredValue};
 use rgb_lib_wasm::wallet::vss::{VssBackupConfig, VssStore};
 use rgb_lib_wasm::wallet::{
     AssetFilter, DatabaseType, ExportedContract, Online, ReceiveData, SinglesigKeys, TransferScope,
     WalletData, WalletDescriptors,
 };
-use rgb_lib_wasm::{AssetSchema, Assignment, BitcoinNetwork, WitnessVersion, generate_keys};
+use rgb_lib_wasm::{AssetSchema, Assignment, BitcoinNetwork};
 use rgb_lib_wasm_bindings::{
     JsAbortSignal, WasmInvoice, WasmWallet, check_indexer_url, exported_contract_to_js,
     fill_spv_proofs, inspect_consignment, inspect_fascia, max_expiration_secs,
@@ -62,13 +61,20 @@ fn err(e: JsValue) -> String {
     e.as_string().unwrap()
 }
 
+/// Parse the options JSON and set `evmChains` to the given map.
+fn online_options(json: &str, evm_chains: &js_sys::Map) -> JsValue {
+    let options = js_sys::JSON::parse(json).unwrap();
+    js_sys::Reflect::set(&options, &"evmChains".into(), evm_chains).unwrap();
+    options
+}
+
 async fn online(wallet: &WasmWallet) -> JsValue {
-    let options = js_sys::JSON::parse(
+    let options = online_options(
         r#"{"indexerConfig":{"Esplora":{"url":"http://127.0.0.1:8094/regtest/api"}},
         "skipConsistencyCheck":true,"failedWitnessReceiveGraceSecs":604800,"proxyAuthKeys":{},
         "vanillaSyncLookback":20}"#,
-    )
-    .unwrap();
+        &js_sys::Map::new(),
+    );
     wallet.go_online(options, None).await.unwrap()
 }
 
@@ -269,41 +275,59 @@ async fn address_reuse_settings_and_parameter() {
 #[wasm_bindgen_test]
 async fn go_online_reads_options_object() {
     let wallet = wallet_with_schemas(vec![AssetSchema::Bfa]).await;
-    let options = js_sys::JSON::parse(
+    let no_chains = js_sys::Map::new();
+    let options = online_options(
         r#"{"indexerConfig":{"Esplora":{"url":"http://127.0.0.1:1"}},"skipConsistencyCheck":true,
-        "proxyAuthKeys":{}}"#,
-    )
-    .unwrap();
+        "vanillaSyncLookback":20,"proxyAuthKeys":{}}"#,
+        &no_chains,
+    );
     let e = err(wallet.go_online(options, None).await.unwrap_err());
     assert!(e.contains("failedWitnessReceiveGraceSecs"), "{e}");
 
-    let options = js_sys::JSON::parse(
+    let options = online_options(
         r#"{"indexerConfig":{"Esplora":{"url":"http://127.0.0.1:1"}},"skipConsistencyCheck":true,
         "failedWitnessReceiveGraceSecs":604800,"proxyAuthKeys":{}}"#,
-    )
-    .unwrap();
+        &no_chains,
+    );
     let e = err(wallet.go_online(options, None).await.unwrap_err());
     assert!(e.contains("vanillaSyncLookback"), "{e}");
 
-    let options = js_sys::JSON::parse(
+    let options = online_options(
         r#"{"indexerConfig":{"Esplora":{"url":"http://127.0.0.1:1"}},"skipConsistencyCheck":true,
         "failedWitnessReceiveGraceSecs":604800,"proxyAuthKeys":{"rpc://127.0.0.1:3000/json-rpc":"not hex"},
         "vanillaSyncLookback":20}"#,
-    )
-    .unwrap();
+        &no_chains,
+    );
     let e = err(wallet.go_online(options, None).await.unwrap_err());
     assert!(e.starts_with("Invalid proxy authentication key"), "{e}");
 
-    let options = |chain_id: &str| {
-        js_sys::JSON::parse(&format!(
-            r#"{{"indexerConfig":{{"Esplora":{{"url":"http://127.0.0.1:8094/regtest/api"}}}},
-            "skipConsistencyCheck":true,"failedWitnessReceiveGraceSecs":604800,"proxyAuthKeys":{{}},
-            "vanillaSyncLookback":20,"evmChains":{{"{chain_id}":{{"rpcUrl":"http://127.0.0.1:8545","minMintLockBlocks":2,"maxMintLockBlocks":1000}}}}}}"#
-        ))
+    let base = r#"{"indexerConfig":{"Esplora":{"url":"http://127.0.0.1:8094/regtest/api"}},
+        "skipConsistencyCheck":true,"failedWitnessReceiveGraceSecs":604800,"proxyAuthKeys":{},
+        "vanillaSyncLookback":20}"#;
+    let chain = || {
+        js_sys::JSON::parse(
+            r#"{"rpcUrl":"http://127.0.0.1:8545","minMintLockBlocks":2,"maxMintLockBlocks":1000}"#,
+        )
         .unwrap()
     };
-    wallet.go_online(options("31337"), None).await.unwrap();
-    let e = err(wallet.go_online(options("1"), None).await.unwrap_err());
+    let plain = js_sys::Object::new();
+    js_sys::Reflect::set(&plain, &"31337".into(), &chain()).unwrap();
+    let options = js_sys::JSON::parse(base).unwrap();
+    js_sys::Reflect::set(&options, &"evmChains".into(), &plain).unwrap();
+    assert!(wallet.go_online(options, None).await.is_err());
+    let map = |chain_id: f64| {
+        let m = js_sys::Map::new();
+        m.set(&chain_id.into(), &chain());
+        m
+    };
+    wallet
+        .go_online(online_options(base, &map(31337.0)), None)
+        .await
+        .unwrap();
+    let e = err(wallet
+        .go_online(online_options(base, &map(1.0)), None)
+        .await
+        .unwrap_err());
     assert!(e.starts_with("EVM chain ID mismatch"), "{e}");
 }
 
@@ -316,11 +340,7 @@ async fn save_new_asset_reads_arguments() {
         .await
         .unwrap_err());
     assert!(e.starts_with("Invalid Online object:"), "{e}");
-    let online = serde_wasm_bindgen::to_value(&rgb_lib_wasm::wallet::Online {
-        id: 1,
-        indexer_url: "http://127.0.0.1:1".to_string(),
-    })
-    .unwrap();
+    let online = serde_wasm_bindgen::to_value(&rgb_lib_wasm::wallet::Online { id: 1 }).unwrap();
     let e = err(wallet
         .save_new_asset(online, &[0u8; 4], &txid)
         .await
@@ -455,7 +475,7 @@ async fn get_descriptors_match_rust() {
     let wallet = WasmWallet::create(&wd, &keys).await.unwrap();
     let descriptors: WalletDescriptors =
         serde_wasm_bindgen::from_value(wallet.get_descriptors().unwrap()).unwrap();
-    let rust = rgb_lib_wasm::Wallet::new(
+    let rust = rgb_lib_wasm::wallet::Wallet::new(
         serde_json::from_str(&wd).unwrap(),
         serde_json::from_str(&keys).unwrap(),
     )
@@ -514,6 +534,12 @@ async fn allow_reckless_schemas_opens_mainnet_ifa() {
         .unwrap()
         .remove("allowRecklessSchemas")
         .unwrap();
+    let e = err(WasmWallet::create(&json.to_string(), &keys)
+        .await
+        .err()
+        .unwrap());
+    assert!(e.contains("missing field `allowRecklessSchemas`"), "{e}");
+    json["allowRecklessSchemas"] = false.into();
     assert_eq!(
         err(WasmWallet::create(&json.to_string(), &keys)
             .await
@@ -1061,6 +1087,145 @@ async fn send_begin_takes_amount_sat_as_number_and_bigint() {
 }
 
 #[wasm_bindgen_test]
+async fn begun_send_and_burn_survive_reload_in_camel_case() {
+    use std::str::FromStr;
+    let txid_of = |psbt: &str| {
+        rgb_lib_wasm::bitcoin::Psbt::from_str(psbt)
+            .unwrap()
+            .unsigned_tx
+            .compute_txid()
+            .to_string()
+    };
+    let (sender, sender_online) = funded_wallet(vec![AssetSchema::Nia, AssetSchema::Ifa]).await;
+    let fp = prop(&sender.get_keys().unwrap(), "masterFingerprint")
+        .as_string()
+        .unwrap();
+    let nia = sender
+        .issue_asset_nia(
+            "NIA",
+            "Nia",
+            0,
+            serde_wasm_bindgen::to_value(&vec![1000u64]).unwrap(),
+        )
+        .unwrap();
+    let receiver = wallet().await;
+    let receiver_online = online(&receiver).await;
+    let data = receiver
+        .witness_receive(
+            receiver_online,
+            None,
+            any(),
+            (now_secs() + 100_000).into(),
+            endpoints(),
+            1,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let map = js_sys::Function::new_with_args(
+        "assetId, data",
+        "return { [assetId]: [{ recipientId: data.recipientId, \
+         witnessData: { amountSat: 1000, blinding: null }, assignment: { Fungible: 100 }, \
+         transportEndpoints: ['rpc://127.0.0.1:3000/json-rpc'], publicKey: data.publicKey, \
+         encryption: 'Required', expirationTimestamp: data.expirationTimestamp }] };",
+    )
+    .call2(&JsValue::NULL, &prop(&nia, "assetId"), &data)
+    .unwrap();
+    let send = sender
+        .send_begin(
+            sender_online.clone(),
+            map,
+            false,
+            1,
+            1,
+            (now_secs() + 3600).into(),
+            Some("rpc://127.0.0.1:3000/json-rpc".to_string()),
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let ifa = sender
+        .issue_asset_ifa(
+            "IFA",
+            "Ifa",
+            0,
+            serde_wasm_bindgen::to_value(&vec![600u64, 400]).unwrap(),
+            serde_wasm_bindgen::to_value(&vec![100u64]).unwrap(),
+            None,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+    let ifa_id = prop(&ifa, "assetId").as_string().unwrap();
+    let burn = sender
+        .burn_begin(sender_online, &ifa_id, 100, None, 1, 1, false, None)
+        .await
+        .unwrap();
+    let signed_send = sender
+        .sign_psbt(&prop(&send, "psbt").as_string().unwrap(), None)
+        .unwrap();
+    let signed_burn = sender
+        .sign_psbt(&prop(&burn, "psbt").as_string().unwrap(), None)
+        .unwrap();
+    sender.flush().await.unwrap();
+    drop(sender);
+
+    let key = format!("/tmp/rgb_bindings_test/{fp}");
+    let stored = await_js(&format!(
+        "new Promise((resolve, reject) => {{
+            const open = indexedDB.open('rgb_lib_wallet');
+            open.onerror = () => reject(open.error);
+            open.onsuccess = () => {{
+                const get = open.result.transaction('snapshots').objectStore('snapshots')
+                    .get('{key}');
+                get.onerror = () => reject(get.error);
+                get.onsuccess = () => {{ open.result.close(); resolve(get.result); }};
+            }};
+        }})"
+    ))
+    .await
+    .as_string()
+    .unwrap();
+    let snapshot: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    for txid in [txid_of(&signed_send), txid_of(&signed_burn)] {
+        let infos = snapshot["transfer_artifacts"][&txid]["asset_infos"]
+            .as_object()
+            .unwrap();
+        assert!(!infos.is_empty(), "{txid}");
+        for info in infos.values() {
+            for field in ["assignments_needed", "original_assignments_needed"] {
+                let assignments = info[field].as_object().unwrap();
+                assert!(assignments.contains_key("nonFungible"), "{field}");
+                assert!(!assignments.contains_key("non_fungible"), "{field}");
+            }
+        }
+    }
+
+    let loaded = WasmWallet::load("/tmp/rgb_bindings_test", &fp, None)
+        .await
+        .unwrap();
+    let loaded_online = online(&loaded).await;
+    let sent = loaded
+        .send_end(loaded_online.clone(), &signed_send)
+        .await
+        .unwrap();
+    assert_eq!(
+        prop(&sent, "txid").as_string().unwrap(),
+        txid_of(&signed_send)
+    );
+    let burnt = loaded.burn_end(loaded_online, &signed_burn).await.unwrap();
+    assert_eq!(
+        prop(&burnt, "txid").as_string().unwrap(),
+        txid_of(&signed_burn)
+    );
+}
+
+#[wasm_bindgen_test]
 async fn listing_sync_and_send_end_take_js_values() {
     let wallet = wallet().await;
     let online = online(&wallet).await;
@@ -1203,13 +1368,7 @@ async fn fill_spv_proofs_reads_arguments() {
 #[wasm_bindgen_test]
 async fn one_step_calls_need_online() {
     let wallet = wallet().await;
-    let online = || {
-        serde_wasm_bindgen::to_value(&Online {
-            id: 1,
-            indexer_url: "http://127.0.0.1:1".to_string(),
-        })
-        .unwrap()
-    };
+    let online = || serde_wasm_bindgen::to_value(&Online { id: 1 }).unwrap();
     let map = || js_sys::Object::new().into();
     let e = err(wallet
         .send(
@@ -1555,12 +1714,14 @@ fn js_signal(code: &str) -> Option<JsAbortSignal> {
 }
 
 fn abort_options() -> JsValue {
-    js_sys::JSON::parse(&format!(
-        r#"{{"indexerConfig":{{"Esplora":{{"url":"{ABORT_URL}"}}}},
+    online_options(
+        &format!(
+            r#"{{"indexerConfig":{{"Esplora":{{"url":"{ABORT_URL}"}}}},
         "skipConsistencyCheck":true,"failedWitnessReceiveGraceSecs":604800,"proxyAuthKeys":{{}},
         "vanillaSyncLookback":20}}"#
-    ))
-    .unwrap()
+        ),
+        &js_sys::Map::new(),
+    )
 }
 
 fn full_scan() -> JsValue {
@@ -1613,11 +1774,7 @@ async fn signal_already_aborted_stops_every_call() {
     use rgb_lib_wasm::{Encryption, wallet::Recipient};
     abort_stub(false);
     let wallet = wallet().await;
-    let online = serde_wasm_bindgen::to_value(&Online {
-        id: 1,
-        indexer_url: ABORT_URL.to_string(),
-    })
-    .unwrap();
+    let online = serde_wasm_bindgen::to_value(&Online { id: 1 }).unwrap();
     let recipient = serde_wasm_bindgen::to_value(&Recipient {
         recipient_id: "id".to_string(),
         witness_data: None,
@@ -1814,9 +1971,14 @@ impl Dest {
     }
 
     async fn stored(&self, fingerprint: &str) -> Option<StoredValue> {
-        let key = backup_key(fingerprint, BitcoinNetwork::Regtest);
-        self.raw().read(BACKUP_NAMESPACE, &key).await.unwrap()
+        let key = backup_key(fingerprint);
+        self.raw().read("backup", &key).await.unwrap()
     }
+}
+
+/// The store key of the Regtest backup of a wallet.
+fn backup_key(fingerprint: &str) -> String {
+    format!("wallet/{fingerprint}/Regtest")
 }
 
 /// Two wallet objects with the same keys and their own data dirs.
@@ -1899,7 +2061,7 @@ async fn kv_contract(store: &dyn KvStore) {
 async fn backup_store_contract() {
     kv_contract(&JsKvStore::new(memory_store()).unwrap()).await;
     let vss = Dest::new(false);
-    kv_contract(&VssStore::new(&vss.vss_config()).with_list_page_size(1)).await;
+    kv_contract(&VssStore::new(&vss.vss_config())).await;
 }
 
 #[wasm_bindgen_test]
@@ -1931,7 +2093,7 @@ async fn backup_store_backup_and_restore() {
     assert_eq!(prop(&info, "backup_exists"), JsValue::TRUE);
     assert_eq!(version(prop(&info, "server_version")), v);
 
-    let key = backup_key(&keys.master_fingerprint, BitcoinNetwork::Regtest);
+    let key = backup_key(&keys.master_fingerprint);
     let calls = run_on(
         store,
         &format!("return s.calls.every(c => c[1] === 'backup' && c[2] === '{key}');"),
@@ -1974,7 +2136,7 @@ async fn backup_store_conflict_overwrites_nothing() {
 #[wasm_bindgen_test]
 async fn backup_store_recreates_lost_backup() {
     for dest in Dest::both() {
-        let (a, _, keys) = wallet_pair().await;
+        let (a, b, keys) = wallet_pair().await;
         dest.configure(&a);
         a.vss_backup().await.unwrap();
         match &dest.memory {
@@ -1983,18 +2145,14 @@ async fn backup_store_recreates_lost_backup() {
             }
             None => dest
                 .raw()
-                .remove(
-                    BACKUP_NAMESPACE,
-                    &backup_key(&keys.master_fingerprint, BitcoinNetwork::Regtest),
-                    None,
-                )
+                .remove("backup", &backup_key(&keys.master_fingerprint), None)
                 .await
                 .unwrap(),
         }
         let v = version(a.vss_backup().await.unwrap());
         assert!(v >= 1);
-        let blob = dest.stored(&keys.master_fingerprint).await.unwrap().value;
-        decode_backup_blob(&blob, &keys.master_fingerprint, &dest.key).unwrap();
+        dest.configure(&b);
+        b.vss_restore_backup().await.unwrap();
         assert!(version(a.vss_backup().await.unwrap()) > v);
     }
 }
@@ -2054,10 +2212,7 @@ async fn backup_store_read_is_untrusted() {
         ))
         .unwrap();
         let store = JsKvStore::new(store).unwrap();
-        assert!(
-            store.read(BACKUP_NAMESPACE, "wallet").await.is_err(),
-            "{bad}"
-        );
+        assert!(store.read("backup", "wallet").await.is_err(), "{bad}");
     }
     for list in [
         "'a'",
@@ -2069,7 +2224,7 @@ async fn backup_store_read_is_untrusted() {
         ))
         .unwrap();
         let store = JsKvStore::new(store).unwrap();
-        assert!(store.list(BACKUP_NAMESPACE).await.is_err(), "{list}");
+        assert!(store.list("backup").await.is_err(), "{list}");
     }
 }
 

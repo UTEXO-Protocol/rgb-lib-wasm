@@ -109,103 +109,6 @@ impl esplora_client::Sleeper for WasmSleeper {
 #[cfg(feature = "esplora")]
 const PROXY_V1_PROTOCOL_VERSION: &str = "1.0";
 
-/// Supported Bitcoin networks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
-pub enum BitcoinNetwork {
-    /// Bitcoin's mainnet
-    Mainnet,
-    /// Bitcoin's testnet3
-    Testnet,
-    /// Bitcoin's testnet4
-    Testnet4,
-    /// Bitcoin's default signet
-    Signet,
-    /// Bitcoin's regtest
-    Regtest,
-    /// Bitcoin's custom signet
-    SignetCustom,
-}
-
-impl fmt::Display for BitcoinNetwork {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
-impl FromStr for BitcoinNetwork {
-    type Err = Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let s = s.to_lowercase();
-        Ok(match s.as_str() {
-            "mainnet" | "bitcoin" => BitcoinNetwork::Mainnet,
-            "testnet" | "testnet3" => BitcoinNetwork::Testnet,
-            "testnet4" => BitcoinNetwork::Testnet4,
-            "regtest" => BitcoinNetwork::Regtest,
-            "signet" => BitcoinNetwork::Signet,
-            "signetcustom" => BitcoinNetwork::SignetCustom,
-            _ => {
-                return Err(Error::InvalidBitcoinNetwork {
-                    network: s.to_string(),
-                });
-            }
-        })
-    }
-}
-
-impl TryFrom<ChainNet> for BitcoinNetwork {
-    type Error = Error;
-
-    fn try_from(x: ChainNet) -> Result<Self, Self::Error> {
-        match x {
-            ChainNet::BitcoinMainnet => Ok(BitcoinNetwork::Mainnet),
-            ChainNet::BitcoinTestnet3 => Ok(BitcoinNetwork::Testnet),
-            ChainNet::BitcoinTestnet4 => Ok(BitcoinNetwork::Testnet4),
-            ChainNet::BitcoinSignet => Ok(BitcoinNetwork::Signet),
-            ChainNet::BitcoinRegtest => Ok(BitcoinNetwork::Regtest),
-            ChainNet::BitcoinSignetCustom => Ok(BitcoinNetwork::SignetCustom),
-            _ => Err(Error::UnsupportedLayer1 {
-                layer_1: x.layer1().to_string(),
-            }),
-        }
-    }
-}
-
-impl From<BitcoinNetwork> for bitcoin::Network {
-    fn from(x: BitcoinNetwork) -> bitcoin::Network {
-        match x {
-            BitcoinNetwork::Mainnet => bitcoin::Network::Bitcoin,
-            BitcoinNetwork::Testnet => bitcoin::Network::Testnet,
-            BitcoinNetwork::Testnet4 => bitcoin::Network::Testnet4,
-            BitcoinNetwork::Signet => bitcoin::Network::Signet,
-            BitcoinNetwork::Regtest => bitcoin::Network::Regtest,
-            BitcoinNetwork::SignetCustom => bitcoin::Network::Signet,
-        }
-    }
-}
-
-impl From<BitcoinNetwork> for NetworkKind {
-    fn from(x: BitcoinNetwork) -> Self {
-        match x {
-            BitcoinNetwork::Mainnet => Self::Main,
-            _ => Self::Test,
-        }
-    }
-}
-
-impl From<BitcoinNetwork> for ChainNet {
-    fn from(x: BitcoinNetwork) -> ChainNet {
-        match x {
-            BitcoinNetwork::Mainnet => ChainNet::BitcoinMainnet,
-            BitcoinNetwork::Testnet => ChainNet::BitcoinTestnet3,
-            BitcoinNetwork::Testnet4 => ChainNet::BitcoinTestnet4,
-            BitcoinNetwork::Signet => ChainNet::BitcoinSignet,
-            BitcoinNetwork::Regtest => ChainNet::BitcoinRegtest,
-            BitcoinNetwork::SignetCustom => ChainNet::BitcoinSignetCustom,
-        }
-    }
-}
-
 pub(crate) fn adjust_canonicalization<P: AsRef<Path>>(p: P) -> String {
     p.as_ref().display().to_string()
 }
@@ -352,13 +255,13 @@ fn get_xpub_from_xprv(xprv: &Xpriv) -> Xpub {
 /// Get the account-level xPriv and xPub for the given mnemonic, Bitcoin network and witness
 /// version, based on the requested wallet side (colored or vanilla).
 pub fn get_account_data(
-    bitcoin_network: BitcoinNetwork,
+    bitcoin_network: &BitcoinNetwork,
     mnemonic: &str,
     rgb: bool,
     witness_version: WitnessVersion,
 ) -> Result<(Xpriv, Xpub, Fingerprint), Error> {
     let (account_xprv, master_fingerprint) =
-        derive_account_xprv_from_mnemonic(bitcoin_network, mnemonic, rgb, witness_version)?;
+        derive_account_xprv_from_mnemonic(*bitcoin_network, mnemonic, rgb, witness_version)?;
     let account_xpub = get_xpub_from_xprv(&account_xprv);
     Ok((account_xprv, account_xpub, master_fingerprint))
 }
@@ -369,9 +272,9 @@ pub(crate) fn get_account_xpubs(
     witness_version: WitnessVersion,
 ) -> Result<(Xpub, Xpub), Error> {
     let (_, account_xpub_vanilla, _) =
-        get_account_data(bitcoin_network, mnemonic, false, witness_version)?;
+        get_account_data(&bitcoin_network, mnemonic, false, witness_version)?;
     let (_, account_xpub_colored, _) =
-        get_account_data(bitcoin_network, mnemonic, true, witness_version)?;
+        get_account_data(&bitcoin_network, mnemonic, true, witness_version)?;
     Ok((account_xpub_vanilla, account_xpub_colored))
 }
 
@@ -384,7 +287,7 @@ fn derive_descriptor(
     witness_version: WitnessVersion,
 ) -> Result<String, Error> {
     let (account_xprv, account_xpub, master_fingerprint) =
-        get_account_data(bitcoin_network, mnemonic, rgb, witness_version)?;
+        get_account_data(&bitcoin_network, mnemonic, rgb, witness_version)?;
     if account_xpub != expected_xpub {
         return Err(Error::InvalidBitcoinKeys);
     }
@@ -1255,11 +1158,11 @@ mod tests {
 
     #[test]
     fn from_str_invalid_returns_error() {
-        let result = BitcoinNetwork::from_str("invalidnet");
+        let result = BitcoinNetwork::from_str("NotANet");
         assert!(result.is_err());
         match result.unwrap_err() {
             Error::InvalidBitcoinNetwork { network } => {
-                assert_eq!(network, "invalidnet");
+                assert_eq!(network, "NotANet");
             }
             other => panic!("expected InvalidBitcoinNetwork, got: {other:?}"),
         }

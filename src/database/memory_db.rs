@@ -63,11 +63,22 @@ impl<T> ActiveValue<T> {
     }
 }
 
-/// Extract value from ActiveValue; use default for NotSet.
-fn av<T: Default>(v: ActiveValue<T>) -> T {
+/// The value a column takes when it is not set.
+pub(crate) trait ColumnDefault {
+    fn column_default() -> Self;
+}
+
+impl<T: Default> ColumnDefault for T {
+    fn column_default() -> Self {
+        T::default()
+    }
+}
+
+/// Get the value of a column. Use the column default for `NotSet`.
+fn av<T: ColumnDefault>(v: ActiveValue<T>) -> T {
     match v {
         ActiveValue::Set(x) | ActiveValue::Unchanged(x) => x,
-        ActiveValue::NotSet => T::default(),
+        ActiveValue::NotSet => T::column_default(),
     }
 }
 
@@ -414,38 +425,38 @@ pub struct DbReservedTxo {
     pub reserved_for_colored: Option<i32>,
 }
 
-impl Default for AssetSchema {
-    fn default() -> Self {
+impl ColumnDefault for AssetSchema {
+    fn column_default() -> Self {
         AssetSchema::Nia
     }
 }
 
-impl Default for TransferStatus {
-    fn default() -> Self {
+impl ColumnDefault for TransferStatus {
+    fn column_default() -> Self {
         TransferStatus::WaitingCounterparty
     }
 }
 
-impl Default for ColoringType {
-    fn default() -> Self {
+impl ColumnDefault for ColoringType {
+    fn column_default() -> Self {
         ColoringType::Receive
     }
 }
 
-impl Default for TransportType {
-    fn default() -> Self {
+impl ColumnDefault for TransportType {
+    fn column_default() -> Self {
         TransportType::JsonRpc
     }
 }
 
-impl Default for WalletTransactionType {
-    fn default() -> Self {
+impl ColumnDefault for WalletTransactionType {
+    fn column_default() -> Self {
         WalletTransactionType::CreateUtxos
     }
 }
 
-impl Default for Assignment {
-    fn default() -> Self {
+impl ColumnDefault for Assignment {
+    fn column_default() -> Self {
         Assignment::NonFungible
     }
 }
@@ -1929,6 +1940,36 @@ impl InMemoryDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn db_enums_have_no_default() {
+        struct Probe<T>(std::marker::PhantomData<T>);
+        trait NoDefault {
+            fn has_default(&self) -> bool {
+                false
+            }
+        }
+        impl<T> NoDefault for Probe<T> {}
+        impl<T: Default> Probe<T> {
+            fn has_default(&self) -> bool {
+                true
+            }
+        }
+        macro_rules! no_default {
+            ($($t:ty),*) => {$(
+                assert!(!Probe::<$t>(std::marker::PhantomData).has_default());
+            )*};
+        }
+        no_default!(
+            AssetSchema,
+            TransferStatus,
+            ColoringType,
+            TransportType,
+            WalletTransactionType,
+            Assignment
+        );
+        assert!(Probe::<u32>(std::marker::PhantomData).has_default());
+    }
 
     #[test]
     fn invoice_table_round_trip() {

@@ -2,7 +2,8 @@ use wasm_bindgen_test::*;
 
 wasm_bindgen_test_configure!(run_in_browser);
 
-use rgb_lib_wasm::{BitcoinNetwork, WitnessVersion, generate_keys, restore_keys};
+use rgb_lib_wasm::BitcoinNetwork;
+use rgb_lib_wasm::keys::{WitnessVersion, generate_keys, restore_keys};
 
 #[wasm_bindgen_test]
 fn test_generate_keys_all_networks() {

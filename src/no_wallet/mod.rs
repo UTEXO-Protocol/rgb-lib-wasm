@@ -16,6 +16,145 @@ pub(crate) use inspection::{bundle_info, fascia_inspection, parse_fascia};
 #[cfg(feature = "esplora")]
 pub use spv::{SpvProofFill, WitnessWithoutProof, fill_spv_proofs};
 
+/// Indexer the wallet connects to. See [`OnlineOptions::indexer_config`](crate::wallet::OnlineOptions::indexer_config).
+#[cfg(feature = "esplora")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub enum IndexerConfig {
+    /// An indexer implementing the esplora protocol.
+    Esplora {
+        /// URL of the esplora server
+        url: String,
+    },
+}
+
+#[cfg(feature = "esplora")]
+impl IndexerConfig {
+    /// URL of the indexer.
+    pub fn url(&self) -> &str {
+        match self {
+            Self::Esplora { url } => url,
+        }
+    }
+
+    /// Protocol the indexer speaks.
+    pub fn protocol(&self) -> IndexerProtocol {
+        match self {
+            Self::Esplora { .. } => IndexerProtocol::Esplora,
+        }
+    }
+}
+
+/// Indexer protocol
+#[cfg(feature = "esplora")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub enum IndexerProtocol {
+    /// An indexer implementing the esplora protocol
+    Esplora,
+}
+
+#[cfg(feature = "esplora")]
+impl fmt::Display for IndexerProtocol {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+/// Supported Bitcoin networks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub enum BitcoinNetwork {
+    /// Bitcoin's mainnet
+    Mainnet,
+    /// Bitcoin's testnet3
+    Testnet,
+    /// Bitcoin's testnet4
+    Testnet4,
+    /// Bitcoin's default signet
+    Signet,
+    /// Bitcoin's regtest
+    Regtest,
+    /// Bitcoin's custom signet
+    SignetCustom,
+}
+
+impl fmt::Display for BitcoinNetwork {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl FromStr for BitcoinNetwork {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s.to_lowercase().as_str() {
+            "mainnet" | "bitcoin" => BitcoinNetwork::Mainnet,
+            "testnet" | "testnet3" => BitcoinNetwork::Testnet,
+            "testnet4" => BitcoinNetwork::Testnet4,
+            "regtest" => BitcoinNetwork::Regtest,
+            "signet" => BitcoinNetwork::Signet,
+            "signetcustom" => BitcoinNetwork::SignetCustom,
+            _ => {
+                return Err(Error::InvalidBitcoinNetwork {
+                    network: s.to_string(),
+                });
+            }
+        })
+    }
+}
+
+impl TryFrom<ChainNet> for BitcoinNetwork {
+    type Error = Error;
+
+    fn try_from(x: ChainNet) -> Result<Self, Self::Error> {
+        match x {
+            ChainNet::BitcoinMainnet => Ok(BitcoinNetwork::Mainnet),
+            ChainNet::BitcoinTestnet3 => Ok(BitcoinNetwork::Testnet),
+            ChainNet::BitcoinTestnet4 => Ok(BitcoinNetwork::Testnet4),
+            ChainNet::BitcoinSignet => Ok(BitcoinNetwork::Signet),
+            ChainNet::BitcoinRegtest => Ok(BitcoinNetwork::Regtest),
+            ChainNet::BitcoinSignetCustom => Ok(BitcoinNetwork::SignetCustom),
+            _ => Err(Error::UnsupportedLayer1 {
+                layer_1: x.layer1().to_string(),
+            }),
+        }
+    }
+}
+
+impl From<BitcoinNetwork> for bitcoin::Network {
+    fn from(x: BitcoinNetwork) -> bitcoin::Network {
+        match x {
+            BitcoinNetwork::Mainnet => bitcoin::Network::Bitcoin,
+            BitcoinNetwork::Testnet => bitcoin::Network::Testnet,
+            BitcoinNetwork::Testnet4 => bitcoin::Network::Testnet4,
+            BitcoinNetwork::Signet => bitcoin::Network::Signet,
+            BitcoinNetwork::Regtest => bitcoin::Network::Regtest,
+            BitcoinNetwork::SignetCustom => bitcoin::Network::Signet,
+        }
+    }
+}
+
+impl From<BitcoinNetwork> for NetworkKind {
+    fn from(x: BitcoinNetwork) -> Self {
+        match x {
+            BitcoinNetwork::Mainnet => Self::Main,
+            _ => Self::Test,
+        }
+    }
+}
+
+impl From<BitcoinNetwork> for ChainNet {
+    fn from(x: BitcoinNetwork) -> ChainNet {
+        match x {
+            BitcoinNetwork::Mainnet => ChainNet::BitcoinMainnet,
+            BitcoinNetwork::Testnet => ChainNet::BitcoinTestnet3,
+            BitcoinNetwork::Testnet4 => ChainNet::BitcoinTestnet4,
+            BitcoinNetwork::Signet => ChainNet::BitcoinSignet,
+            BitcoinNetwork::Regtest => ChainNet::BitcoinRegtest,
+            BitcoinNetwork::SignetCustom => ChainNet::BitcoinSignetCustom,
+        }
+    }
+}
+
 /// Bitcoin transaction outpoint.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]

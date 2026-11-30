@@ -4,22 +4,18 @@ wasm_bindgen_test_configure!(run_in_browser);
 
 mod utils;
 
-use bdk_wallet::bitcoin::secp256k1::{Secp256k1, SecretKey, rand::rngs::OsRng};
-use rgb_lib_wasm::wallet::backup_store::{
-    BACKUP_NAMESPACE, KvStore, backup_key, decode_backup_blob, encode_backup_blob,
-};
+use bdk_wallet::bitcoin::secp256k1::SecretKey;
+use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
 use rgb_lib_wasm::wallet::rust_only::{ValidateConsignmentResult, validate_consignment_offchain};
-use rgb_lib_wasm::wallet::vss::{VssBackupConfig, VssStore};
+use rgb_lib_wasm::wallet::vss::VssBackupConfig;
 use rgb_lib_wasm::wallet::{
     AssetFilter, DatabaseType, IndexerConfig, Invoice, OnlineOptions, SinglesigKeys, TransferScope,
     Wallet, WalletData, restore_backup,
 };
-use rgb_lib_wasm::{
-    AssetSchema, Assignment, BitcoinNetwork, Error, TransferStatus, WitnessVersion, generate_keys,
-};
+use rgb_lib_wasm::{AssetSchema, Assignment, BitcoinNetwork, Error, TransferStatus};
 use utils::{
-    PROXY_URL, VSS_SERVER_URL, go_online_options, put_raw_value, raw_value, restore_and_load,
-    run_js, transport_endpoint, within,
+    PROXY_URL, config_data, go_online_options, put_raw_value, raw_value, restore_and_load, run_js,
+    transport_endpoint, within,
 };
 
 fn test_wallet_data(schemas: Vec<AssetSchema>) -> (WalletData, SinglesigKeys) {
@@ -488,136 +484,6 @@ async fn test_create_and_restore_request_persistent_storage() {
     assert_eq!(after_restore, 2.0);
 }
 
-struct VssFixture {
-    store: VssStore,
-    config: VssBackupConfig,
-    key: SecretKey,
-}
-
-impl VssFixture {
-    fn new() -> Self {
-        let (key, public_key) = Secp256k1::new().generate_keypair(&mut OsRng);
-        let config = VssBackupConfig::new(
-            VSS_SERVER_URL.to_string(),
-            format!("restore-checks-{public_key}"),
-            key,
-        );
-        Self {
-            store: VssStore::new(&config),
-            config,
-            key,
-        }
-    }
-
-    async fn blob(&self, fingerprint: &str) -> Vec<u8> {
-        let key = backup_key(fingerprint, BitcoinNetwork::Regtest);
-        let stored = self.store.read(BACKUP_NAMESPACE, &key).await;
-        stored.unwrap().unwrap().value
-    }
-
-    async fn put(&self, fingerprint: &str, blob: Vec<u8>) {
-        let key = backup_key(fingerprint, BitcoinNetwork::Regtest);
-        let stored = self.store.read(BACKUP_NAMESPACE, &key).await;
-        let version = stored.unwrap().unwrap().version;
-        self.store
-            .write(BACKUP_NAMESPACE, &key, blob, Some(version))
-            .await
-            .unwrap();
-    }
-
-    async fn payload(&self, fingerprint: &str) -> serde_json::Value {
-        let plain =
-            decode_backup_blob(&self.blob(fingerprint).await, fingerprint, &self.key).unwrap();
-        serde_json::from_slice(&plain).unwrap()
-    }
-}
-
-async fn wallet_with_vss_backup() -> (Wallet, VssFixture) {
-    let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia]);
-    let mut wallet = Wallet::new(wd, keys).await.unwrap();
-    let store = VssFixture::new();
-    wallet.configure_vss_backup(&store.config);
-    wallet.backup_to_store().await.unwrap();
-    (wallet, store)
-}
-
-async fn witness_receive_on(wallet: &mut Wallet) -> String {
-    let online = wallet.go_online(go_online_options(true)).await.unwrap();
-    wallet
-        .witness_receive(
-            Some(online),
-            None,
-            Assignment::Any,
-            rcv_expiration(),
-            vec![transport_endpoint(PROXY_URL)],
-            1,
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap()
-        .recipient_id
-}
-
-fn has_transfer(wallet: &Wallet, recipient_id: &str) -> bool {
-    wallet
-        .list_transfers(AssetFilter::None, TransferScope::All)
-        .unwrap()
-        .iter()
-        .any(|t| t.recipient_id.as_deref() == Some(recipient_id))
-}
-
-/// A VSS store that holds another wallet's state does not restore.
-#[wasm_bindgen_test]
-async fn test_vss_restore_refuses_other_wallet_state() {
-    let (mut a, store_a) = wallet_with_vss_backup().await;
-    let recv_id = witness_receive_on(&mut a).await;
-    let (b, store_b) = wallet_with_vss_backup().await;
-
-    let mut payload = store_b.payload(&b.get_keys().master_fingerprint).await;
-    payload["bdk_changeset"] = serde_json::Value::Null;
-    let fingerprint = a.get_keys().master_fingerprint;
-    let plain = serde_json::to_vec(&payload).unwrap();
-    let blob = encode_backup_blob(&plain, &fingerprint, &store_a.key).unwrap();
-    store_a.put(&fingerprint, blob).await;
-
-    let result = a.restore_from_store().await;
-    assert!(result.is_err(), "restore of a tampered store succeeded");
-    assert!(has_transfer(&a, &recv_id));
-}
-
-#[wasm_bindgen_test]
-async fn test_vss_restore_refuses_unencrypted_data() {
-    let (mut wallet, store) = wallet_with_vss_backup().await;
-    let payload = store.payload(&wallet.get_keys().master_fingerprint).await;
-    let mut blob = vec![1];
-    blob.extend([0; 51]);
-    blob.extend(serde_json::to_vec(&payload).unwrap());
-    store.put(&wallet.get_keys().master_fingerprint, blob).await;
-    let err = wallet.restore_from_store().await.unwrap_err();
-    assert!(
-        matches!(err, Error::VssError { .. } | Error::InvalidBackup),
-        "{err:?}"
-    );
-}
-
-#[wasm_bindgen_test]
-async fn test_vss_restore_refuses_other_fingerprint() {
-    let (mut wallet, store) = wallet_with_vss_backup().await;
-    let payload = store.payload(&wallet.get_keys().master_fingerprint).await;
-    let other = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot).master_fingerprint;
-    let plain = serde_json::to_vec(&payload).unwrap();
-    store
-        .put(
-            &wallet.get_keys().master_fingerprint,
-            encode_backup_blob(&plain, &other, &store.key).unwrap(),
-        )
-        .await;
-    let err = wallet.restore_from_store().await.unwrap_err();
-    assert!(matches!(err, Error::FingerprintMismatch), "{err:?}");
-}
-
 /// A stalled indexer or VSS server fails the call after the configured timeout.
 #[wasm_bindgen_test]
 async fn test_stalled_indexer_and_vss_time_out() {
@@ -739,20 +605,6 @@ async fn test_busy_indexer_retried_after_pauses() {
 
 use AssetSchema::{Ifa, Nia};
 use BitcoinNetwork::{Regtest, Signet};
-use rgb_lib_wasm::wallet::idb_store::{load_snapshot, save_snapshot};
-
-fn config_data(name: &str, bitcoin_network: BitcoinNetwork) -> WalletData {
-    WalletData {
-        data_dir: format!("/tmp/config-{name}-{}", js_sys::Date::now()),
-        bitcoin_network,
-        database_type: DatabaseType::Sqlite,
-        max_allocations_per_utxo: 5,
-        supported_schemas: vec![Nia],
-        allow_reckless_schemas: false,
-        address_reuse_vanilla: false,
-        address_reuse_colored_auto: false,
-    }
-}
 
 fn to_json<T: serde::Serialize>(value: &T) -> serde_json::Value {
     serde_json::to_value(value).unwrap()
@@ -889,37 +741,11 @@ async fn config_load_inexistent_manifest_fail() {
     let load = || Wallet::load(&wd.data_dir, &keys.master_fingerprint, None);
     let err = load().await.err().unwrap();
     assert!(
-        matches!(&err, Error::InexistentWalletManifest { path } if *path == wallet.idb_key()),
+        matches!(&err, Error::InexistentWalletManifest { path } if *path == format!("{}/{}", wd.data_dir, keys.master_fingerprint)),
         "{err:?}"
     );
     wallet.flush().await.unwrap();
     assert!(load().await.is_ok());
-}
-
-#[wasm_bindgen_test]
-async fn config_load_fingerprint_mismatch_fail() {
-    let wd = config_data("fingerprint", Regtest);
-    let (keys_1, keys_2) = (
-        generate_keys(Regtest, WitnessVersion::Taproot),
-        generate_keys(Regtest, WitnessVersion::Taproot),
-    );
-    let wallet_1 = Wallet::new(wd.clone(), SinglesigKeys::from_keys(&keys_1, None))
-        .await
-        .unwrap();
-    wallet_1.flush().await.unwrap();
-    let wallet_2 = Wallet::new(wd.clone(), SinglesigKeys::from_keys(&keys_2, None))
-        .await
-        .unwrap();
-    let snapshot = load_snapshot(&wallet_1.idb_key()).await.unwrap().unwrap();
-    save_snapshot(&wallet_2.idb_key(), &snapshot, None)
-        .await
-        .unwrap();
-
-    let err = Wallet::load(&wd.data_dir, &keys_2.master_fingerprint, None)
-        .await
-        .err()
-        .unwrap();
-    assert!(matches!(err, Error::FingerprintMismatch), "{err:?}");
 }
 
 #[wasm_bindgen_test]
@@ -982,7 +808,7 @@ async fn restore_reports_failed_save() {
     );
     let res = restore_backup(&bytes, "pw", &dir).await;
     run_js("IDBObjectStore.prototype.put = globalThis.__put;");
-    assert!(matches!(res, Err(Error::Persistence { .. })), "{res:?}");
+    assert!(matches!(res, Err(Error::Database { .. })), "{res:?}");
     assert_eq!(raw_value(&key).await, None);
 }
 
@@ -996,7 +822,7 @@ async fn restore_over_stored_wallet_refuses() {
     w.get_address().unwrap();
     let bytes = w.backup("pw").unwrap();
     w.flush().await.unwrap();
-    let key = w.idb_key();
+    let key = format!("{}/{}", wd.data_dir, keys.master_fingerprint);
 
     // a key with a wallet, then with a damaged value
     for damaged in [false, true] {

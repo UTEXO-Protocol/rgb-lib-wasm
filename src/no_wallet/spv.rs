@@ -30,8 +30,9 @@ pub struct WitnessWithoutProof {
 /// Returns the report and, only if a proof was set, the new consignment bytes.
 pub async fn fill_spv_proofs(
     consignment_bytes: &[u8],
-    indexer_url: &str,
+    indexer_config: &IndexerConfig,
 ) -> Result<(SpvProofFill, Option<Vec<u8>>), Error> {
+    let indexer_url = indexer_config.url();
     let Ok(UniversalFile::Transfer(mut consignment)) = UniversalFile::load(consignment_bytes)
     else {
         return Err(Error::InvalidConsignment);
@@ -174,7 +175,12 @@ mod tests {
     }
 
     fn fill(bytes: &[u8], url: &str) -> Result<(SpvProofFill, Option<Vec<u8>>), Error> {
-        crate::block_on(fill_spv_proofs(bytes, url))
+        crate::block_on(fill_spv_proofs(
+            bytes,
+            &IndexerConfig::Esplora {
+                url: url.to_string(),
+            },
+        ))
     }
 
     fn proofs(bytes: &[u8]) -> Vec<Option<SpvProof>> {

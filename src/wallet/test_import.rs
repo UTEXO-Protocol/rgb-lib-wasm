@@ -107,7 +107,7 @@ async fn import_contract_then_receive() {
     assert!(matches!(
         b.save_new_asset(b_on.clone(), consignment.clone(), txid.clone())
             .await,
-        Err(Error::Persistence { .. })
+        Err(Error::Database { .. })
     ));
     assert_eq!(nia_listed(&b).len(), 1);
     assert_eq!(b.rgb_contract_ids().unwrap().len(), 1);
@@ -652,11 +652,11 @@ async fn import_contract_after_failed_save() {
         .flush()
         .await
         .unwrap();
-    assert!(matches!(b.flush().await, Err(Error::Persistence { .. })));
+    assert!(matches!(b.flush().await, Err(Error::Database { .. })));
 
     assert!(matches!(
         b.import_contract(&exported.contract, exported.media),
-        Err(Error::Persistence { .. })
+        Err(Error::Database { .. })
     ));
     assert_same_metadata(&a, &b, &asset_id);
 
