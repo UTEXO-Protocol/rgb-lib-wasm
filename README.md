@@ -140,16 +140,16 @@ mnemonic. `create` and `vssRestoreBackup` refuse a
 changed vanilla keychain, account xpub, `addressReuseVanilla` or
 `addressReuseColoredAuto` with `WalletSettingMismatch`.
 `vssRestoreBackup` refuses a backup of another network with
-`BackupNetworkMismatch`, which names both networks.
+`BitcoinNetworkMismatch`.
 Other settings changed in `create` are stored with the next save.
 
 Every call that changes the wallet saves it. Saves are written in order, and
 none is dropped. An async call returns after its save commits, and returns a
-persistence error if the save fails. `sync`, the listing calls that sync, `refresh`,
+`Database` error if the save fails. `sync`, the listing calls that sync, `refresh`,
 `fail_transfers` and the begins that sync first also save when they keep a
 change and then fail. `backup` and `backup_to_store` save the backup time. A sync call
 (`issue_asset_*`, `get_address`, `delete_transfers`) queues its save
-and returns before the write. It returns a persistence error when an earlier save
+and returns before the write. It returns a `Database` error when an earlier save
 failed and no save since has committed. Its change stays in memory and its save
 is queued again. Await `flush()` to know that the state is stored.
 `backup` returns its bytes also when a save failed. `lastSaveError()` returns
@@ -161,7 +161,7 @@ await this durable commit before returning success.
 ### Going online
 
 ```javascript
-const online = await wallet.goOnline({ indexerConfig: { Esplora: { url: 'http://localhost:8094/regtest/api' } }, skipConsistencyCheck: true, failedWitnessReceiveGraceSecs: 604800, proxyAuthKeys: {}, vanillaSyncLookback: 20 });
+const online = await wallet.goOnline({ indexerConfig: { Esplora: { url: 'http://localhost:8094/regtest/api' } }, skipConsistencyCheck: true, failedWitnessReceiveGraceSecs: 604800, proxyAuthKeys: {}, vanillaSyncLookback: 20, evmChains: new Map() });
 await wallet.sync(online, { keychain: 'Colored', strategy: 'FastSync' });
 await wallet.sync(online, { keychain: { Vanilla: { lookback: 20 } }, strategy: 'FastSync' });
 ```
@@ -499,7 +499,7 @@ To protect a wallet:
 | `listTransactions(online?, skipSync)` | yes | List Bitcoin transactions, newest first, after a sync unless `skipSync` |
 | `listPendingVanillaTxs()` | no | List begun vanilla operations that are not ended or aborted |
 | `abortPendingVanillaTx(txid)` | yes | Abort a begun vanilla operation: delete it and release its inputs |
-| `goOnline(onlineOptions, signal?)` | yes | Connect to an Esplora indexer. The optional `evmChains` option maps an EVM chain ID to `{rpcUrl, minMintLockBlocks, maxMintLockBlocks}`, for BFA. Unless `skipConsistencyCheck` is true, it checks the wallet's data against the RGB stock and a full scan, and fails on a mismatch. `failedWitnessReceiveGraceSecs` is how long, in seconds, the script of a failed witness receive stays tracked; a payment to it becomes an ordinary UTXO. `vanillaSyncLookback` is how many vanilla addresses before the last used one a `FastSync` checks. |
+| `goOnline(onlineOptions, signal?)` | yes | Connect to an Esplora indexer. `evmChains` is a required `Map` from an EVM chain ID to `{rpcUrl, minMintLockBlocks, maxMintLockBlocks}`, for BFA; it is empty when unused. Unless `skipConsistencyCheck` is true, it checks the wallet's data against the RGB stock and a full scan, and fails on a mismatch. `failedWitnessReceiveGraceSecs` is how long, in seconds, the script of a failed witness receive stays tracked; a payment to it becomes an ordinary UTXO. `vanillaSyncLookback` is how many vanilla addresses before the last used one a `FastSync` checks. |
 | `sync(online, {keychain, strategy}, signal?)` | yes | Sync one keychain (`"Colored"` or `{Vanilla: {lookback}}`) with the indexer, by `"FullScan"`, `"FullSync"` or `"FastSync"` |
 | `createUtxos(online, upTo, exact, num?, size?, feeRate, skipSync)` | yes | Create colored UTXOs, signing with the wallet keys |
 | `createUtxosBegin(online, upTo, exact, num?, size?, feeRate, skipSync, dryRun, signal?)` | yes | Prepare PSBT to create colored UTXOs, reserve its inputs unless dryRun |
@@ -567,14 +567,14 @@ cargo test --lib
 
 # WASM unit tests (headless Firefox)
 wasm-pack test --headless --firefox --release -- --test keys_wasm
-WASM_BINDGEN_TEST_TIMEOUT=300 wasm-pack test --headless --firefox --release -- --test pow_wasm
+WASM_BINDGEN_TEST_TIMEOUT=300 wasm-pack test --headless --firefox --release --lib -- encryption::pow_tests::
 
 # Integration tests (requires regtest Docker services)
 cd tests && bash regtest.sh start
 cd .. && wasm-pack test --headless --firefox --release -- --test wallet_wasm
 wasm-pack test --headless --firefox --release bindings/wasm --test bindings_wasm
 wasm-pack test --headless --firefox --release -- --test integration_wasm
-wasm-pack test --headless --firefox --release -- --test receive_wasm
+wasm-pack test --headless --firefox --release --lib -- test_receive::
 wasm-pack test --headless --firefox --release -- --test send_wasm
 cd tests && bash regtest.sh stop
 ```

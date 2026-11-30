@@ -86,10 +86,10 @@ cargo test --lib
 
 # WASM key and proof of work tests (no Docker needed)
 wasm-pack test --headless --firefox --release -- --test keys_wasm
-WASM_BINDGEN_TEST_TIMEOUT=300 wasm-pack test --headless --firefox --release -- --test pow_wasm
+WASM_BINDGEN_TEST_TIMEOUT=300 wasm-pack test --headless --firefox --release --lib -- encryption::pow_tests::
 
 # proof of work time at the highest difficulty (slow, not in CI)
-WASM_BINDGEN_TEST_TIMEOUT=3600 wasm-pack test --headless --firefox --release -- --test pow_wasm -- --nocapture --include-ignored pow_max_difficulty_time
+WASM_BINDGEN_TEST_TIMEOUT=3600 wasm-pack test --headless --firefox --release --lib -- encryption::pow_tests::pow_max_difficulty_time --nocapture --include-ignored
 
 # Integration tests (Docker required)
 cd tests && bash regtest.sh start && cd ..
@@ -128,7 +128,7 @@ Runs 94 native unit tests (database, crypto, backup, VSS encryption).
 
 ```yaml
 wasm-pack test --headless --firefox --release -- --test keys_wasm
-WASM_BINDGEN_TEST_TIMEOUT=300 wasm-pack test --headless --firefox --release -- --test pow_wasm
+WASM_BINDGEN_TEST_TIMEOUT=300 wasm-pack test --headless --firefox --release --lib -- encryption::pow_tests::
 ```
 
 Key generation, key restoration and proof of work. No Docker needed.

@@ -65,6 +65,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --lib
+      - run: cargo test --test rgb_lib_paths
 
   wasm-tests:
     name: WASM tests (Firefox)
@@ -82,7 +83,7 @@ jobs:
       - name: Run proof of work tests
         env:
           WASM_BINDGEN_TEST_TIMEOUT: 300
-        run: wasm-pack test --headless --firefox --release -- --test pow_wasm
+        run: 'wasm-pack test --headless --firefox --release --lib -- encryption::pow_tests::'
       - name: Run overflow check tests
         run: wasm-pack test --headless --firefox --release -- --test overflow_checks_wasm
       - name: Run indexer registry tests
@@ -230,13 +231,19 @@ jobs:
         if: matrix.group == 'send'
         env:
           WASM_BINDGEN_TEST_TIMEOUT: 600
-        run: wasm-pack test --headless --firefox --release --test receive_wasm
+        run: 'wasm-pack test --headless --firefox --release --lib -- test_receive::'
 
       - name: Run persistence tests
         if: matrix.group == 'wallet'
         env:
           WASM_BINDGEN_TEST_TIMEOUT: 1800
         run: wasm-pack test --headless --firefox --release --test persistence_wasm
+
+      - name: Run persistence store tests
+        if: matrix.group == 'wallet'
+        env:
+          WASM_BINDGEN_TEST_TIMEOUT: 1800
+        run: 'wasm-pack test --headless --firefox --release --lib -- test_persistence::'
 
       - name: Run send tests
         if: matrix.group == 'send'
