@@ -40,23 +40,23 @@ pub(crate) mod encryption;
 pub(crate) mod error;
 pub mod keys;
 pub mod no_wallet;
-pub mod utils;
+pub(crate) mod utils;
 pub mod wallet;
 
 pub use abort::{AbortController, AbortSignal};
 pub use bdk_wallet;
 pub use bdk_wallet::bitcoin;
-pub use rgbinvoice::RgbTransport;
 pub use rgbstd::{
     AssignmentType, ChainNet, ContractId, Genesis, GraphSeal, OpId, Txid as RgbTxid,
     containers::{
         BuilderSeal, ConsignmentExt, Fascia, FileContent, LoadError, SpvProof,
         Transfer as RgbTransfer, WitnessBundle,
     },
-    indexers::AnyResolver,
-    persistence::UpdateRes,
+    indexers::ResolveSpvProof,
+    persistence::{RetrievedSpvProofs, UpdateRes},
     schema::SchemaId,
-    validation::{ValidationConfig, ValidationError},
+    txout::CloseMethod,
+    validation::{ResolveWitness, WitnessResolverError, WitnessStatus},
     vm::{WitnessOrd, WitnessPos},
 };
 pub use rgbstd::{
@@ -72,14 +72,8 @@ pub use crate::{
         TypeOfTransition, WalletTransactionType,
     },
     error::Error,
-    keys::{WitnessVersion, generate_keys, restore_keys},
-    utils::BitcoinNetwork,
-    wallet::{RecipientType, TransactionType, TransferKind, Wallet},
+    no_wallet::BitcoinNetwork,
 };
-
-#[cfg(feature = "esplora")]
-#[doc(hidden)]
-pub use crate::encryption::solve_pow;
 
 #[cfg(test)]
 pub(crate) fn block_on<F: std::future::Future>(f: F) -> F::Output {
@@ -169,7 +163,9 @@ use psrgbt::{
 use rand::{Rng, TryRng, distr::Alphanumeric, rngs::SysRng};
 #[cfg(feature = "esplora")]
 use reqwest::{Client as RestClient, RequestBuilder, header::CONTENT_TYPE, multipart};
-use rgbinvoice::{AddressPayload, Beneficiary, RgbInvoice, RgbInvoiceBuilder, XChainNet};
+use rgbinvoice::{
+    AddressPayload, Beneficiary, RgbInvoice, RgbInvoiceBuilder, RgbTransport, XChainNet,
+};
 use rgbstd::{
     Allocation, Amount, Assign, Assignments, ExposedSeal, GlobalStateType, Identity,
     KnownTransition, Layer1, Operation, Opout as RgbOpout, OutputSeal, OwnedFraction, Precision,
@@ -181,11 +177,10 @@ use rgbstd::{
         AllocatedState, ContractBuilder, ContractData, FilteredContractState, IssuerWrapper,
         TransitionBuilder,
     },
+    indexers::AnyResolver,
     info::{ContractInfo, SchemaInfo},
     invoice::{InvoiceState, Pay2Vout},
-    persistence::{
-        ContractAssignments, ContractStateSnapshot, RetrievedSpvProofs, RgbStore, Stock,
-    },
+    persistence::{ContractAssignments, ContractStateSnapshot, RgbStore, Stock},
     rgbcore::{
         commit_verify::{
             CommitId, Conceal, TryCommitVerify,
@@ -197,10 +192,10 @@ use rgbstd::{
         AssetSpec, Attachment, BlockNumber, BurnReason, ContractTerms, Details, MediaType, Name,
         RejectListLocation, RejectListUrl, RicardianContract, Ticker, UnicodeTicker,
     },
-    txout::{BlindSeal, CloseMethod, ExplicitSeal, SealTxid, TxPtr, TxoSeal},
+    txout::{BlindSeal, ExplicitSeal, SealTxid, TxPtr, TxoSeal},
     validation::{
-        DbcProof, ResolveWitness, SchemaDefinition, SchemaRules, Status as ValidationStatus,
-        WitnessOrdProvider, WitnessResolverError, WitnessStatus,
+        DbcProof, SchemaDefinition, SchemaRules, Status as ValidationStatus, ValidationConfig,
+        ValidationError, WitnessOrdProvider,
     },
 };
 #[cfg(test)]
@@ -296,6 +291,10 @@ use crate::{
         RGB_METADATA_ALLOWED_INFLATION, RGB_METADATA_BEFORE_BLOCK, SCHEMA_ID_BFA, SCHEMA_ID_IFA,
         SCHEMA_ID_NIA,
     },
+};
+use crate::{
+    keys::{WitnessVersion, generate_keys, restore_keys},
+    wallet::{RecipientType, TransactionType, TransferKind, Wallet},
 };
 
 /// Text that replaces a secret in Debug output.

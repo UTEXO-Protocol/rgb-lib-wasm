@@ -54,7 +54,7 @@ pub struct ValidateConsignmentResult {
 
 impl Wallet {
     /// Return all contract IDs currently held in the RGB stock.
-    pub fn rgb_contract_ids(&self) -> Result<Vec<ContractId>, Error> {
+    pub(crate) fn rgb_contract_ids(&self) -> Result<Vec<ContractId>, Error> {
         let runtime = self.rgb_runtime()?;
         Ok(runtime
             .contracts()?
@@ -342,28 +342,6 @@ impl Wallet {
         Ok(known)
     }
 
-    /// Return `true` if the batch transfer with this `txid` was ended by `send_end`.
-    /// Its status is then neither `Initiated` nor `Failed`, so the broadcast already happened.
-    /// Use it to detect a replay of `send_end` after a reload.
-    pub fn is_batch_transfer_sent(&self, txid: &str) -> Result<bool, Error> {
-        let batch_transfers = self.database.iter_batch_transfers()?;
-        Ok(batch_transfers.iter().any(|bt| {
-            bt.txid.as_deref() == Some(txid)
-                && !matches!(
-                    bt.status,
-                    TransferStatus::Initiated | TransferStatus::Failed
-                )
-        }))
-    }
-
-    /// Return the current `Online` handle if the wallet has gone online, or `None` otherwise.
-    pub fn get_online(&self) -> Option<Online> {
-        self.online_data.as_ref().map(|od| Online {
-            id: od.id,
-            indexer_url: od.indexer_config.url().to_string(),
-        })
-    }
-
     /// Import a new contract into the RGB stock, read its asset data and save the asset in the DB.
     pub(crate) fn save_new_asset_internal(
         &self,
@@ -500,8 +478,7 @@ impl Wallet {
     }
 
     /// The consignment bytes of a pending send, for tests.
-    #[doc(hidden)]
-    pub fn send_consignment_bytes(&self, txid: &str, asset_id: &str) -> Option<Vec<u8>> {
+    pub(crate) fn send_consignment_bytes(&self, txid: &str, asset_id: &str) -> Option<Vec<u8>> {
         self.transfer_artifacts
             .get(txid)
             .and_then(|a| a.consignment_bytes.borrow().get(asset_id).cloned())
@@ -509,8 +486,7 @@ impl Wallet {
 
     /// Set the consignment bytes of a pending send, for tests. [`Wallet::send_end`] then hashes,
     /// encrypts and posts them.
-    #[doc(hidden)]
-    pub fn set_send_consignment_bytes(
+    pub(crate) fn set_send_consignment_bytes(
         &mut self,
         txid: &str,
         asset_id: &str,
@@ -785,35 +761,6 @@ mod tests {
         let deserialized: ValidateConsignmentResult = serde_json::from_str(&json).unwrap();
         assert!(!deserialized.valid);
         assert_eq!(deserialized.error.unwrap(), "invalid");
-    }
-
-    #[test]
-    fn batch_transfer_sent_only_after_send_end() {
-        use crate::wallet::offline::test_wallet::make_test_wallet;
-
-        let wallet = make_test_wallet();
-        let txid = "0000000000000000000000000000000000000000000000000000000000000001";
-        // send_begin saves the send as Initiated
-        let idx = wallet
-            .database
-            .set_batch_transfer(DbBatchTransferActMod {
-                txid: ActiveValue::Set(Some(txid.to_string())),
-                status: ActiveValue::Set(TransferStatus::Initiated),
-                ..Default::default()
-            })
-            .unwrap();
-        assert!(!wallet.is_batch_transfer_sent(txid).unwrap());
-
-        // send_end moves it to WaitingCounterparty
-        wallet
-            .database
-            .update_batch_transfer(&mut DbBatchTransferActMod {
-                idx: ActiveValue::Set(idx),
-                status: ActiveValue::Set(TransferStatus::WaitingCounterparty),
-                ..Default::default()
-            })
-            .unwrap();
-        assert!(wallet.is_batch_transfer_sent(txid).unwrap());
     }
 
     #[test]

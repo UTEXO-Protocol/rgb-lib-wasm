@@ -19,7 +19,7 @@ const STORE_NAME: &str = "snapshots";
 
 /// A serializable snapshot of wallet state for IndexedDB persistence.
 #[derive(Serialize, Deserialize)]
-pub struct WalletSnapshot {
+pub(crate) struct WalletSnapshot {
     /// Random id of the wallet object that wrote this snapshot.
     pub writer: u64,
     /// Monotonic wallet-local snapshot sequence used to reject stale writes.
@@ -78,7 +78,7 @@ async fn open_db() -> Result<idb::Database, String> {
 ///
 /// `loaded` is the writer and sequence of the snapshot this wallet loaded from IndexedDB.
 /// Fail when nothing is written: the stored snapshot is not from this wallet, or it is not older.
-pub async fn save_snapshot(
+pub(crate) async fn save_snapshot(
     key: &str,
     snapshot: &WalletSnapshot,
     loaded: Option<(u64, u64)>,
@@ -235,7 +235,7 @@ async fn load_value(key: &str) -> Result<Option<JsValue>, String> {
 }
 
 /// Load a wallet snapshot from IndexedDB for the given key.
-pub async fn load_snapshot(key: &str) -> Result<Option<WalletSnapshot>, String> {
+pub(crate) async fn load_snapshot(key: &str) -> Result<Option<WalletSnapshot>, String> {
     match load_value(key).await? {
         Some(js_val) => {
             let json_str = js_val

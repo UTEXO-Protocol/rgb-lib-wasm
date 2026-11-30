@@ -7,10 +7,11 @@ use std::collections::HashMap;
 use std::panic;
 use wasm_bindgen::prelude::*;
 
+use rgb_lib_wasm::wallet::Wallet;
 use rgb_lib_wasm::wallet::{
     Online, OnlineOptions, Recipient, RefreshFilter, SinglesigKeys, SyncOptions, WalletData,
 };
-use rgb_lib_wasm::{FileContent, RgbTransfer, Wallet};
+use rgb_lib_wasm::{FileContent, RgbTransfer};
 
 /// Serialize to JsValue using BigInt for u64/i64 values that exceed Number.MAX_SAFE_INTEGER.
 fn to_js<T: Serialize>(val: &T) -> Result<JsValue, JsValue> {
@@ -279,7 +280,7 @@ pub fn generate_keys(network: &str, witness_version: &str) -> Result<JsValue, Js
     let witness_version = witness_version
         .parse::<rgb_lib_wasm::keys::WitnessVersion>()
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let keys = rgb_lib_wasm::generate_keys(bitcoin_network, witness_version);
+    let keys = rgb_lib_wasm::keys::generate_keys(bitcoin_network, witness_version);
     to_js(&keys)
 }
 
@@ -295,8 +296,9 @@ pub fn restore_keys(
     let witness_version = witness_version
         .parse::<rgb_lib_wasm::keys::WitnessVersion>()
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let keys = rgb_lib_wasm::restore_keys(bitcoin_network, mnemonic.to_string(), witness_version)
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let keys =
+        rgb_lib_wasm::keys::restore_keys(bitcoin_network, mnemonic.to_string(), witness_version)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
     to_js(&keys)
 }
 
@@ -1810,9 +1812,14 @@ pub async fn fill_spv_proofs(
     consignment_bytes: &[u8],
     indexer_url: &str,
 ) -> Result<JsValue, JsValue> {
-    let (fill, bytes) = rgb_lib_wasm::no_wallet::fill_spv_proofs(consignment_bytes, indexer_url)
-        .await
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let (fill, bytes) = rgb_lib_wasm::no_wallet::fill_spv_proofs(
+        consignment_bytes,
+        &rgb_lib_wasm::no_wallet::IndexerConfig::Esplora {
+            url: indexer_url.to_string(),
+        },
+    )
+    .await
+    .map_err(|e| JsValue::from_str(&e.to_string()))?;
     let obj = to_js(&fill)?;
     let consignment = bytes.map_or(JsValue::NULL, |b| js_sys::Uint8Array::from(&b[..]).into());
     js_sys::Reflect::set(&obj, &"consignment".into(), &consignment)?;

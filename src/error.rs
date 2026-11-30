@@ -30,15 +30,6 @@ pub enum Error {
         asset_id: String,
     },
 
-    /// The backup is for another bitcoin network than the wallet
-    #[error("Backup network {backup_network} does not match the wallet network {wallet_network}")]
-    BackupNetworkMismatch {
-        /// The network of the backup
-        backup_network: BitcoinNetwork,
-        /// The network of the wallet
-        wallet_network: BitcoinNetwork,
-    },
-
     /// The requested batch transfer was not found
     #[error("Batch transfer with idx {idx} not found")]
     BatchTransferNotFound {
@@ -113,6 +104,13 @@ pub enum Error {
         details: String,
     },
 
+    /// A database error has been encountered
+    #[error("Database error: {details}")]
+    Database {
+        /// Error details
+        details: String,
+    },
+
     /// Two proxy authentication key entries resolve to the same proxy URL
     #[error("Duplicate proxy authentication key: {details}")]
     DuplicateProxyAuthKey {
@@ -120,12 +118,17 @@ pub enum Error {
         details: String,
     },
 
-    /// The EVM RPC endpoint is on a chain other than the configured one
-    #[error("EVM chain ID mismatch: expected {expected}, the RPC endpoint is on {actual}")]
+    /// An EVM RPC endpoint being configured (see
+    /// [`OnlineOptions::evm_chains`](crate::wallet::OnlineOptions::evm_chains))
+    /// is connected to a chain other than the one it is configured for
+    #[error(
+        "EVM chain ID mismatch: the bridge lives on chain ID {expected}, the RPC endpoint is on \
+         chain ID {actual}"
+    )]
     EvmChainIdMismatch {
-        /// Configured chain ID
+        /// Chain ID of the bridge contract, as committed in the asset's genesis
         expected: u64,
-        /// Chain ID reported by the EVM RPC endpoint
+        /// Chain ID reported by the configured EVM RPC endpoint
         actual: u64,
     },
 
@@ -242,13 +245,6 @@ pub enum Error {
     /// The proxy operation was not found
     #[error("Operation not found")]
     OperationNotFound,
-
-    /// Durable wallet persistence failed
-    #[error("Persistence error: {details}")]
-    Persistence {
-        /// Error details
-        details: String,
-    },
 
     /// An error was received from the indexer
     #[error("Indexer error: {details}")]
@@ -1275,6 +1271,10 @@ mod tests {
                 expected: 1,
                 actual: 2
             }
+        );
+        assert_eq!(
+            e.to_string(),
+            "EVM chain ID mismatch: the bridge lives on chain ID 1, the RPC endpoint is on chain ID 2"
         );
         let opid = OpId::from([1u8; 32]);
         let e: Error = ClaimResolverError::Unconfirmed(opid).into();

@@ -29,18 +29,18 @@ pub struct BackupStoreInfo {
 }
 
 /// Namespace of the wallet backup.
-pub const BACKUP_NAMESPACE: &str = "backup";
+pub(crate) const BACKUP_NAMESPACE: &str = "backup";
 /// Maximum size, in bytes, of a backup blob.
-pub const MAX_BACKUP_LEN: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_BACKUP_LEN: usize = 256 * 1024 * 1024;
 /// Maximum number of keys that `list` accepts.
-pub const MAX_LIST_KEYS: usize = 10_000;
+pub(crate) const MAX_LIST_KEYS: usize = 10_000;
 /// Maximum number of pages that `list` reads.
-pub const MAX_LIST_PAGES: usize = 1_000;
+pub(crate) const MAX_LIST_PAGES: usize = 1_000;
 /// Maximum length, in bytes, of a key.
-pub const MAX_KEY_LEN: usize = 1024;
+pub(crate) const MAX_KEY_LEN: usize = 1024;
 
 /// Return the key of a wallet backup. It holds the fingerprint and the network, no secret and no xpub.
-pub fn backup_key(master_fingerprint: &str, bitcoin_network: BitcoinNetwork) -> String {
+pub(crate) fn backup_key(master_fingerprint: &str, bitcoin_network: BitcoinNetwork) -> String {
     format!("wallet/{master_fingerprint}/{bitcoin_network}")
 }
 
@@ -135,7 +135,7 @@ fn encryption_metadata(salt: &[u8], nonce: &[u8]) -> VssEncryptionMetadata {
 }
 
 /// Encrypt a backup payload into one blob. The fingerprint goes inside the ciphertext.
-pub fn encode_backup_blob(
+pub(crate) fn encode_backup_blob(
     payload: &[u8],
     fingerprint: &str,
     key: &SecretKey,
@@ -158,7 +158,6 @@ pub fn encode_backup_blob(
         &plain,
         key,
         &encryption_metadata(&salt, &nonce),
-        None,
     )?);
     if blob.len() > MAX_BACKUP_LEN {
         return Err(Error::VssError {
@@ -169,7 +168,7 @@ pub fn encode_backup_blob(
 }
 
 /// Check and decrypt a backup blob. Return the payload.
-pub fn decode_backup_blob(
+pub(crate) fn decode_backup_blob(
     blob: &[u8],
     fingerprint: &str,
     key: &SecretKey,
@@ -188,7 +187,7 @@ pub fn decode_backup_blob(
     if ciphertext.len() % BACKUP_BUFFER_LEN_DECRYPT == 0 {
         return Err(Error::InvalidBackup);
     }
-    let plain = decrypt_data(ciphertext, key, &encryption_metadata(salt, nonce), None)?;
+    let plain = decrypt_data(ciphertext, key, &encryption_metadata(salt, nonce))?;
     let (&fp_len, rest) = plain.split_first().ok_or(Error::InvalidBackup)?;
     let (fp, payload) = rest
         .split_at_checked(fp_len as usize)
@@ -442,7 +441,7 @@ mod tests {
         let mut blob = vec![BLOB_VERSION];
         blob.extend(salt);
         blob.extend(nonce);
-        blob.extend(encrypt_data(&plain, &k, &encryption_metadata(&salt, &nonce), None).unwrap());
+        blob.extend(encrypt_data(&plain, &k, &encryption_metadata(&salt, &nonce)).unwrap());
         let res = decode_backup_blob(&blob, FP, &k);
         assert!(matches!(res, Err(Error::InvalidBackup)), "{res:?}");
     }

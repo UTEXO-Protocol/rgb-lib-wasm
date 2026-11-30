@@ -5,11 +5,12 @@
 use super::*;
 
 /// Supported bitcoin witness versions.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub enum WitnessVersion {
     /// Segregated Witness version 0
     SegWitV0,
     /// Segregated Witness version 1
+    #[default]
     Taproot,
 }
 
@@ -66,6 +67,7 @@ pub struct Keys {
     /// Fingerprint of the master xPub
     pub master_fingerprint: String,
     /// Witness version these keys were derived with
+    #[serde(default)]
     pub witness_version: WitnessVersion,
 }
 
