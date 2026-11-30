@@ -16,7 +16,7 @@ use rgb_lib_wasm::{AssetSchema, Assignment, BitcoinNetwork};
 use rgb_lib_wasm_bindings::{
     JsAbortSignal, WasmAddress, WasmInvoice, WasmRecipientInfo, WasmTransportEndpoint, WasmWallet,
     check_indexer_url, check_proxy_url, exported_contract_to_js, fill_spv_proofs,
-    inspect_consignment, inspect_fascia, max_expiration_secs,
+    inspect_consignment, inspect_fascia, max_expiration_secs, validate_consignment,
 };
 
 async fn wallet() -> WasmWallet {
@@ -1621,6 +1621,86 @@ async fn fill_spv_proofs_reads_arguments() {
     for bw in filled.bundles.iter() {
         assert_eq!(bw.spv_proof.as_ref().unwrap().block_height.get(), 1);
     }
+}
+
+#[wasm_bindgen_test]
+async fn validate_consignment_reads_arguments() {
+    use rgb_lib_wasm::bdk_wallet::bitcoin::consensus::serialize;
+    use rgb_lib_wasm::{FileContent, RgbTransfer};
+    const URL: &str = "http://127.0.0.1:8094/regtest/api";
+    let options = |txid: Option<&str>| {
+        let txid = txid.map_or("null".to_string(), |t| format!(r#""{t}""#));
+        js(&format!(
+            r#"{{"bitcoinNetwork":"Regtest","offchainTxid":{txid}}}"#
+        ))
+    };
+    let validate = |urls: JsValue, options: JsValue| {
+        let bytes = send_without_proofs();
+        let none = JsValue::NULL;
+        async move { validate_consignment(&bytes, config(URL), urls, none, options, None).await }
+    };
+    let map = || JsValue::from(js_sys::Map::new());
+
+    let e = validate(js_sys::Object::new().into(), options(None))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), "InvalidArgument");
+    let e = validate(map(), JsValue::from_str("Regtest"))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), "InvalidArgument");
+    let e = validate_consignment(
+        &send_without_proofs(),
+        config(URL),
+        map(),
+        JsValue::from(256),
+        options(None),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(&e), "InvalidArgument");
+    let zeros = "0".repeat(64);
+    let e = validate(map(), options(Some(&zeros))).await.unwrap_err();
+    assert_eq!(code(&e), "OffchainTxidNotFound");
+    assert_eq!(prop(&e, "txid"), JsValue::from_str(&zeros));
+    // the fixture witnesses are unknown to the indexer
+    let e = validate(map(), options(None)).await.unwrap_err();
+    assert_eq!(code(&e), "ConsignmentValidationFailed");
+
+    // an indexer that has every witness mined
+    let raw = js_sys::Object::new();
+    let consignment = RgbTransfer::load(&send_without_proofs()[..]).unwrap();
+    for bw in consignment.bundles.iter() {
+        let tx = js_sys::Uint8Array::from(&serialize(&bw.tx)[..]);
+        js_sys::Reflect::set(&raw, &bw.witness_id().to_string().into(), &tx).unwrap();
+    }
+    js_sys::Reflect::set(&js_sys::global(), &"__raw".into(), &raw).unwrap();
+    js_sys::eval(
+        r#"globalThis.__origFetch = globalThis.fetch;
+        globalThis.fetch = function (input, init) {
+            const u = input instanceof Request ? input.url : String(input);
+            const m = u.match(/\/tx\/([0-9a-f]{64})\/(raw|status)$/);
+            if (m) {
+                const body = m[2] === 'raw' ? globalThis.__raw[m[1]]
+                    : '{"confirmed":true,"block_height":5,"block_time":1700000000}';
+                const resp = new Response(body, {status: 200});
+                return Promise.resolve(Object.defineProperty(resp, 'url', {value: u}));
+            }
+            return globalThis.__origFetch(input, init);
+        };"#,
+    )
+    .unwrap();
+    let valid = validate(map(), options(None)).await;
+    js_sys::eval("globalThis.fetch = globalThis.__origFetch;").unwrap();
+    let valid = valid.unwrap();
+    assert_eq!(prop(&valid, "isTransfer"), JsValue::TRUE);
+    assert!(prop(&valid, "safeHeight").is_null());
+    assert_eq!(prop(&valid, "assetSchema"), JsValue::from_str("Nia"));
+    let witnesses: js_sys::Array = prop(&valid, "witnesses").dyn_into().unwrap();
+    assert_eq!(witnesses.length(), 2);
+    let mined = prop(&prop(&witnesses.get(0), "status"), "Mined");
+    assert!(prop(&mined, "timestamp").is_bigint());
 }
 
 #[wasm_bindgen_test]

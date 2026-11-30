@@ -6,7 +6,6 @@ mod utils;
 
 use bdk_wallet::bitcoin::secp256k1::SecretKey;
 use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
-use rgb_lib_wasm::wallet::rust_only::{ValidateConsignmentResult, validate_consignment_offchain};
 use rgb_lib_wasm::wallet::vss::VssBackupConfig;
 use rgb_lib_wasm::wallet::{
     AssetFilter, DatabaseType, IndexerConfig, Invoice, OnlineOptions, SinglesigKeys, TransferScope,
@@ -399,29 +398,6 @@ async fn test_restore_backup_wrapping_length_fails() {
         restore_backup(&[0xff, 0xff, 0xff, 0xff, 1, 2, 3, 4], "pw", "/tmp/rgb_test").await,
         Err(Error::InvalidBackup)
     ));
-}
-
-#[wasm_bindgen_test]
-fn test_validate_consignment_offchain_invalid_bytes() {
-    let result = validate_consignment_offchain(
-        b"garbage data",
-        "0000000000000000000000000000000000000000000000000000000000000000",
-        BitcoinNetwork::Regtest,
-    );
-    assert!(result.is_err());
-}
-
-#[wasm_bindgen_test]
-fn test_validate_consignment_result_serializes() {
-    let result = ValidateConsignmentResult {
-        valid: true,
-        warnings: Some(vec!["test warning".to_string()]),
-        error: None,
-        details: None,
-    };
-    let json = serde_json::to_string(&result).unwrap();
-    assert!(json.contains("\"valid\":true"));
-    assert!(json.contains("test warning"));
 }
 
 #[wasm_bindgen_test]

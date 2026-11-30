@@ -679,6 +679,13 @@ pub enum Error {
     #[error("No valid transport endpoint found")]
     NoValidTransportEndpoint,
 
+    /// No witness transaction in the consignment has the offchain TXID
+    #[error("Offchain TXID {txid} not found in the consignment")]
+    OffchainTxidNotFound {
+        /// TXID
+        txid: String,
+    },
+
     /// Trying to perform an online operation with offline wallet
     #[error("Wallet is offline. Hint: call go_online")]
     Offline,

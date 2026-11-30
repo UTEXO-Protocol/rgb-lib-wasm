@@ -62,7 +62,7 @@ All pages share `examples/lib/shared.js` (WASM init, helpers, regtest utilities)
 ```javascript
 import init, {
   generateKeys, restoreKeys, checkProxyUrl, checkIndexerUrl, maxExpirationSecs,
-  validateConsignmentOffchain, inspectConsignment, inspectFascia, fillSpvProofs,
+  validateConsignment, inspectConsignment, inspectFascia, fillSpvProofs,
   restoreBackup, Wallet, Invoice, RecipientInfo, TransportEndpoint, Address,
 } from '@utexo/rgb-lib-wasm'; // or './pkg/rgb_lib_wasm_bindings.js' after a local build
 
@@ -439,11 +439,9 @@ await checkProxyUrl('http://localhost:3000/json-rpc');
 // Validate an esplora indexer for the network, return its protocol ('Esplora')
 const protocol = await checkIndexerUrl('http://localhost:8094/regtest/api', 'Regtest');
 
-// Validate an RGB consignment offchain (before TX is broadcast)
-// consignmentBytes is a Uint8Array of the strict-encoded consignment
-const result = validateConsignmentOffchain(consignmentBytes, txid, 'Regtest');
-// result: { valid: true, warnings: [...] }
-// result: { valid: false, error: "invalid", details: "..." }
+// Validate a consignment without a wallet. The offchainTxid witness comes from the consignment.
+// The result has consignmentId, isTransfer, assetId, assetSchema, safeHeight, witnesses and warnings.
+const validation = await validateConsignment(consignmentBytes, { Esplora: { url: 'http://localhost:8094/regtest/api' } }, new Map([[31337n, 'http://localhost:8545']]), 1, { bitcoinNetwork: 'Regtest', offchainTxid: txid });
 
 // Inspect an RGB consignment without a wallet
 // the filter is 'All', 'Terminals' or { Witness: txid }
@@ -483,10 +481,12 @@ To protect a wallet:
 | `restoreBackup(bytes, password, dataDir)` | Restore an encrypted backup into `dataDir` (async); open it with `Wallet.load` |
 | `checkProxyUrl(url, signal?)` | Validate an RGB proxy server URL |
 | `checkIndexerUrl(url, network, signal?)` | Validate an indexer URL for the network and return its protocol ('Esplora') |
-| `validateConsignmentOffchain(bytes, txid, network)` | Validate an RGB consignment using bundled witness data |
+| `validateConsignment(bytes, indexerConfig, evmRpcUrls, minConfirmations, options, signal?)` | Validate a consignment without a wallet, as rgb-lib does. It checks each witness except `offchainTxid` against the chain. It checks mint claims through the EVM RPC, and checks the reject list. It returns `ConsignmentValidation` |
 | `inspectConsignment(bytes, bundleFilter)` | Inspect an RGB consignment without a wallet |
 | `inspectFascia(psbt, fascia, entropy?, maxFasciaSize, maxBundles, network)` | Check that a PSBT commits to the fascia of its RGB operation and inspect the operation, without a wallet. Refuses a fascia larger than `maxFasciaSize` bytes (`bigint \| number`) or with more than `maxBundles` bundles |
 | `fillSpvProofs(bytes, indexerConfig, signal?)` | Fill in the SPV proofs a transfer consignment misses, from an esplora indexer. `indexerConfig` is `{ Esplora: { url } }`. Returns `{ withoutProof, rewritten, consignment }` |
+
+rgb-lib's `validate_consignment_with_resolver` is not available. Its resolvers block on network I/O, and a browser cannot block. `validateConsignment` does this I/O itself, with async calls. UDA and CFA consignments give `UnknownRgbSchema`, because this library does not support these schemas.
 
 Network and witness version arguments take the exact names: `'Mainnet'`, `'Testnet'`, `'Testnet4'`, `'Signet'`, `'Regtest'`, `'SignetCustom'`; `'Taproot'`, `'SegWitV0'`.
 

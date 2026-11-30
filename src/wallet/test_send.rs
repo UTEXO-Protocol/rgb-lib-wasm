@@ -96,7 +96,7 @@ pub(super) fn issue(wallet: &Wallet, amounts: Vec<u64>) -> String {
         .asset_id
 }
 
-fn esplora_config() -> crate::no_wallet::IndexerConfig {
+pub(super) fn esplora_config() -> crate::no_wallet::IndexerConfig {
     crate::no_wallet::IndexerConfig::Esplora {
         url: ESPLORA_URL.to_string(),
     }

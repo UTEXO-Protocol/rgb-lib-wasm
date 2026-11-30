@@ -5,6 +5,8 @@ use super::*;
 pub(crate) mod inspection;
 #[cfg(feature = "esplora")]
 pub(crate) mod spv;
+#[cfg(feature = "esplora")]
+pub(crate) mod validation;
 
 pub use inspection::{
     BundleFilter, ConsignmentInspection, Opout, RgbBridgeLocationInfo, RgbEvmContractInfo,
@@ -15,6 +17,11 @@ pub use inspection::{
 pub(crate) use inspection::{bundle_info, fascia_inspection, parse_fascia};
 #[cfg(feature = "esplora")]
 pub use spv::{SpvProofFill, WitnessWithoutProof, fill_spv_proofs};
+#[cfg(feature = "esplora")]
+pub use validation::{
+    ConsignmentValidation, ValidatedWitness, ValidationOptions, ValidationWarning,
+    WitnessValidationStatus, validate_consignment,
+};
 
 /// Indexer the wallet connects to. See [`OnlineOptions::indexer_config`](crate::wallet::OnlineOptions::indexer_config).
 #[cfg(feature = "esplora")]

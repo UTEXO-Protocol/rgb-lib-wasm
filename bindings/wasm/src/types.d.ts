@@ -198,6 +198,7 @@ export type RgbLibErrorVariant =
     | { code: "MintLockNotFound"; opid: string }
     | { code: "MissingTransferArtifacts"; txid: string }
     | { code: "NoEvmRpcUrl"; chainId: bigint }
+    | { code: "OffchainTxidNotFound"; txid: string }
     | { code: "ProxyHttpError"; endpoint: string; status: number }
     | { code: "ProxyInvalidResponse"; endpoint: string; details: string }
     | { code: "ProxyJsonRpcError"; endpoint: string; jsonRpcCode: number; details: string }
@@ -696,9 +697,35 @@ export interface SpvProofFill {
     consignment: Uint8Array | null;
 }
 
-export interface ValidateConsignmentResult {
-    valid: boolean;
-    warnings: string[] | null;
-    error: string | null;
-    details: string | null;
+export interface ValidationOptions {
+    bitcoinNetwork: BitcoinNetwork;
+    /** TXID of a witness to take from the consignment. It can be unbroadcast. */
+    offchainTxid?: string | null;
+}
+
+export type WitnessValidationStatus =
+    | { Mined: { height: number; timestamp: bigint } }
+    | "Tentative"
+    | "Ignored"
+    | "Archived";
+
+export interface ValidatedWitness {
+    txid: string;
+    status: WitnessValidationStatus;
+    fromConsignment: boolean;
+}
+
+export type ValidationWarning =
+    | { UnsafeHistory: { txids: string[] } }
+    | { InvalidSpvProof: { bundleId: string; txid: string } }
+    | { Other: { details: string } };
+
+export interface ConsignmentValidation {
+    consignmentId: string;
+    isTransfer: boolean;
+    assetId: string;
+    assetSchema: AssetSchema;
+    safeHeight: number | null;
+    witnesses: ValidatedWitness[];
+    warnings: ValidationWarning[];
 }

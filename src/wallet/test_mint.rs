@@ -3,12 +3,17 @@ use wasm_bindgen_test::*;
 
 use super::test_bfa::utils::*;
 use super::test_bfa::*;
-use super::test_send::{ResetMocks, serve_media, test_media, validations, witness_ord};
+use super::test_send::{
+    ResetMocks, esplora_config, serve_media, test_media, validations, witness_ord,
+};
 use crate::api::evm::CIRCULATING_SUPPLY_SELECTOR;
 use crate::database::memory_db::{ActiveValue, DbTransferActMod};
 use crate::no_wallet::{
     BundleFilter, Invoice, RgbBridgeLocationInfo, RgbEvmContractInfo, TransitionGlobal,
     TransitionMetadata, inspect_consignment,
+};
+use crate::no_wallet::{
+    ValidatedWitness, ValidationOptions, WitnessValidationStatus, validate_consignment,
 };
 use crate::wallet::offline::MOCK_ISSUE_MEDIA;
 use crate::wallet::offline::test_wallet::{assert_no_partial_change, state};
@@ -16,7 +21,6 @@ use crate::wallet::online::assert_aborted_restores;
 use crate::wallet::online::{
     MOCK_MINT_KEPT_AMOUNT, RECEIVED_CONSIGNMENT_VALIDATIONS, paying_mint_opid, pending_claims,
 };
-use crate::wallet::rust_only::validate_consignment_offchain;
 use crate::wallet::{
     AssetFilter, Balance, MintBeginResult, Online, OnlineOptions, OperationResult, ReceiveData,
     ReceivedMint, Recipient, TransferScope, Wallet,
@@ -465,6 +469,11 @@ async fn bfa_mint_settles_and_is_spendable() {
     );
 
     // no lock under the lock ID yet, then a lock not finalized yet
+    let evm_urls = HashMap::from([(CHAIN_ID, EVM_RPC_URL.to_string())]);
+    let options = ValidationOptions {
+        bitcoin_network: BitcoinNetwork::Regtest,
+        offchain_txid: Some(txid.clone()),
+    };
     for lock in [false, true] {
         if lock {
             record_lock(
@@ -476,6 +485,12 @@ async fn bfa_mint_settles_and_is_spendable() {
             .await;
         }
         let result = mint_end(&mut a, &a_online, &res).await;
+        assert!(
+            matches!(result, Err(Error::MintLockNotFound { ref opid }) if *opid == res.details.opid),
+            "{result:?}"
+        );
+        let result =
+            validate_consignment(&bytes, &esplora_config(), &evm_urls, None, &options).await;
         assert!(
             matches!(result, Err(Error::MintLockNotFound { ref opid }) if *opid == res.details.opid),
             "{result:?}"
@@ -504,6 +519,22 @@ async fn bfa_mint_settles_and_is_spendable() {
     // the test bridge gives the word of a zero lock ID and amount as its circulating supply
     record_lock(&bridge, &LockId::from([0u8; 32]), 0, MINT_AMOUNT - 1).await;
     finalize_evm().await;
+    // the finalized lock confirms the mint before the broadcast
+    let validation = validate_consignment(&bytes, &esplora_config(), &evm_urls, None, &options)
+        .await
+        .unwrap();
+    assert!(validation.is_transfer);
+    assert_eq!(validation.asset_id, asset_id);
+    assert_eq!(validation.asset_schema, AssetSchema::Bfa);
+    assert_eq!(
+        validation.witnesses,
+        vec![ValidatedWitness {
+            txid: txid.clone(),
+            status: WitnessValidationStatus::Tentative,
+            from_consignment: true,
+        }]
+    );
+    assert!(validation.warnings.is_empty());
     let minted = mint_end(&mut a, &a_online, &res).await.unwrap();
     assert!(witness_ord(&a, &txid).is_some());
     assert_eq!(minted.batch_transfer_idx, res.batch_transfer_idx);
@@ -554,15 +585,22 @@ async fn bfa_mint_settles_and_is_spendable() {
         }
     );
 
-    // only an online check can accept a consignment that holds a mint
-    let bytes = &a.transfer_artifacts[&minted.txid]
-        .consignment_bytes
-        .borrow()[&asset_id]
-        .clone();
-    let validated =
-        validate_consignment_offchain(bytes, &minted.txid, BitcoinNetwork::Regtest).unwrap();
-    assert!(!validated.valid);
-    assert_eq!(validated.error.as_deref(), Some("external_anchors"));
+    // the mint claim is confirmed through the EVM RPC and the mined mint through Esplora
+    let options = ValidationOptions {
+        offchain_txid: None,
+        ..options
+    };
+    let validated = validate_consignment(&bytes, &esplora_config(), &evm_urls, None, &options)
+        .await
+        .unwrap();
+    assert_eq!(validated.asset_schema, AssetSchema::Bfa);
+    assert_eq!(validated.witnesses.len(), 1);
+    assert_eq!(validated.witnesses[0].txid, txid);
+    assert!(matches!(
+        validated.witnesses[0].status,
+        WitnessValidationStatus::Mined { .. }
+    ));
+    assert!(!validated.witnesses[0].from_consignment);
 
     let transfers = a
         .list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
@@ -837,6 +875,24 @@ async fn bfa_mint_history_refused_by_reject_list() {
     // the list rejects the minted allocation: the owner cannot spend it
     deploy_reject_list(&reject_list, &[(opid, 0)]).await;
     finalize_evm().await;
+    let transfers = a
+        .list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
+        .unwrap();
+    let txid = transfers.last().unwrap().txid.clone().unwrap();
+    let bytes = a.send_consignment_bytes(&txid, &asset_id).unwrap();
+    let result = validate_consignment(
+        &bytes,
+        &esplora_config(),
+        &HashMap::from([(CHAIN_ID, EVM_RPC_URL.to_string())]),
+        None,
+        &ValidationOptions {
+            bitcoin_network: BitcoinNetwork::Regtest,
+            offchain_txid: None,
+        },
+    )
+    .await;
+    let opouts = vec![Opout::new(opid, OS_ASSET, 0).to_string()];
+    assert_eq!(result, Err(Error::ConsignmentRejected { opouts }));
     let receive = blind_rcv(
         &mut c,
         &c_online,
