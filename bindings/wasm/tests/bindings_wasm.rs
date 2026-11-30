@@ -85,8 +85,26 @@ fn endpoints() -> JsValue {
     serde_wasm_bindgen::to_value(&vec!["rpc://127.0.0.1:3000/json-rpc"]).unwrap()
 }
 
+/// Check that `e` is a typed error and return its message.
 fn err(e: JsValue) -> String {
-    e.as_string().unwrap()
+    assert!(e.is_instance_of::<js_sys::Error>(), "not an Error: {e:?}");
+    let c = code(&e);
+    assert_eq!(
+        js_sys::Reflect::get(&e, &"name".into()).unwrap(),
+        c.as_str()
+    );
+    String::from(e.unchecked_into::<js_sys::Error>().message())
+}
+
+fn code(e: &JsValue) -> String {
+    js_sys::Reflect::get(e, &"code".into())
+        .unwrap()
+        .as_string()
+        .expect("code is a string")
+}
+
+fn n(v: u64) -> JsValue {
+    JsValue::from(v)
 }
 
 /// Parse the options JSON and set `evmChains` to the given map.
@@ -117,15 +135,11 @@ async fn full_sync(wallet: &WasmWallet, online: &JsValue) {
 }
 
 #[wasm_bindgen_test]
-async fn witness_receive_takes_number_bigint_and_string() {
+async fn witness_receive_takes_number_and_bigint() {
     let wallet = wallet().await;
     let online = online(&wallet).await;
     let exp = now_secs() + 100_000;
-    for v in [
-        JsValue::from_f64(exp as f64),
-        JsValue::from(exp),
-        JsValue::from_str(&exp.to_string()),
-    ] {
+    for v in [JsValue::from_f64(exp as f64), JsValue::from(exp)] {
         let data = wallet
             .witness_receive(
                 online.clone(),
@@ -149,6 +163,7 @@ async fn witness_receive_takes_number_bigint_and_string() {
         let invoice_data = invoice.invoice_data().unwrap();
         let get = |k| js_sys::Reflect::get(&invoice_data, &JsValue::from_str(k)).unwrap();
         assert_eq!(get("expirationTimestamp"), JsValue::from(exp));
+        assert!(get("assetId").is_null());
         let params = js_sys::JSON::stringify(&get("unknownQueryParams")).unwrap();
         assert_eq!(String::from(params), r#"{"foo":"bar"}"#);
         assert_eq!(class_name(&JsValue::from(invoice)), "Invoice");
@@ -158,22 +173,30 @@ async fn witness_receive_takes_number_bigint_and_string() {
 #[wasm_bindgen_test]
 async fn receive_rejects_malformed_expiration() {
     let wallet = wallet().await;
-    let e = err(wallet
-        .witness_receive(
-            JsValue::NULL,
-            None,
-            any(),
-            JsValue::from_str("soon"),
-            endpoints(),
-            1,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap_err());
-    assert!(e.starts_with("Invalid expiration timestamp:"), "{e}");
+    for v in ["soon", "4102444800"] {
+        let e = wallet
+            .witness_receive(
+                JsValue::NULL,
+                None,
+                any(),
+                JsValue::from_str(v),
+                endpoints(),
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(code(&e), "InvalidArgument");
+        let details = prop(&e, "details").as_string().unwrap();
+        assert_eq!(err(e), details);
+        assert!(
+            details.starts_with("Invalid expiration timestamp:"),
+            "{details}"
+        );
+    }
 }
 
 #[wasm_bindgen_test]
@@ -353,9 +376,16 @@ async fn go_online_reads_options_object() {
     };
     let plain = js_sys::Object::new();
     js_sys::Reflect::set(&plain, &"31337".into(), &chain()).unwrap();
-    let options = js_sys::JSON::parse(base).unwrap();
-    js_sys::Reflect::set(&options, &"evmChains".into(), &plain).unwrap();
-    assert!(wallet.go_online(options, None).await.is_err());
+    for evm_chains in [plain, js_sys::Object::new()] {
+        let options = js_sys::JSON::parse(base).unwrap();
+        js_sys::Reflect::set(&options, &"evmChains".into(), &evm_chains).unwrap();
+        let e = wallet.go_online(options, None).await.unwrap_err();
+        assert_eq!(code(&e), "InvalidArgument");
+        assert_eq!(
+            err(e),
+            "Invalid OnlineOptions object: evmChains must be a Map"
+        );
+    }
     let map = |chain_id: f64| {
         let m = js_sys::Map::new();
         m.set(&chain_id.into(), &chain());
@@ -394,7 +424,10 @@ async fn get_consignment_fails_for_unknown_transfer() {
 
 #[wasm_bindgen_test]
 async fn export_contract_fails_for_unknown_asset() {
-    let e = err(wallet().await.export_contract("rgb:unknown").unwrap_err());
+    let e = wallet().await.export_contract("rgb:unknown").unwrap_err();
+    assert_eq!(code(&e), "AssetNotFound");
+    assert_eq!(prop(&e, "assetId"), "rgb:unknown");
+    let e = err(e);
     assert!(e.starts_with("Asset with id rgb:unknown not found"), "{e}");
 }
 
@@ -443,6 +476,24 @@ async fn get_keys_returns_mnemonic() {
 }
 
 #[wasm_bindgen_test]
+async fn last_save_error_is_typed() {
+    let (wd, keys) = wallet_json(vec![AssetSchema::Nia]);
+    let a = WasmWallet::create(js(&wd), js(&keys)).await.unwrap();
+    a.flush().await.unwrap();
+    assert!(a.last_save_error().is_null());
+    // another wallet saves, so IndexedDB refuses the writes of this one
+    let b = WasmWallet::create(js(&wd), js(&keys)).await.unwrap();
+    b.flush().await.unwrap();
+    let thrown = a.flush().await.unwrap_err();
+    assert_eq!(code(&thrown), "Database");
+    let saved = a.last_save_error();
+    assert_eq!(code(&saved), code(&thrown));
+    assert!(prop(&saved, "details").is_string());
+    assert_eq!(prop(&saved, "details"), prop(&thrown, "details"));
+    assert_eq!(err(saved), err(thrown));
+}
+
+#[wasm_bindgen_test]
 fn recipient_info_transport_endpoint_and_address() {
     const RECIPIENT_ID: &str = "bcrt:utxob:tjVmHbI2-U0_umHn-bU4cmP6-l3VW00H-ewoi2uz-XZG6O3i-wUFBW";
     const ENDPOINT: &str = "rpc://127.0.0.1:3000/json-rpc";
@@ -454,8 +505,9 @@ fn recipient_info_transport_endpoint_and_address() {
     assert_eq!(class_name(&info), "RecipientInfo");
     assert_eq!(get(&info, "network"), "Regtest");
     assert_eq!(get(&info, "recipientType"), "Blind");
-    let e = err(construct(&class, &["nope".into()]).unwrap_err());
-    assert_eq!(e, rgb_lib_wasm::Error::InvalidRecipientID.to_string());
+    let e = construct(&class, &["nope".into()]).unwrap_err();
+    assert_eq!(code(&e), "InvalidRecipientID");
+    assert_eq!(err(e), rgb_lib_wasm::Error::InvalidRecipientID.to_string());
 
     let class = JsValue::from(WasmTransportEndpoint::new(ENDPOINT).unwrap());
     let endpoint = construct(&class, &[ENDPOINT.into()]).unwrap();
@@ -495,7 +547,10 @@ fn keys_take_witness_version() {
         network: "regtest".into(),
     };
     assert_eq!(e, network.to_string());
-    let e = err(rgb_lib_wasm_bindings::restore_keys("Regtest", &mnemonic, "segwitv0").unwrap_err());
+    let e = rgb_lib_wasm_bindings::restore_keys("Regtest", &mnemonic, "segwitv0").unwrap_err();
+    assert_eq!(code(&e), "InvalidWitnessVersion");
+    assert_eq!(prop(&e, "witnessVersion"), "segwitv0");
+    let e = err(e);
     let wv = rgb_lib_wasm::Error::InvalidWitnessVersion {
         witness_version: "segwitv0".into(),
     };
@@ -755,12 +810,8 @@ fn inspect_consignment_js() {
         "/../../tests/fixtures/inspection/send.rgbc"
     ));
     let get = |v: &JsValue, key: &str| js_sys::Reflect::get(v, &JsValue::from_str(key)).unwrap();
-    let error = |filter: JsValue, bytes: &[u8]| {
-        inspect_consignment(bytes, filter)
-            .unwrap_err()
-            .as_string()
-            .unwrap()
-    };
+    let error =
+        |filter: JsValue, bytes: &[u8]| err(inspect_consignment(bytes, filter).unwrap_err());
 
     let inspection = inspect_consignment(bytes, JsValue::from_str("Terminals")).unwrap();
     assert_eq!(get(&inspection, "isTransfer"), JsValue::TRUE);
@@ -793,7 +844,15 @@ async fn inspect_fascia_js() {
     .unwrap();
     let get = |v: &JsValue, key: &str| js_sys::Reflect::get(v, &JsValue::from_str(key)).unwrap();
 
-    let inspection = inspect_fascia(psbt, fascia, None, u64::MAX, u32::MAX, "Regtest").unwrap();
+    let inspection = inspect_fascia(
+        psbt,
+        fascia,
+        JsValue::NULL,
+        n(u64::MAX),
+        u32::MAX,
+        "Regtest",
+    )
+    .unwrap();
     assert_eq!(
         get(&inspection, "txid"),
         JsValue::from_str(expected["txid"].as_str().unwrap())
@@ -805,19 +864,29 @@ async fn inspect_fascia_js() {
     let operations: js_sys::Array = get(&inspection, "operations").dyn_into().unwrap();
     assert_eq!(operations.length(), 1);
 
-    let error = |result: Result<JsValue, JsValue>| result.unwrap_err().as_string().unwrap();
+    let error = |result: Result<JsValue, JsValue>| err(result.unwrap_err());
+    let size = JsValue::from_f64(u32::MAX as f64);
+    inspect_fascia(psbt, fascia, JsValue::NULL, size, u32::MAX, "Regtest").unwrap();
+    for size in [
+        JsValue::from_str("1000000"),
+        JsValue::from_f64(2f64.powi(53)),
+    ] {
+        let e = inspect_fascia(psbt, fascia, JsValue::NULL, size, u32::MAX, "Regtest").unwrap_err();
+        assert_eq!(code(&e), "InvalidArgument");
+        assert!(err(e).starts_with("Invalid max fascia size"));
+    }
     assert!(
         error(inspect_fascia(
             psbt,
             &[0],
-            None,
-            u64::MAX,
+            JsValue::NULL,
+            n(u64::MAX),
             u32::MAX,
             "Regtest"
         ))
         .contains("Invalid fascia")
     );
-    assert!(inspect_fascia(psbt, fascia, None, u64::MAX, u32::MAX, "Bogus").is_err());
+    assert!(inspect_fascia(psbt, fascia, JsValue::NULL, n(u64::MAX), u32::MAX, "Bogus").is_err());
     let network = rgb_lib_wasm::Error::InvalidBitcoinNetwork {
         network: "regtest".into(),
     };
@@ -825,8 +894,8 @@ async fn inspect_fascia_js() {
         error(inspect_fascia(
             psbt,
             fascia,
-            None,
-            u64::MAX,
+            JsValue::NULL,
+            n(u64::MAX),
             u32::MAX,
             "regtest"
         )),
@@ -835,34 +904,51 @@ async fn inspect_fascia_js() {
     let w = wallet().await;
     let size = fascia.len() as u64;
     let too_large = format!("larger than the max allowed size of {} bytes", size - 1);
-    assert!(
+    let e = inspect_fascia(
+        psbt,
+        fascia,
+        JsValue::NULL,
+        n(size - 1),
+        u32::MAX,
+        "Regtest",
+    )
+    .unwrap_err();
+    assert_eq!(code(&e), "FileTooLarge");
+    assert_eq!(prop(&e, "maxSize"), n(size - 1));
+    assert!(err(e).contains(&too_large));
+    inspect_fascia(psbt, fascia, JsValue::NULL, n(size), u32::MAX, "Regtest").unwrap();
+    assert_eq!(
         error(inspect_fascia(
             psbt,
             fascia,
-            None,
-            size - 1,
-            u32::MAX,
+            JsValue::NULL,
+            n(u64::MAX),
+            0,
             "Regtest"
-        ))
-        .contains(&too_large)
-    );
-    inspect_fascia(psbt, fascia, None, size, u32::MAX, "Regtest").unwrap();
-    assert_eq!(
-        error(inspect_fascia(psbt, fascia, None, u64::MAX, 0, "Regtest")),
+        )),
         "Error during RGB inspection: fascia bundle count 1 exceeds the maximum of 0"
     );
-    inspect_fascia(psbt, fascia, None, u64::MAX, 1, "Regtest").unwrap();
+    inspect_fascia(psbt, fascia, JsValue::NULL, n(u64::MAX), 1, "Regtest").unwrap();
     // the size check runs before the ownership check
-    assert!(error(w.inspect_fascia(psbt, fascia, None, size - 1, u32::MAX)).contains(&too_large));
     assert!(
-        error(w.inspect_fascia(psbt, fascia, None, u64::MAX, u32::MAX))
+        error(w.inspect_fascia(psbt, fascia, JsValue::NULL, n(size - 1), u32::MAX))
+            .contains(&too_large)
+    );
+    assert!(
+        error(w.inspect_fascia(psbt, fascia, JsValue::NULL, n(u64::MAX), u32::MAX))
             .contains("found a PSBT input that does not belong to this wallet")
     );
     let mut non_segwit = psbt.parse::<rgb_lib_wasm::bitcoin::Psbt>().unwrap();
     non_segwit.inputs[0].witness_utxo = None;
     assert!(
-        error(w.inspect_fascia(&non_segwit.to_string(), fascia, None, u64::MAX, u32::MAX))
-            .contains("RGB-related PSBTs require segwit")
+        error(w.inspect_fascia(
+            &non_segwit.to_string(),
+            fascia,
+            JsValue::NULL,
+            n(u64::MAX),
+            u32::MAX
+        ))
+        .contains("RGB-related PSBTs require segwit")
     );
 }
 
@@ -945,7 +1031,7 @@ async fn funded_wallet(supported_schemas: Vec<AssetSchema>) -> (WasmWallet, JsVa
             false,
             Some(5),
             None,
-            1,
+            n(1),
             true,
             false,
             None,
@@ -985,7 +1071,7 @@ async fn issue_bfa_reports_supply_and_locations() {
             "Bridged",
             0,
             1,
-            31337,
+            n(31337),
             "0x00000000000000000000000000000000000000b1",
             Some(reject_list.to_string()),
             false,
@@ -1046,19 +1132,19 @@ async fn inflate_begin_returns_result_object() {
     let amounts = || serde_wasm_bindgen::to_value(&vec![50u64]).unwrap();
 
     let res = wallet
-        .inflate_begin(online.clone(), &asset_id, amounts(), 1, 1, true, None)
+        .inflate_begin(online.clone(), &asset_id, amounts(), n(1), 1, true, None)
         .await
         .unwrap();
     assert!(prop(&res, "psbt").is_string());
-    assert!(prop(&res, "batchTransferIdx").loose_eq(&JsValue::NULL));
+    assert!(prop(&res, "batchTransferIdx").is_null());
     let details = prop(&res, "details");
     assert_eq!(prop(&details, "minConfirmations").as_f64(), Some(1.0));
-    let fascia: js_sys::Array = prop(&details, "fascia").dyn_into().unwrap();
+    let fascia: js_sys::Uint8Array = prop(&details, "fascia").dyn_into().unwrap();
     assert!(fascia.length() > 0);
     assert!(prop(&details, "entropy").is_bigint());
 
     let res = wallet
-        .inflate_begin(online.clone(), &asset_id, amounts(), 1, 1, false, None)
+        .inflate_begin(online.clone(), &asset_id, amounts(), n(1), 1, false, None)
         .await
         .unwrap();
     assert!(prop(&res, "batchTransferIdx").as_f64().is_some());
@@ -1089,8 +1175,8 @@ async fn inflate_begin_returns_result_object() {
             prop(&res, "batchTransferIdx").as_f64()
         );
         assert_eq!(prop(&t, "kind").as_string().as_deref(), Some("Inflation"));
-        let psbt: Vec<u8> = serde_wasm_bindgen::from_value(prop(&t, "psbt")).unwrap();
-        assert_eq!(psbt, begin_psbt);
+        let psbt: js_sys::Uint8Array = prop(&t, "psbt").dyn_into().unwrap();
+        assert_eq!(psbt.to_vec(), begin_psbt);
     }
 
     // the change of the inflation right is listed in an array
@@ -1118,6 +1204,7 @@ async fn inflate_begin_returns_result_object() {
         .iter()
         .find(|t| prop(t, "kind").as_string().as_deref() == Some("Issuance"))
         .unwrap();
+    assert!(prop(&issuance, "psbt").is_null());
     let contract: js_sys::Uint8Array =
         prop(&wallet.export_contract(&asset_id).unwrap(), "contract")
             .dyn_into()
@@ -1163,36 +1250,53 @@ async fn send_begin_takes_amount_sat_as_number_and_bigint() {
             .assume_checked()
             .script_pubkey();
     let build = js_sys::Function::new_with_args(
-        "assetId, data, assignment, amountSat",
+        "assetId, data, assignment, witnessData",
         "return { [assetId]: [{ recipientId: data.recipientId, \
-         witnessData: { amountSat, blinding: null }, assignment, \
+         witnessData, assignment, \
          transportEndpoints: ['rpc://127.0.0.1:3000/json-rpc'], publicKey: data.publicKey, \
          encryption: 'Required', expirationTimestamp: data.expirationTimestamp }] };",
     );
     let assignment = serde_wasm_bindgen::to_value(&Assignment::Fungible(100)).unwrap();
-    let mut errors = Vec::new();
-    for (form, amount) in [
-        ("number", JsValue::from_f64(1000.0)),
-        ("bigint", JsValue::from(1000u64)),
+    let send_begin = |map: JsValue| {
+        sender.send_begin(
+            sender_online.clone(),
+            map,
+            false,
+            n(1),
+            1,
+            (now_secs() + 3600).into(),
+            Some("rpc://127.0.0.1:3000/json-rpc".to_string()),
+            None,
+            true,
+            None,
+        )
+    };
+    let recipient = |witness_data: &str| {
+        let witness_data = js_sys::eval(&format!("({witness_data})")).unwrap();
+        build
+            .call4(&JsValue::NULL, &asset_id, &data, &assignment, &witness_data)
+            .unwrap()
+    };
+    for witness_data in [
+        "{ amountSat: '1000', blinding: null }",
+        "{ amountSat: 2 ** 53, blinding: null }",
+        "{ amountSat: 1000, blinding: '1' }",
     ] {
-        let map = build
-            .call4(&JsValue::NULL, &asset_id, &data, &assignment, &amount)
-            .unwrap();
-        match sender
-            .send_begin(
-                sender_online.clone(),
-                map,
-                false,
-                1,
-                1,
-                (now_secs() + 3600).into(),
-                Some("rpc://127.0.0.1:3000/json-rpc".to_string()),
-                None,
-                true,
-                None,
-            )
-            .await
-        {
+        let e = send_begin(recipient(witness_data)).await.unwrap_err();
+        assert_eq!(code(&e), "InvalidArgument", "{witness_data}");
+        assert!(
+            err(e).starts_with("Invalid recipient map"),
+            "{witness_data}"
+        );
+    }
+    let mut errors = Vec::new();
+    for (form, witness_data) in [
+        ("number", "{ amountSat: 1000, blinding: null }"),
+        ("bigint", "{ amountSat: 1000n, blinding: null }"),
+        ("no blinding", "{ amountSat: 1000n }"),
+    ] {
+        let map = recipient(witness_data);
+        match send_begin(map).await {
             Ok(res) => {
                 let psbt =
                     rgb_lib_wasm::bitcoin::Psbt::from_str(&prop(&res, "psbt").as_string().unwrap())
@@ -1263,7 +1367,7 @@ async fn begun_send_and_burn_survive_reload_in_camel_case() {
             sender_online.clone(),
             map,
             false,
-            1,
+            n(1),
             1,
             (now_secs() + 3600).into(),
             Some("rpc://127.0.0.1:3000/json-rpc".to_string()),
@@ -1288,9 +1392,12 @@ async fn begun_send_and_burn_survive_reload_in_camel_case() {
         .unwrap();
     let ifa_id = prop(&ifa, "assetId").as_string().unwrap();
     let burn = sender
-        .burn_begin(sender_online, &ifa_id, 100, None, 1, 1, false, None)
+        .burn_begin(sender_online, &ifa_id, n(100), None, n(1), 1, false, None)
         .await
         .unwrap();
+    for res in [&send, &burn] {
+        assert!(prop(&prop(res, "details"), "fascia").is_instance_of::<js_sys::Uint8Array>());
+    }
     let signed_send = sender
         .sign_psbt(&prop(&send, "psbt").as_string().unwrap(), None)
         .unwrap();
@@ -1371,7 +1478,7 @@ async fn listing_sync_and_send_end_take_js_values() {
         .get_btc_balance(JsValue::NULL, true, None)
         .await
         .unwrap();
-    assert!(settled(&balance).loose_eq(&JsValue::from(0u64)));
+    assert_eq!(settled(&balance), n(0));
     let e = err(wallet
         .get_btc_balance(JsValue::NULL, false, None)
         .await
@@ -1526,7 +1633,7 @@ async fn one_step_calls_need_online() {
             online(),
             map(),
             false,
-            1,
+            n(1),
             1,
             JsValue::from(now_secs() + 3600),
             None,
@@ -1540,7 +1647,7 @@ async fn one_step_calls_need_online() {
             online(),
             map(),
             false,
-            1,
+            n(1),
             1,
             JsValue::from_str("soon"),
             None,
@@ -1555,7 +1662,7 @@ async fn one_step_calls_need_online() {
 async fn one_step_calls_return_results() {
     let (wallet, online) = funded_wallet(vec![AssetSchema::Nia, AssetSchema::Ifa]).await;
     let created = wallet
-        .create_utxos(online.clone(), false, true, Some(1), None, 1, true, None)
+        .create_utxos(online.clone(), false, true, Some(1), None, n(1), true, None)
         .await
         .unwrap();
     assert_eq!(created, 1);
@@ -1563,8 +1670,8 @@ async fn one_step_calls_return_results() {
         .send_btc(
             online.clone(),
             &wallet.get_address().unwrap(),
-            1000,
-            1,
+            n(1000),
+            n(1),
             true,
             None,
         )
@@ -1591,7 +1698,7 @@ async fn one_step_calls_return_results() {
             online.clone(),
             &asset_id,
             serde_wasm_bindgen::to_value(&vec![50u64]).unwrap(),
-            1,
+            n(1),
             1,
             None,
         )
@@ -1608,7 +1715,7 @@ async fn one_step_calls_return_results() {
                 .await
                 .get_address()
                 .unwrap(),
-            1,
+            n(1),
             None,
         )
         .await
@@ -1631,13 +1738,11 @@ async fn funded_with(btc: &str) -> (WasmWallet, JsValue) {
 }
 
 fn insufficient(e: JsValue) -> (u64, u64) {
-    let e = err(e);
-    let rest = e
-        .strip_prefix("Insufficient bitcoin funds: needed '")
-        .unwrap_or_else(|| panic!("unexpected error: {e}"));
-    let (needed, rest) = rest.split_once("', available '").unwrap();
-    let available = rest.strip_suffix('\'').unwrap();
-    (needed.parse().unwrap(), available.parse().unwrap())
+    assert_eq!(code(&e), "InsufficientBitcoins", "{}", err(e.clone()));
+    let big = |key: &str| u64::try_from(prop(&e, key)).unwrap();
+    let (needed, available) = (big("needed"), big("available"));
+    err(e);
+    (needed, available)
 }
 
 fn pending_len(wallet: &WasmWallet) -> u32 {
@@ -1654,7 +1759,7 @@ async fn create_utxos_exact_partial_funds() {
             true,
             Some(5),
             Some(1000),
-            1,
+            n(1),
             true,
             false,
             None,
@@ -1668,7 +1773,7 @@ async fn create_utxos_exact_partial_funds() {
             true,
             Some(5),
             Some(1000),
-            1,
+            n(1),
             true,
             None,
         )
@@ -1681,7 +1786,7 @@ async fn create_utxos_exact_partial_funds() {
     }
     assert_eq!(pending_len(&wallet), 0);
     let created = wallet
-        .create_utxos(online, false, false, Some(5), Some(1000), 1, true, None)
+        .create_utxos(online, false, false, Some(5), Some(1000), n(1), true, None)
         .await
         .unwrap();
     assert_eq!(created, 2);
@@ -1697,7 +1802,7 @@ async fn create_utxos_exact_short_by_fee() {
             true,
             Some(2),
             Some(1000),
-            1,
+            n(1),
             true,
             false,
             None,
@@ -1709,7 +1814,7 @@ async fn create_utxos_exact_short_by_fee() {
     assert!(needed > 2050);
     assert_eq!(pending_len(&wallet), 0);
     let created = wallet
-        .create_utxos(online, false, false, Some(2), Some(1000), 1, true, None)
+        .create_utxos(online, false, false, Some(2), Some(1000), n(1), true, None)
         .await
         .unwrap();
     assert_eq!(created, 1);
@@ -1791,27 +1896,26 @@ async fn refresh_reports_proxy_failures_to_js() {
     for (port, (idx, name)) in (1..).zip(idxs.iter().zip(names)) {
         let entry = res.get(idx);
         let failure = prop(&entry, "failure");
-        let keys: Vec<String> = js_sys::Object::keys(&failure.clone().into())
-            .iter()
-            .map(|k| k.as_string().unwrap())
-            .collect();
-        assert_eq!(keys, vec![name]);
-        let kind = prop(&failure, name);
+        assert_eq!(code(&failure), name);
+        err(failure.clone());
+        let kind = failure;
         let endpoint = prop(&kind, "endpoint").as_string().unwrap();
         assert!(
             endpoint.ends_with(&format!("127.0.0.1:{port}/json-rpc")),
             "{endpoint}"
         );
-        assert!(prop(&entry, "updatedStatus").is_undefined());
+        assert!(prop(&entry, "updatedStatus").is_null());
         match name {
             "ProxyHttpError" => assert_eq!(prop(&kind, "status").as_f64(), Some(503.0)),
-            "ProxyJsonRpcError" => assert_eq!(prop(&kind, "code").as_f64(), Some(-32603.0)),
+            "ProxyJsonRpcError" => {
+                assert_eq!(prop(&kind, "jsonRpcCode").as_f64(), Some(-32603.0))
+            }
             _ => {}
         }
     }
     let entry = res.get(&idxs[5]);
-    assert!(prop(&entry, "failure").is_undefined());
-    assert!(prop(&entry, "updatedStatus").is_undefined());
+    assert!(prop(&entry, "failure").is_null());
+    assert!(prop(&entry, "updatedStatus").is_null());
 
     for idx in &idxs {
         let scope = js_sys::Object::new();
@@ -1968,7 +2072,7 @@ async fn signal_already_aborted_stops_every_call() {
             .await
             .err(),
         wallet
-            .create_utxos_begin(o(), false, false, None, None, 1, false, false, fired())
+            .create_utxos_begin(o(), false, false, None, None, n(1), false, false, fired())
             .await
             .err(),
         wallet
@@ -1976,7 +2080,7 @@ async fn signal_already_aborted_stops_every_call() {
                 o(),
                 empty(),
                 false,
-                1,
+                n(1),
                 1,
                 0.into(),
                 None,
@@ -1987,27 +2091,27 @@ async fn signal_already_aborted_stops_every_call() {
             .await
             .err(),
         wallet
-            .send_btc_begin(o(), "addr", 1000, 1, false, false, fired())
+            .send_btc_begin(o(), "addr", n(1000), n(1), false, false, fired())
             .await
             .err(),
         wallet
-            .drain_to_begin(o(), "addr", 1, false, fired())
+            .drain_to_begin(o(), "addr", n(1), false, fired())
             .await
             .err(),
         wallet
-            .inflate_begin(o(), "id", amounts(), 1, 1, false, fired())
+            .inflate_begin(o(), "id", amounts(), n(1), 1, false, fired())
             .await
             .err(),
         wallet
-            .burn_begin(o(), "id", 1, None, 1, 1, false, fired())
+            .burn_begin(o(), "id", n(1), None, n(1), 1, false, fired())
             .await
             .err(),
         wallet
-            .link_begin(o(), "id", "id", 1, 1, false, false, fired())
+            .link_begin(o(), "id", "id", n(1), 1, false, false, fired())
             .await
             .err(),
         wallet
-            .mint_begin(o(), "id", recipient, 1, 1, 1, "rpc://x", fired())
+            .mint_begin(o(), "id", recipient, n(1), n(1), 1, "rpc://x", fired())
             .await
             .err(),
         wallet.get_btc_balance(o(), false, fired()).await.err(),
@@ -2043,15 +2147,15 @@ async fn signal_already_aborted_stops_every_call() {
             .await
             .err(),
         wallet
-            .create_utxos(o(), false, false, None, None, 1, false, fired())
+            .create_utxos(o(), false, false, None, None, n(1), false, fired())
             .await
             .err(),
         wallet
-            .send(o(), empty(), false, 1, 1, 0.into(), None, fired())
+            .send(o(), empty(), false, n(1), 1, 0.into(), None, fired())
             .await
             .err(),
         wallet
-            .send_btc(o(), "addr", 1000, 1, false, fired())
+            .send_btc(o(), "addr", n(1000), n(1), false, fired())
             .await
             .err(),
         wallet
@@ -2059,14 +2163,17 @@ async fn signal_already_aborted_stops_every_call() {
             .await
             .err(),
         wallet.get_fee_estimation(o(), 1, fired()).await.err(),
-        wallet.drain_to(o(), "addr", 1, fired()).await.err(),
+        wallet.drain_to(o(), "addr", n(1), fired()).await.err(),
         wallet
-            .inflate(o(), "id", amounts(), 1, 1, fired())
+            .inflate(o(), "id", amounts(), n(1), 1, fired())
             .await
             .err(),
-        wallet.burn(o(), "id", 1, None, 1, 1, fired()).await.err(),
         wallet
-            .link(o(), "id", "id", 1, 1, false, fired())
+            .burn(o(), "id", n(1), None, n(1), 1, fired())
+            .await
+            .err(),
+        wallet
+            .link(o(), "id", "id", n(1), 1, false, fired())
             .await
             .err(),
         wallet.backup_to_store(fired()).await.err(),
@@ -2179,7 +2286,7 @@ const MEMORY_STORE_JS: &str = r#"(() => {
         let ok;
         if (s.mode === 'ignoreExpected') ok = true;
         else if (expected === undefined) ok = !cur || s.mode === 'createOverwrites';
-        else ok = !!cur && cur.version === expected;
+        else ok = !!cur && cur.version === Number(expected);
         if (!ok) throw conflict();
         const version = (cur ? cur.version : 0) + 1;
         s.data.set(k, { value: value.slice(), version });
@@ -2188,7 +2295,7 @@ const MEMORY_STORE_JS: &str = r#"(() => {
     s.remove = (ns, key, version) => run(['remove', ns, key, version], () => {
         const k = ns + '/' + key;
         const cur = s.data.get(k);
-        if (version !== undefined && (!cur || cur.version !== version)) throw conflict();
+        if (version !== undefined && (!cur || cur.version !== Number(version))) throw conflict();
         s.data.delete(k);
     });
     s.list = ns => run(['list', ns], () =>
@@ -2244,13 +2351,13 @@ impl Dest {
     }
 
     fn configure(&self, wallet: &WasmWallet) {
-        let key_hex = hex::encode(self.key.secret_bytes());
+        let key = self.key.secret_bytes();
         match &self.memory {
             Some(store) => wallet
-                .configure_backup_store(store.clone().unchecked_into(), &self.store_id, &key_hex)
+                .configure_backup_store(store.clone().unchecked_into(), &self.store_id, &key)
                 .unwrap(),
             None => wallet
-                .configure_vss_backup(VSS_SERVER_URL, &self.store_id, &key_hex)
+                .configure_vss_backup(VSS_SERVER_URL, &self.store_id, &key)
                 .unwrap(),
         }
     }
@@ -2287,9 +2394,7 @@ async fn wallet_pair() -> (WasmWallet, WasmWallet, SinglesigKeys) {
 }
 
 fn version(v: JsValue) -> i64 {
-    v.as_f64()
-        .map(|n| n as i64)
-        .unwrap_or_else(|| i64::try_from(v).unwrap())
+    i64::try_from(v).unwrap()
 }
 
 async fn kv_contract(store: &dyn KvStore) {
@@ -2399,8 +2504,9 @@ async fn backup_store_backup_and_restore() {
     b.restore_from_store(None).await.unwrap();
     assert_eq!(found(), JsValue::TRUE);
     let info = b.backup_store_info(None).await.unwrap();
-    assert_eq!(prop(&info, "backup_exists"), JsValue::TRUE);
-    assert_eq!(version(prop(&info, "server_version")), v);
+    assert_eq!(prop(&info, "backupExists"), JsValue::TRUE);
+    assert_eq!(version(prop(&info, "serverVersion")), v);
+    assert!(prop(&info, "lastBackupError").is_null());
 
     let key = backup_key(&keys.master_fingerprint);
     let calls = run_on(
@@ -2475,17 +2581,17 @@ async fn backup_store_version_survives_reload() {
     let wd = serde_json::to_string(&data).unwrap();
     let wallet = WasmWallet::create(js(&wd), js(&keys)).await.unwrap();
     dest.configure(&wallet);
-    let v1 = version(wallet.backup_to_store(None).await.unwrap());
+    let v1 = version(wallet.ensure_initial_backup(None).await.unwrap());
+    assert!(wallet.ensure_initial_backup(None).await.unwrap().is_null());
+    let store = dest.memory.clone().unwrap();
     wallet.flush().await.unwrap();
     drop(wallet);
 
     let wallet = WasmWallet::create(js(&wd), js(&keys)).await.unwrap();
     dest.configure(&wallet);
     assert!(version(wallet.backup_to_store(None).await.unwrap()) > v1);
-    let key_hex = hex::encode(dest.key.secret_bytes());
-    let store = dest.memory.clone().unwrap().unchecked_into();
     wallet
-        .configure_backup_store(store, "other", &key_hex)
+        .configure_backup_store(store.unchecked_into(), "other", &dest.key.secret_bytes())
         .unwrap();
     let e = err(wallet.backup_to_store(None).await.unwrap_err());
     assert!(e.starts_with("VSS version conflict"), "{e}");
@@ -2494,17 +2600,22 @@ async fn backup_store_version_survives_reload() {
 #[wasm_bindgen_test]
 async fn backup_store_refuses_incomplete_store() {
     let wallet = wallet().await;
-    let key_hex = "11".repeat(32);
+    let key = [0x11; 32];
     assert!(
         wallet
-            .configure_backup_store(JsValue::NULL.unchecked_into(), "x", &key_hex)
+            .configure_backup_store(JsValue::NULL.unchecked_into(), "x", &key)
             .is_err()
     );
     let store = js_sys::eval("({read() {}, write() {}, remove() {}})").unwrap();
     let e = err(wallet
-        .configure_backup_store(store.unchecked_into(), "x", &key_hex)
+        .configure_backup_store(store.unchecked_into(), "x", &key)
         .unwrap_err());
     assert!(e.contains("backup store has no list method"), "{e}");
+    let store = memory_store().unchecked_into();
+    let e = wallet
+        .configure_backup_store(store, "x", &[0x11; 31])
+        .unwrap_err();
+    assert_eq!(code(&e), "InvalidArgument");
 }
 
 #[wasm_bindgen_test]
@@ -2515,6 +2626,9 @@ async fn backup_store_read_is_untrusted() {
         "({value: new Uint8Array(100), version: 0})",
         "({value: new Uint8Array(100), version: 1.5})",
         "({value: new Uint8Array(100), version: 2 ** 53})",
+        "({value: new Uint8Array(100), version: 0n})",
+        "({value: new Uint8Array(100), version: '1'})",
+        "({value: new Uint8Array(100), version: 2n ** 63n})",
     ] {
         let store = js_sys::eval(&format!(
             "({{read() {{ return {bad}; }}, write() {{}}, remove() {{}}, list() {{}}}})"
@@ -2523,6 +2637,25 @@ async fn backup_store_read_is_untrusted() {
         let store = JsKvStore::new(store).unwrap();
         assert!(store.read("backup", "wallet").await.is_err(), "{bad}");
     }
+    // 2 ** 53 + 1 is not a safe Number
+    const BIG: i64 = 9007199254740993;
+    let store = js_sys::eval(
+        "({seen: [], read() { return {value: new Uint8Array(1), version: 9007199254740993n}; }, \
+         write(n, k, v, e) { this.seen.push(e); return 9007199254740993n; }, \
+         remove(n, k, v) { this.seen.push(v); }, list() {}})",
+    )
+    .unwrap();
+    let kv = JsKvStore::new(store.clone()).unwrap();
+    assert_eq!(kv.read("backup", "w").await.unwrap().unwrap().version, BIG);
+    assert_eq!(
+        kv.write("backup", "w", vec![1], Some(BIG)).await.unwrap(),
+        BIG
+    );
+    kv.remove("backup", "w", Some(BIG)).await.unwrap();
+    assert_eq!(
+        run_on(&store, "return s.seen.map(v => typeof v + ':' + v).join();"),
+        "bigint:9007199254740993,bigint:9007199254740993"
+    );
     for list in [
         "'a'",
         "[1]",

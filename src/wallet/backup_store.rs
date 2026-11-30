@@ -17,6 +17,7 @@ use crate::{BitcoinNetwork, Error};
 
 /// Info returned by `backup_store_info()`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct BackupStoreInfo {
     /// Whether the store holds a backup
     pub backup_exists: bool,
@@ -227,13 +228,18 @@ fn js_store_error(e: JsValue) -> Error {
 }
 
 fn js_version(v: &JsValue) -> Option<i64> {
-    v.as_f64()
-        .filter(|n| js_sys::Number::is_safe_integer(v) && *n >= 1.0)
-        .map(|n| n as i64)
+    let n = if v.is_bigint() {
+        i64::try_from(v.clone()).ok()
+    } else {
+        v.as_f64()
+            .filter(|_| js_sys::Number::is_safe_integer(v))
+            .map(|n| n as i64)
+    };
+    n.filter(|n| *n >= 1)
 }
 
 fn js_opt_version(v: Option<i64>) -> JsValue {
-    v.map_or(JsValue::UNDEFINED, |v| JsValue::from_f64(v as f64))
+    v.map_or(JsValue::UNDEFINED, JsValue::from)
 }
 
 impl JsKvStore {

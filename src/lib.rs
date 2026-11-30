@@ -217,7 +217,7 @@ use schemata::{
     TS_TRANSFER, TS_TRANSFER_INFLATION, TS_TRANSFER_LINK,
 };
 use serde::de::{self, Unexpected, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 #[cfg(feature = "esplora")]
 use sha2::Sha512;
 use sha2::{Digest, Sha256};
@@ -283,7 +283,8 @@ use crate::{
     utils::{
         DumbResolver, KEYCHAIN_BTC, LOG_FILE, RgbRuntime, adjust_canonicalization, fault_point,
         from_str_or_number_mandatory, from_str_or_number_optional, get_account_xpubs,
-        get_descriptors, get_descriptors_from_xpubs, now, parse_address_str, str_to_xpub,
+        get_descriptors, get_descriptors_from_xpubs, now, parse_address_str, serialize_bytes,
+        serialize_opt_bytes, str_to_xpub,
     },
     wallet::{
         Balance, NUM_KNOWN_SCHEMAS, RGB_GLOBAL_BURN_REASON, RGB_GLOBAL_BURNED_ASSET,

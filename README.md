@@ -35,7 +35,7 @@ cd bindings/wasm
 ./build.sh
 ```
 
-This produces the `pkg/` directory containing an npm-ready package (`rgb_lib_wasm.js`, `.d.ts` types, and the `.wasm` binary).
+This produces the `pkg/` directory containing an npm-ready package (`rgb_lib_wasm_bindings.js`, its `.d.ts` types, and the `.wasm` binary).
 
 ### Trying the examples
 
@@ -63,11 +63,25 @@ All pages share `examples/lib/shared.js` (WASM init, helpers, regtest utilities)
 import init, {
   generateKeys, restoreKeys, checkProxyUrl, checkIndexerUrl, maxExpirationSecs,
   validateConsignmentOffchain, inspectConsignment, inspectFascia, fillSpvProofs,
-  Wallet, Invoice, RecipientInfo, TransportEndpoint, Address,
-} from './pkg/rgb_lib_wasm.js';
+  restoreBackup, Wallet, Invoice, RecipientInfo, TransportEndpoint, Address,
+} from '@utexo/rgb-lib-wasm'; // or './pkg/rgb_lib_wasm_bindings.js' after a local build
 
 await init();
 ```
+
+### Errors, numbers, bytes and maps
+
+- Every call throws a JS `Error`. Its `name` and `code` hold the variant, for example
+  `"InsufficientAssignments"`, and its other properties are the variant fields in camelCase. An
+  argument the binding cannot read gives `code: "InvalidArgument"` with `details`. `refresh`
+  failures and `lastSaveError()` have the same shape. The `.d.ts` declares the error as
+  `RgbLibError`, a union keyed on `code`.
+- A 64-bit argument is a BigInt or a safe-integer Number, also inside records and in the
+  `BackupStore` versions. A string is refused. A 64-bit result is always a BigInt.
+- `psbt` in a transfer, `details.fascia` and the backup keys are `Uint8Array`.
+- A map with integer keys is a `Map`: the `refresh` result and `evmChains`. `goOnline` refuses
+  `evmChains` when it is not a `Map`. A map with string keys is a plain object.
+- A missing value is `null`.
 
 ### Key generation
 
@@ -116,7 +130,7 @@ The field is optional and defaults to `false`. Other networks allow every schema
 - `addressReuseVanilla: true`: `getAddress` always returns the first vanilla address, and the bitcoin change of the wallet's transactions goes to it.
 - `addressReuseColoredAuto: true`: the UTXOs of `createUtxos` and the change of RGB operations go to the first colored address. The wallet registers them before broadcast, so they are usable at once.
 - Both fields are optional and default to `false`. Reuse links the wallet's payments on-chain.
-- They are fixed when the wallet is created. A snapshot or backup with another value fails with the Rust error `WalletSettingMismatch`.
+- They are fixed when the wallet is created. A snapshot or backup with another value fails with code `WalletSettingMismatch`.
   In JavaScript, `create` and `restoreFromStore` reject with a message that starts with `Wallet setting '<setting>' cannot be changed`.
 
 ### Persistence ordering
@@ -193,11 +207,12 @@ const ifa = wallet.issueAssetIfa('IFAT', 'Inflatable', 0, [1000], [500], undefin
 `send`, `sendBtc`, `inflate`, `createUtxos` and `drainTo` sign with the wallet keys in one call. For a separate signer, use the three-step PSBT workflow: **begin** (build unsigned PSBT) → **sign** → **end** (broadcast).
 
 ```javascript
+const invoiceData = new Invoice(invoiceString).invoiceData();
 const recipientMap = {
   [assetId]: [{
-    recipientId: invoiceString,
-    witnessData: { amountSat: 1000, blinding: null },
-    amount: 100,
+    recipientId: invoiceData.recipientId,
+    witnessData: { amountSat: 1000n, blinding: null },
+    assignment: { Fungible: 100n },
     transportEndpoints: ['rpc://localhost:3000/json-rpc'],
     // from the invoice: its `pk` and `enc` fields and its expiration
     publicKey: invoiceData.publicKey,
@@ -240,7 +255,7 @@ const witness = await wallet.witnessReceive(online, null, { Fungible: 100 }, Mat
 const again = await wallet.witnessReceive(online, null, { Fungible: 50 }, Math.floor(Date.now() / 1000) + 86400, ['rpc://localhost:3000/json-rpc'], 1, null, null, witness.address);
 ```
 
-`address` is the address a witness receive pays. It is `undefined` for a blind receive.
+`address` is the address a witness receive pays. It is `null` for a blind receive.
 A witness receive can reuse a revealed colored address:
 - Each receive has its own invoice. One batch cannot pay two invoices on the same address.
 - It needs transport endpoints. Without them it fails with `Address reuse is not supported: <details>`.
@@ -334,8 +349,8 @@ const restored = await Wallet.load(dataDir, masterFingerprint, mnemonic);
 VSS backups are manual: nothing uploads on its own. The app checks `backupInfo()` and calls `backupToStore()`.
 
 ```javascript
-// Configure (signing key is a 32-byte hex-encoded secp256k1 secret key)
-wallet.configureVssBackup('http://vss-server:8082/vss', 'my-store-id', signingKeyHex);
+// Configure (signing key is a 32-byte secp256k1 secret key in a Uint8Array; zero it after the call)
+wallet.configureVssBackup('http://vss-server:8082/vss', 'my-store-id', signingKey);
 
 // Upload the first backup, if the wallet has changes (returns null when none)
 await wallet.ensureInitialBackup();
@@ -362,10 +377,11 @@ An app can keep the backup in its own store instead of VSS. The store is a plain
 methods, each of which may return a promise:
 
 ```js
-wallet.configureBackupStore(store, 'my-store', encryptionKeyHex);
+wallet.configureBackupStore(store, 'my-store', encryptionKey); // a Uint8Array(32)
 await wallet.backupToStore();
 ```
 
+- A version is a BigInt when the library passes it. The store returns a BigInt or a safe-integer Number.
 - `read(namespace, key)` returns `{ value, version }`, or `null` when the key is absent.
 - `write(namespace, key, value, expectedVersion?)` returns the new version: greater than
   `expectedVersion`, or 1 or more for a create. Without
@@ -388,7 +404,7 @@ const failed = await wallet.failTransfers(online, null, false, false);
 const deleted = wallet.deleteTransfers(null, false);
 ```
 
-`refresh` returns a `Map` from batch transfer index to `{ updatedStatus, failure }`. A pending receive whose proxies answered with no transfer has no `failure`. When a proxy lookup fails and no other proxy has the transfer, `failure` names the kind: `ProxyUnreachable`, `ProxyTimeout`, `ProxyHttpError` (with a number `status`), `ProxyJsonRpcError` (with a number `code`) or `ProxyInvalidResponse`. Each kind has the proxy `endpoint`, and all except `ProxyHttpError` have `details`. For example: `{ ProxyTimeout: { endpoint, details } }`. The receive stays pending with its keys, and the next `refresh` tries again. A consignment that is not valid is refused, and its transfer becomes `Failed`.
+`refresh` returns a `Map` from batch transfer index to `{ updatedStatus, failure }`. A pending receive whose proxies answered with no transfer has no `failure`. When a proxy lookup fails and no other proxy has the transfer, `failure` names the kind: `ProxyUnreachable`, `ProxyTimeout`, `ProxyHttpError` (with a number `status`), `ProxyJsonRpcError` (with a number `jsonRpcCode`) or `ProxyInvalidResponse`. `failure` is an error as the calls throw it: `code` names the kind, and each kind has the proxy `endpoint`. All kinds except `ProxyHttpError` have `details`. `failure` and `updatedStatus` are `null` when they do not apply. The receive stays pending with its keys, and the next `refresh` tries again. A consignment that is not valid is refused, and its transfer becomes `Failed`.
 
 `getConsignment(transferIdx)` takes the `idx` of a transfer from `listTransfers` and returns its consignment:
 
@@ -411,7 +427,7 @@ await wallet.refresh(online, null, [], false, AbortSignal.timeout(30000));
 - `backupToStore` and `ensureInitialBackup` stop only before the upload. `restoreFromStore` stops only before it applies the backup.
 - `failTransfers` fails no batch after the signal fires. It keeps the batches it handled when it made a proxy write, as `refresh` does.
 - `blindReceive` and `witnessReceive` drop their local changes, but a proxy reservation they made stays.
-- The promise rejects with `"Aborted"` after the wallet is restored. The wallet can make the call again.
+- The promise rejects with code `Aborted` after the wallet is restored. The wallet can make the call again.
 - A `refresh` that already broadcast a TX or wrote to a proxy keeps that change, as a failure at that point does.
 
 ### Utilities
@@ -434,7 +450,7 @@ const result = validateConsignmentOffchain(consignmentBytes, txid, 'Regtest');
 const inspection = inspectConsignment(consignmentBytes, 'Terminals');
 
 // Inspect the PSBT and fascia of a *Begin result without a wallet (entropy is optional; max fascia size in bytes and max bundle count)
-const fasciaInspection = inspectFascia(begin.psbt, new Uint8Array(begin.details.fascia), begin.details.entropy, 1048576n, 10, 'Regtest');
+const fasciaInspection = inspectFascia(begin.psbt, begin.details.fascia, begin.details.entropy, 1048576n, 10, 'Regtest');
 
 // Fill in the SPV proofs a transfer consignment misses, from an esplora indexer
 // consignment is null when no proof was set
@@ -469,7 +485,7 @@ To protect a wallet:
 | `checkIndexerUrl(url, network, signal?)` | Validate an indexer URL for the network and return its protocol ('Esplora') |
 | `validateConsignmentOffchain(bytes, txid, network)` | Validate an RGB consignment using bundled witness data |
 | `inspectConsignment(bytes, bundleFilter)` | Inspect an RGB consignment without a wallet |
-| `inspectFascia(psbt, fascia, entropy?, maxFasciaSize, maxBundles, network)` | Check that a PSBT commits to the fascia of its RGB operation and inspect the operation, without a wallet. Refuses a fascia larger than `maxFasciaSize` bytes (BigInt) or with more than `maxBundles` bundles |
+| `inspectFascia(psbt, fascia, entropy?, maxFasciaSize, maxBundles, network)` | Check that a PSBT commits to the fascia of its RGB operation and inspect the operation, without a wallet. Refuses a fascia larger than `maxFasciaSize` bytes (`bigint \| number`) or with more than `maxBundles` bundles |
 | `fillSpvProofs(bytes, indexerConfig, signal?)` | Fill in the SPV proofs a transfer consignment misses, from an esplora indexer. `indexerConfig` is `{ Esplora: { url } }`. Returns `{ withoutProof, rewritten, consignment }` |
 
 Network and witness version arguments take the exact names: `'Mainnet'`, `'Testnet'`, `'Testnet4'`, `'Signet'`, `'Regtest'`, `'SignetCustom'`; `'Taproot'`, `'SegWitV0'`.
@@ -551,11 +567,11 @@ Network and witness version arguments take the exact names: `'Mainnet'`, `'Testn
 | `signPsbt(psbt, signOptions?)` | no | Sign a PSBT. `signOptions` (`SignOptions`) takes `trustWitnessUtxo`, `assumeHeight`, `allowAllSighashes`, `tryFinalize`, `signWithTapInternalKey`, `allowGrinding`; an omitted field takes the BDK default |
 | `finalizePsbt(psbt)` | no | Finalize a signed PSBT |
 | `inspectPsbt(psbt)` | no | Inspect a PSBT: inputs, outputs, totals, fee, signature count and size, with the wallet's own ones marked. In JS, the amounts, totals, fee and size are BigInt |
-| `inspectFascia(psbt, fascia, entropy?, maxFasciaSize, maxBundles)` | no | Check that a PSBT commits to the fascia this wallet built and inspect the operation, with spent allocations and the wallet's outputs. `entropy` is a BigInt. Refuses a fascia larger than `maxFasciaSize` bytes (BigInt) or with more than `maxBundles` bundles |
+| `inspectFascia(psbt, fascia, entropy?, maxFasciaSize, maxBundles)` | no | Check that a PSBT commits to the fascia this wallet built and inspect the operation, with spent allocations and the wallet's outputs. `entropy` is a BigInt, a safe-integer Number or null. Refuses a fascia larger than `maxFasciaSize` bytes (`bigint \| number`) or with more than `maxBundles` bundles |
 | `backup(password)` | no | Create encrypted backup (returns bytes) |
 | `backupInfo()` | no | Check if backup is needed |
-| `configureVssBackup(url, storeId, keyHex)` | no | Configure VSS cloud backup |
-| `configureBackupStore(store, storeId, keyHex)` | no | Configure an own backup store |
+| `configureVssBackup(url, storeId, key)` | no | Configure VSS cloud backup. `key` is a `Uint8Array(32)` |
+| `configureBackupStore(store, storeId, key)` | no | Configure an own backup store. `key` is a `Uint8Array(32)` |
 | `disableBackupStore()` | no | Disable the backup store |
 | `backupToStore(signal?)` | yes | Upload a backup to the backup store |
 | `ensureInitialBackup(signal?)` | yes | Upload a backup if the wallet has changes |
@@ -579,6 +595,11 @@ cargo test --lib
 # WASM unit tests (headless Firefox)
 wasm-pack test --headless --firefox --release -- --test keys_wasm
 WASM_BINDGEN_TEST_TIMEOUT=300 wasm-pack test --headless --firefox --release --lib -- encryption::pow_tests::
+
+# TypeScript check: no parameter or result is `any`
+cd bindings/wasm && wasm-pack build --dev --target web --out-dir pkg
+! awk '/^export interface InitOutput/,/^}/ {next} {print}' pkg/rgb_lib_wasm_bindings.d.ts | grep -vE '^\s*(/\*\*|\*)' | grep -nwE 'any'
+cd ../..
 
 # Integration tests (requires regtest Docker services)
 cd tests && bash regtest.sh start

@@ -7,6 +7,7 @@ use super::*;
 
 /// The error variants returned by functions.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Deserialize, Serialize)]
+#[cfg_attr(feature = "camel_case", serde(rename_all_fields = "camelCase"))]
 pub enum Error {
     /// The call stopped because its abort signal fired
     #[error("Aborted")]
@@ -732,6 +733,7 @@ pub enum Error {
         /// Proxy URL
         endpoint: String,
         /// JSON-RPC error code
+        #[cfg_attr(feature = "camel_case", serde(rename = "jsonRpcCode"))]
         code: i32,
         /// Error details
         details: String,

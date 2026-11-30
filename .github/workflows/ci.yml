@@ -78,6 +78,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install wasm-pack
         run: cargo install wasm-pack@0.14.0
+      - name: Check the TypeScript types
+        working-directory: bindings/wasm
+        run: |
+          wasm-pack build --dev --target web --out-dir pkg
+          ! awk '/^export interface InitOutput/,/^}/ {next} {print}' pkg/rgb_lib_wasm_bindings.d.ts | grep -vE '^\s*(/\*\*|\*)' | grep -nwE 'any'
       - name: Run key tests
         run: wasm-pack test --headless --firefox --release -- --test keys_wasm
       - name: Run proof of work tests

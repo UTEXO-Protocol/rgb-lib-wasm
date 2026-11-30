@@ -502,7 +502,9 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
         return;
       }
       try {
-        state.wallet.configureVssBackup(url, storeId, signingKey);
+        const key = Uint8Array.from(signingKey.match(/../g) || [], h => parseInt(h, 16));
+        state.wallet.configureVssBackup(url, storeId, key);
+        key.fill(0);
         showResult('vss-output', 'vss-result',
           'VSS backup configured\n  Server: ' + url + '\n  Store ID: ' + storeId);
         log('VSS configured: ' + url + ' / ' + storeId, 'log-ok');
