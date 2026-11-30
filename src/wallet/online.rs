@@ -446,6 +446,7 @@ pub struct BurnBeginResult {
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct BurnDetails {
     /// Strict-encoded fascia, for inspection
+    #[serde(serialize_with = "serialize_bytes")]
     pub fascia: Vec<u8>,
     /// Minimum confirmations for the operation
     pub min_confirmations: u8,
@@ -472,6 +473,7 @@ pub struct LinkBeginResult {
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct LinkDetails {
     /// Strict-encoded fascia, for inspection
+    #[serde(serialize_with = "serialize_bytes")]
     pub fascia: Vec<u8>,
     /// Minimum confirmations for the operation
     pub min_confirmations: u8,
@@ -496,6 +498,7 @@ pub struct InflateBeginResult {
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct InflateDetails {
     /// Strict-encoded fascia, for inspection
+    #[serde(serialize_with = "serialize_bytes")]
     pub fascia: Vec<u8>,
     /// Minimum confirmations for the operation
     pub min_confirmations: u8,
@@ -520,6 +523,7 @@ pub struct MintBeginResult {
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct MintDetails {
     /// Strict-encoded fascia, for inspection
+    #[serde(serialize_with = "serialize_bytes")]
     pub fascia: Vec<u8>,
     /// Minimum confirmations for the operation
     pub min_confirmations: u8,
@@ -546,6 +550,7 @@ pub struct SendBeginResult {
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct SendDetails {
     /// Strict-encoded fascia, for inspection
+    #[serde(serialize_with = "serialize_bytes")]
     pub fascia: Vec<u8>,
     /// Minimum confirmations for the operation
     pub min_confirmations: u8,

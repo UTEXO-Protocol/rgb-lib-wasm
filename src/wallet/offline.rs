@@ -684,10 +684,16 @@ pub(crate) struct PendingMintLocks {
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct WitnessData {
     /// The Bitcoin amount (in sats) to send to the recipient
-    #[serde(deserialize_with = "from_str_or_number_mandatory")]
+    #[cfg_attr(
+        not(feature = "camel_case"),
+        serde(deserialize_with = "from_str_or_number_mandatory")
+    )]
     pub amount_sat: u64,
     /// An optional blinding
-    #[serde(deserialize_with = "from_str_or_number_optional")]
+    #[cfg_attr(
+        not(feature = "camel_case"),
+        serde(deserialize_with = "from_str_or_number_optional")
+    )]
     pub blinding: Option<u64>,
 }
 
@@ -892,6 +898,7 @@ pub struct Transfer {
     /// Invoice string of the incoming transfer
     pub invoice_string: Option<String>,
     /// Unsigned PSBT (BIP-174 bytes) produced by the `_begin` step, when available
+    #[serde(serialize_with = "serialize_opt_bytes")]
     pub psbt: Option<Vec<u8>>,
     /// Hex-encoded 32-byte reason of a burn transfer, if any
     pub burn_reason: Option<String>,
