@@ -3398,30 +3398,15 @@ impl Wallet {
         Ok((online, online_data))
     }
 
-    /// Run `call` with `signal`. When the signal fires, the call stops and returns
-    /// [`Error::Aborted`]. Use it for go_online, sync, refresh and the *_begin calls. The call ends
-    /// as a failure at that point.
+    /// Run `call` with `signal`, as [`AbortSignal::run`] does. Use it for every call that fetches,
+    /// except the *_end calls. A one-shot call stops only before its end step. After that, it
+    /// returns the result of that step.
     pub async fn with_abort<T>(
         &mut self,
         signal: Option<AbortSignal>,
         call: impl AsyncFnOnce(&mut Wallet) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        if signal.as_ref().is_some_and(AbortSignal::aborted) {
-            return Err(Error::Aborted);
-        }
-        let fired = signal.clone();
-        let aborted = || fired.as_ref().is_some_and(AbortSignal::aborted);
-        match crate::abort::scope(signal, call(self)).await {
-            // a failed save tells the caller to flush before a reload
-            Err(Error::Database { mut details }) if aborted() => {
-                if !details.ends_with("Aborted") {
-                    details.push_str("; Aborted");
-                }
-                Err(Error::Database { details })
-            }
-            Err(_) if aborted() => Err(Error::Aborted),
-            res => res,
-        }
+        AbortSignal::run(signal, call(self)).await
     }
 
     async fn check_evm_chains(
@@ -3995,7 +3980,7 @@ impl Wallet {
         let res = self
             ._create_utxos(online, up_to, exact, num, size, fee_rate, skip_sync)
             .await;
-        self.commit(cp, res, |_| false).await
+        crate::abort::shield(self.commit(cp, res, |_| false)).await
     }
 
     async fn _create_utxos(
@@ -4014,7 +3999,7 @@ impl Wallet {
             ._create_utxos_begin(online, up_to, exact, num, size, fee_rate, skip_sync, true)
             .await?;
         let signed_psbt = self.sign_psbt(psbt, None)?;
-        let res = self._create_utxos_end(online, signed_psbt).await?;
+        let res = crate::abort::end(self._create_utxos_end(online, signed_psbt)).await?;
         info!(self.logger, "Create UTXOs completed");
         Ok(res)
     }
@@ -8637,6 +8622,7 @@ impl Wallet {
             }
             Ok(v) => Ok(v),
         }?;
+        crate::abort::check()?;
         // if the status changed after the refresh, the transfer progressed
         if let Some(updated) = updated_batch_transfer {
             // the refresh may have failed the batch itself: that is exactly the outcome a
@@ -8762,9 +8748,13 @@ impl Wallet {
         let res = self
             ._fail_transfers(batch_transfer_idx, no_asset_only, skip_sync)
             .await;
-        // rgb-lib saves what it changed before this error
-        self.commit(cp, res, |e| matches!(e, Error::CannotFailBatchTransfer))
-            .await
+        // rgb-lib saves what it changed before this error. An abort after a proxy write also keeps
+        // the changes, as refresh does.
+        self.commit(cp, res, |e| {
+            matches!(e, Error::CannotFailBatchTransfer)
+                || (*e == Error::Aborted && crate::abort::wrote())
+        })
+        .await
     }
 
     async fn _fail_transfers(
@@ -9099,7 +9089,7 @@ impl Wallet {
                 sender_transport_endpoint,
             )
             .await;
-        self.commit(cp, res, |_| false).await
+        crate::abort::shield(self.commit(cp, res, |_| false)).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9131,7 +9121,7 @@ impl Wallet {
             .await?;
         let signed_psbt = self.sign_psbt(begin.psbt, None)?;
         let mut data_txid = None;
-        let res = self._send_end(online, signed_psbt, &mut data_txid).await?;
+        let res = crate::abort::end(self._send_end(online, signed_psbt, &mut data_txid)).await?;
         if donation && let Some(txid) = &data_txid {
             self.keep_only_consignments(txid);
         }
@@ -10075,7 +10065,7 @@ impl Wallet {
         let res = self
             ._send_btc(online, address, amount, fee_rate, skip_sync)
             .await;
-        self.commit(cp, res, |_| false).await
+        crate::abort::shield(self.commit(cp, res, |_| false)).await
     }
 
     async fn _send_btc(
@@ -10092,7 +10082,7 @@ impl Wallet {
             ._send_btc_begin(online, address, amount, fee_rate, skip_sync, true)
             .await?;
         let signed_psbt = self.sign_psbt(psbt, None)?;
-        let res = self._send_btc_end(online, signed_psbt).await?;
+        let res = crate::abort::end(self._send_btc_end(online, signed_psbt)).await?;
         info!(self.logger, "Send BTC completed");
         Ok(res)
     }
@@ -10240,7 +10230,7 @@ impl Wallet {
     ) -> Result<String, Error> {
         let cp = self.checkpoint("drain_to");
         let res = self._drain_to(online, address, fee_rate).await;
-        self.commit(cp, res, |_| false).await
+        crate::abort::shield(self.commit(cp, res, |_| false)).await
     }
 
     async fn _drain_to(
@@ -10255,7 +10245,7 @@ impl Wallet {
             ._drain_to_begin(online, address, fee_rate, true)
             .await?;
         let signed_psbt = self.sign_psbt(psbt, None)?;
-        let res = self._drain_to_end(online, signed_psbt).await?;
+        let res = crate::abort::end(self._drain_to_end(online, signed_psbt)).await?;
         info!(self.logger, "Drain completed");
         Ok(res)
     }
@@ -10382,7 +10372,7 @@ impl Wallet {
                 min_confirmations,
             )
             .await;
-        self.commit(cp, res, |_| false).await
+        crate::abort::shield(self.commit(cp, res, |_| false)).await
     }
 
     async fn _inflate(
@@ -10407,7 +10397,7 @@ impl Wallet {
             )
             .await?;
         let signed_psbt = self.sign_psbt(begin.psbt, None)?;
-        let res = self._inflate_end(online, signed_psbt).await?;
+        let res = crate::abort::end(self._inflate_end(online, signed_psbt)).await?;
         info!(self.logger, "Inflate completed");
         Ok(res)
     }
@@ -10703,7 +10693,7 @@ impl Wallet {
                 min_confirmations,
             )
             .await;
-        self.commit(cp, res, |_| false).await
+        crate::abort::shield(self.commit(cp, res, |_| false)).await
     }
 
     async fn _burn(
@@ -10729,7 +10719,7 @@ impl Wallet {
             )
             .await?;
         let signed_psbt = self.sign_psbt(begin.psbt, None)?;
-        let res = self._burn_end(online, signed_psbt).await?;
+        let res = crate::abort::end(self._burn_end(online, signed_psbt)).await?;
         info!(self.logger, "Burn completed");
         Ok(res)
     }
@@ -11062,7 +11052,7 @@ impl Wallet {
                 skip_contract_checks,
             )
             .await;
-        self.commit(cp, res, |_| false).await
+        crate::abort::shield(self.commit(cp, res, |_| false)).await
     }
 
     async fn _link(
@@ -11091,7 +11081,7 @@ impl Wallet {
             )
             .await?;
         let signed_psbt = self.sign_psbt(begin.psbt, None)?;
-        let res = self._link_end(online, signed_psbt).await?;
+        let res = crate::abort::end(self._link_end(online, signed_psbt)).await?;
         info!(self.logger, "Link completed");
         Ok(res)
     }
@@ -14072,7 +14062,7 @@ mod send_end_tests {
         assert_ne!(wallet.database.get_backup_info().unwrap(), before);
     }
 
-    fn fund_vanilla(wallet: &mut Wallet, sats: u64) {
+    pub(super) fn fund_vanilla(wallet: &mut Wallet, sats: u64) {
         let tx = BdkTransaction {
             version: BdkTxVersion::TWO,
             lock_time: BdkLockTime::ZERO,
@@ -19119,22 +19109,11 @@ mod send_end_tests {
         assert_ne!(res[&idx].failure, Some(Error::Aborted));
     }
 
-    // The refresh refuses a receive and posts its NACK, then aborts on the next transfer.
-    #[test]
-    fn abort_after_a_write_keeps_the_refresh_of_an_rgb_send() {
-        let c = Arc::new(crate::AbortController::new());
-        let (mut wallet, online) = setup();
-        let mut post = mockito::Server::new();
-        let _post = rpc_mock(
-            &mut post,
-            "ack.post",
-            r#"{"jsonrpc":"2.0","id":null,"result":{"result":true}}"#,
-        );
-        let receive =
-            seed_receive_with_consignment(&mut wallet, &post.url(), now().unix_timestamp() + 3600);
-        // a witness receive, whose consignment cannot be parsed
-        let rid = recipient_id_from_script_buf(new_script(&mut wallet), BitcoinNetwork::Regtest);
-        let mut transfer: DbTransferActMod = batch_transfer_row(&wallet, receive).into();
+    // a witness receive, whose consignment cannot be parsed
+    fn seed_witness_consignment(wallet: &mut Wallet, proxy_url: &str, expiration: i64) -> i32 {
+        let receive = seed_receive_with_consignment(wallet, proxy_url, expiration);
+        let rid = recipient_id_from_script_buf(new_script(wallet), BitcoinNetwork::Regtest);
+        let mut transfer: DbTransferActMod = batch_transfer_row(wallet, receive).into();
         transfer.recipient_type = ActiveValue::Set(Some(RecipientTypeFull::Witness { vout: None }));
         transfer.recipient_id = ActiveValue::Set(Some(rid.clone()));
         wallet.database.update_transfer(&mut transfer).unwrap();
@@ -19148,6 +19127,22 @@ mod send_end_tests {
             .remove("recipient")
             .unwrap();
         wallet.received_consignment_meta.insert(key, meta);
+        receive
+    }
+
+    // The refresh refuses a receive and posts its NACK, then aborts on the next transfer.
+    #[test]
+    fn abort_after_a_write_keeps_the_refresh_of_an_rgb_send() {
+        let c = Arc::new(crate::AbortController::new());
+        let (mut wallet, online) = setup();
+        let mut post = mockito::Server::new();
+        let _post = rpc_mock(
+            &mut post,
+            "ack.post",
+            r#"{"jsonrpc":"2.0","id":null,"result":{"result":true}}"#,
+        );
+        let receive =
+            seed_witness_consignment(&mut wallet, &post.url(), now().unix_timestamp() + 3600);
         let mut get = mockito::Server::new();
         let fire = c.clone();
         let _get = get
@@ -19167,6 +19162,48 @@ mod send_end_tests {
         assert_eq!(res.err(), Some(Error::Aborted));
         assert_eq!(status(&wallet, receive), TransferStatus::Failed);
         assert_eq!(status(&wallet, send), TransferStatus::WaitingCounterparty);
+    }
+
+    // fail_transfers refuses a receive and releases it on the proxy. Then the signal fires.
+    #[test]
+    fn fail_transfers_abort_keeps_the_batches_it_handled() {
+        let c = Arc::new(crate::AbortController::new());
+        let (mut wallet, online) = setup();
+        let mut post = mockito::Server::new();
+        let _post = rpc_mock(
+            &mut post,
+            "ack.post",
+            r#"{"jsonrpc":"2.0","id":null,"result":{"result":true}}"#,
+        );
+        let fire = c.clone();
+        let release = post
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex(s!(r"transfer\.(retrieved|delete)")))
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |_| {
+                fire.abort();
+                br#"{"jsonrpc":"2.0","id":null,"result":true}"#.to_vec()
+            })
+            .expect(1)
+            .create();
+        let expired = now().unix_timestamp() - 3600;
+        let receive = seed_witness_consignment(&mut wallet, &post.url(), expired);
+        let other = seed_batch(
+            &wallet,
+            "t",
+            TransferStatus::WaitingCounterparty,
+            true,
+            Some(expired),
+        );
+
+        let res = block_on(wallet.with_abort(Some(c.signal()), async |w| {
+            w.fail_transfers(online, None, false, true).await
+        }));
+
+        assert_eq!(res.err(), Some(Error::Aborted));
+        release.assert();
+        assert_eq!(status(&wallet, receive), TransferStatus::Failed);
+        assert_eq!(status(&wallet, other), TransferStatus::WaitingCounterparty);
     }
 
     #[test]
@@ -20768,7 +20805,7 @@ pub(crate) async fn assert_abort_restores<T>(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod abort_tests {
     use super::go_online_tests::options;
-    use super::send_end_tests::{dummy_psbt, seed_vanilla, setup_at};
+    use super::send_end_tests::{dummy_psbt, fund_vanilla, seed_vanilla, setup_at};
     use super::*;
     use crate::AbortController;
     use crate::wallet::offline::test_wallet::{make_test_wallet, state};
@@ -21052,5 +21089,65 @@ mod abort_tests {
         ));
         assert_eq!(res.err(), Some(Error::Aborted));
         assert_eq!(count.load(SeqCst), 0);
+    }
+
+    // The signal fires while the end step broadcasts: the call returns the result of that step.
+    #[test]
+    fn one_shot_calls_keep_their_end_after_abort() {
+        let addr = make_test_wallet().get_address().unwrap();
+        for rejected in [false, true] {
+            for create in [false, true] {
+                let c = Arc::new(AbortController::new());
+                let fire = c.clone();
+                let (url, _) = counted(move |path, _| match path {
+                    "/tx" => {
+                        fire.abort();
+                        if rejected {
+                            ("400 Bad Request", b"min relay fee not met".to_vec())
+                        } else {
+                            ("200 OK", vec![])
+                        }
+                    }
+                    p if p.ends_with("/status") => ("200 OK", br#"{"confirmed":false}"#.to_vec()),
+                    "/blocks/tip/height" => ("200 OK", b"1".to_vec()),
+                    _ => ("404 Not Found", vec![]),
+                });
+                let (mut w, online) = setup_at(&url);
+                fund_vanilla(&mut w, 100_000);
+                let res = block_on(w.with_abort(Some(c.signal()), async |w| {
+                    if create {
+                        w.create_utxos(online, false, false, Some(1), Some(1000), 1, true)
+                            .await
+                            .map(|_| None)
+                    } else {
+                        w.send_btc(online, addr.clone(), 1000, 1, true)
+                            .await
+                            .map(Some)
+                    }
+                }));
+                assert!(c.signal().aborted());
+                let rows = w.database.iter_wallet_transactions().unwrap();
+                if rejected {
+                    assert!(matches!(res, Err(Error::MinFeeNotMet { .. })), "{res:?}");
+                    assert!(rows.is_empty());
+                    continue;
+                }
+                let sent = res.unwrap();
+                assert_eq!(rows.len(), 1);
+                let txid = &rows[0].txid;
+                if let Some(sent) = sent {
+                    assert_eq!(&sent, txid);
+                }
+                if create {
+                    assert!(
+                        w.database
+                            .iter_txos()
+                            .unwrap()
+                            .iter()
+                            .any(|t| &t.txid == txid)
+                    );
+                }
+            }
+        }
     }
 }

@@ -15,14 +15,14 @@ import init, {
   restoreBackup,
   checkProxyUrl,
   validateConsignmentOffchain,
-  WasmWallet,
-  WasmInvoice,
+  Wallet,
+  Invoice,
 } from '/pkg/rgb_lib_wasm_bindings.js';
 
 export {
   generateKeys, restoreKeys, restoreBackup, checkProxyUrl,
   validateConsignmentOffchain,
-  WasmWallet, WasmInvoice,
+  Wallet, Invoice,
 };
 
 // ---------------------------------------------------------------------------

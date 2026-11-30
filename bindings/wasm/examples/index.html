@@ -116,7 +116,7 @@ code.snippet {
       <span class="step-number">1</span>
       <span class="step-title">Generate Keys</span>
       <p>Create a new BIP39 mnemonic and derive account xpubs for vanilla (Bitcoin) and colored (RGB) keychains.</p>
-      <code class="snippet">const keys = generateKeys("regtest", "Taproot");
+      <code class="snippet">const keys = generateKeys("Regtest", "Taproot");
 // { mnemonic, accountXpubVanilla, accountXpubColored, masterFingerprint, witnessVersion }</code>
     </div>
 
@@ -140,7 +140,7 @@ const walletKeys = {
   mnemonic: keys.mnemonic,
   vanillaKeychain: null,
 };
-const wallet = await WasmWallet.create(JSON.stringify(walletData), JSON.stringify(walletKeys));</code>
+const wallet = await Wallet.create(walletData, walletKeys);</code>
     </div>
 
     <div class="step">
@@ -236,7 +236,7 @@ bash tests/regtest.sh stop</pre>
       generateKeys,
       restoreKeys,
       checkProxyUrl,
-      WasmWallet,
+      Wallet,
       state,
       json,
       log,
@@ -281,7 +281,7 @@ bash tests/regtest.sh stop</pre>
       try {
         // Step 1: Generate keys
         log('[1/12] Generating keys...', 'log-info');
-        const keys = generateKeys('regtest', 'Taproot');
+        const keys = generateKeys('Regtest', 'Taproot');
         append('[1/12] Keys generated');
         append('  mnemonic: ' + keys.mnemonic.split(' ').slice(0, 3).join(' ') + ' ...');
         append('  fingerprint: ' + keys.masterFingerprint);
@@ -289,7 +289,7 @@ bash tests/regtest.sh stop</pre>
 
         // Step 2: Restore keys (round-trip verification)
         log('[2/12] Restoring keys (round-trip)...', 'log-info');
-        const restored = restoreKeys('regtest', keys.mnemonic, 'Taproot');
+        const restored = restoreKeys('Regtest', keys.mnemonic, 'Taproot');
         const match =
           restored.accountXpubVanilla === keys.accountXpubVanilla &&
           restored.accountXpubColored === keys.accountXpubColored &&
@@ -299,9 +299,9 @@ bash tests/regtest.sh stop</pre>
 
         // Step 3: Create wallet
         log('[3/12] Creating wallet...', 'log-info');
-        const walletData = fillWalletData('regtest');
+        const walletData = fillWalletData('Regtest');
         const walletKeys = fillWalletKeys(keys);
-        const wallet = await WasmWallet.create(JSON.stringify(walletData), JSON.stringify(walletKeys));
+        const wallet = await Wallet.create(walletData, walletKeys);
         state.wallet = wallet;
         append('[3/12] Wallet created');
         log('[3/12] Wallet created', 'log-ok');
@@ -402,7 +402,7 @@ bash tests/regtest.sh stop</pre>
       try {
         // Step 1: Generate keys
         log('[1/6] Generating keys...', 'log-info');
-        const keys = generateKeys('regtest', 'Taproot');
+        const keys = generateKeys('Regtest', 'Taproot');
         append('[1/6] Keys generated');
         append('  mnemonic: ' + keys.mnemonic);
         append('  xpub_vanilla: ' + keys.accountXpubVanilla.substring(0, 30) + '...');
@@ -412,7 +412,7 @@ bash tests/regtest.sh stop</pre>
 
         // Step 2: Restore round-trip
         log('[2/6] Restore round-trip...', 'log-info');
-        const restored = restoreKeys('regtest', keys.mnemonic, 'Taproot');
+        const restored = restoreKeys('Regtest', keys.mnemonic, 'Taproot');
         const match =
           restored.accountXpubVanilla === keys.accountXpubVanilla &&
           restored.accountXpubColored === keys.accountXpubColored &&
@@ -425,9 +425,9 @@ bash tests/regtest.sh stop</pre>
 
         // Step 3: Create wallet
         log('[3/6] Creating wallet...', 'log-info');
-        const walletData = fillWalletData('regtest');
+        const walletData = fillWalletData('Regtest');
         const walletKeys = fillWalletKeys(keys);
-        const wallet = await WasmWallet.create(JSON.stringify(walletData), JSON.stringify(walletKeys));
+        const wallet = await Wallet.create(walletData, walletKeys);
         state.wallet = wallet;
         append('[3/6] Wallet created');
         log('[3/6] Wallet created', 'log-ok');
@@ -464,7 +464,7 @@ bash tests/regtest.sh stop</pre>
         // Test: bad mnemonic
         errCount++;
         try {
-          restoreKeys('regtest', 'not a valid mnemonic phrase at all', 'Taproot');
+          restoreKeys('Regtest', 'not a valid mnemonic phrase at all', 'Taproot');
           append('[6/6] ERROR: bad mnemonic should have thrown');
         } catch (e) {
           errPassed++;
@@ -474,7 +474,7 @@ bash tests/regtest.sh stop</pre>
         // Test: bad wallet data
         errCount++;
         try {
-          await WasmWallet.create('{"invalid": "data"}', '{}');
+          await Wallet.create({ invalid: 'data' }, {});
           append('[6/6] ERROR: bad wallet data should have thrown');
         } catch (e) {
           errPassed++;

@@ -9,6 +9,8 @@ use std::{
 
 use tokio::sync::watch;
 
+use crate::Error;
+
 /// The sender side of an [`AbortSignal`].
 #[derive(Debug)]
 pub struct AbortController {
@@ -54,6 +56,38 @@ impl AbortSignal {
         *self.rx.borrow()
     }
 
+    /// Run `call` with `signal`. When it fires, `call` stops and returns [`Error::Aborted`]. A
+    /// failed save keeps [`Error::Database`] and adds Aborted to its details. Once the call starts
+    /// its end step, it returns the result of that step.
+    pub async fn run<T>(
+        signal: Option<AbortSignal>,
+        call: impl Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        if signal.as_ref().is_some_and(AbortSignal::aborted) {
+            return Err(Error::Aborted);
+        }
+        // the box keeps the call future out of this future
+        let call = Box::pin(call);
+        scope(signal, async {
+            let res = call.await;
+            if !fired() || ended() {
+                return res;
+            }
+            match res {
+                // a failed save tells the caller to flush before a reload
+                Err(Error::Database { mut details }) => {
+                    if !details.ends_with("Aborted") {
+                        details.push_str("; Aborted");
+                    }
+                    Err(Error::Database { details })
+                }
+                Err(_) => Err(Error::Aborted),
+                res => res,
+            }
+        })
+        .await
+    }
+
     async fn fired(&self) {
         let mut rx = self.rx.clone();
         if rx.wait_for(|a| *a).await.is_err() {
@@ -68,6 +102,7 @@ pub(crate) struct Aborted;
 struct Scope {
     signal: AbortSignal,
     writes: Cell<u32>,
+    ended: Cell<bool>,
 }
 
 tokio::task_local! {
@@ -79,6 +114,7 @@ pub(crate) async fn scope<F: Future>(signal: Option<AbortSignal>, fut: F) -> F::
     let scope = signal.map(|signal| Scope {
         signal,
         writes: Cell::new(0),
+        ended: Cell::new(false),
     });
     SCOPE.scope(scope, fut).await
 }
@@ -94,6 +130,10 @@ pub(crate) fn fired() -> bool {
 
 pub(crate) fn check() -> Result<(), Aborted> {
     if fired() { Err(Aborted) } else { Ok(()) }
+}
+
+fn ended() -> bool {
+    with(|s| s.ended.get()).unwrap_or(false)
 }
 
 /// Return the number of writes the current call started.
@@ -139,4 +179,56 @@ pub(crate) async fn write<T, E: From<Aborted>>(
 /// Run `fut` out of reach of the signal.
 pub(crate) async fn shield<F: Future>(fut: F) -> F::Output {
     SCOPE.scope(None, fut).await
+}
+
+/// Run the end step of a call out of reach of the signal, unless the signal already fired. The call
+/// then returns the result of that step.
+pub(crate) async fn end<T, E: From<Aborted>>(
+    fut: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    check()?;
+    with(|s| s.ended.set(true));
+    shield(fut).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_adds_aborted_to_a_failed_save_before_the_end_step_only() {
+        async fn failed_save(controller: &AbortController) -> Result<(), Error> {
+            controller.abort();
+            Err(Error::Database {
+                details: "save".to_string(),
+            })
+        }
+        let database = |details: &str| {
+            Err(Error::Database {
+                details: details.to_string(),
+            })
+        };
+
+        let c = AbortController::new();
+        let res = crate::block_on(AbortSignal::run(Some(c.signal()), failed_save(&c)));
+        assert_eq!(res, database("save; Aborted"));
+
+        let c = AbortController::new();
+        let res = crate::block_on(AbortSignal::run(Some(c.signal()), end(failed_save(&c))));
+        assert_eq!(res, database("save"));
+
+        // a signal that fires before the end step stops the call there
+        let c = AbortController::new();
+        let polled = Cell::new(false);
+        let res = crate::block_on(AbortSignal::run(Some(c.signal()), async {
+            c.abort();
+            end(async {
+                polled.set(true);
+                Ok::<_, Error>(())
+            })
+            .await
+        }));
+        assert_eq!(res, Err(Error::Aborted));
+        assert!(!polled.get());
+    }
 }

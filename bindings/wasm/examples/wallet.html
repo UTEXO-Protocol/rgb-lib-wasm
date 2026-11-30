@@ -101,10 +101,10 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       <div>
         <label for="gen-network">Network</label>
         <select id="gen-network">
-          <option value="regtest" selected>Regtest</option>
-          <option value="testnet">Testnet</option>
-          <option value="signet">Signet</option>
-          <option value="mainnet">Mainnet</option>
+          <option value="Regtest" selected>Regtest</option>
+          <option value="Testnet">Testnet</option>
+          <option value="Signet">Signet</option>
+          <option value="Mainnet">Mainnet</option>
         </select>
       </div>
       <button id="btn-generate" disabled>Generate Keys</button>
@@ -131,7 +131,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
   <div class="section">
     <h2>2. Create Wallet</h2>
     <p class="hint">
-      Creates a Wallet from WalletData JSON. Uses <code>WasmWallet.create()</code> for IndexedDB state restoration.
+      Creates a Wallet from WalletData JSON. Uses <code>Wallet.create()</code> for IndexedDB state restoration.
     </p>
     <div>
       <label for="wallet-data">WalletData JSON (auto-filled from generated keys)</label>
@@ -255,7 +255,6 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       <button id="btn-list-unspents" disabled>List Unspents</button>
       <button id="btn-list-transactions" disabled>List Transactions</button>
       <button id="btn-list-transfers" disabled>List Transfers</button>
-      <button id="btn-list-unspents-vanilla" disabled>List Unspents Vanilla</button>
     </div>
     <div class="field-row">
       <div>
@@ -299,7 +298,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
     import {
       generateKeys,
       restoreKeys,
-      WasmWallet,
+      Wallet,
       state,
       ESPLORA_API,
       json,
@@ -340,7 +339,6 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       'btn-create-utxos-begin', 'btn-utxo-sign', 'btn-create-utxos-end',
       'btn-create-utxos-auto',
       'btn-fee-estimate',
-      'btn-list-unspents-vanilla',
     ];
 
     // -----------------------------------------------------------------
@@ -439,7 +437,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       }
       try {
         log('Creating wallet...', 'log-warn');
-        state.wallet = await WasmWallet.create(walletDataJson, keysJson);
+        state.wallet = await Wallet.create(JSON.parse(walletDataJson), JSON.parse(keysJson));
         const wd = state.wallet.getWalletData();
         showResult('wallet-output', 'wallet-result',
           'Wallet created successfully (with IndexedDB restore)!\n\n' + json(wd));
@@ -707,19 +705,6 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       } catch (e) {
         showError('state-output', 'state-result', 'Error: ', e);
         log('listTransfers failed: ' + e, 'log-err');
-      }
-    });
-
-    document.getElementById('btn-list-unspents-vanilla').addEventListener('click', async () => {
-      if (!requireOnline('state-output', 'state-result')) return;
-      try {
-        log('listUnspentsVanilla...', 'log-warn');
-        const unspents = await state.wallet.listUnspentsVanilla(state.online, 0, null);
-        showJson('state-output', 'state-result', unspents);
-        log('listUnspentsVanilla OK', 'log-ok');
-      } catch (e) {
-        showError('state-output', 'state-result', 'Error: ', e);
-        log('listUnspentsVanilla failed: ' + e, 'log-err');
       }
     });
 
