@@ -271,9 +271,6 @@ mod backup_store {
         BACKUP_NAMESPACE, KvStore, backup_key, decode_backup_blob, encode_backup_blob,
     };
     use rgb_lib_wasm::wallet::idb_store::{load_snapshot, save_snapshot};
-    use rgb_lib_wasm::wallet::rust_only::{
-        ValidateConsignmentResult, validate_consignment_offchain,
-    };
     use rgb_lib_wasm::wallet::vss::{VssBackupConfig, VssStore};
     use rgb_lib_wasm::wallet::{
         AssetFilter, DatabaseType, IndexerConfig, Invoice, OnlineOptions, SinglesigKeys,

@@ -4,7 +4,7 @@ use super::offline::MOCK_MAX_UTXO_ASSET_ALLOCATIONS;
 use super::test_bfa::utils::*;
 use super::test_bfa::*;
 use super::test_send::{
-    ResetMocks, consignment as saved_consignment, proven, witness_ord, witness_ords,
+    ResetMocks, consignment as saved_consignment, esplora_config, proven, witness_ord, witness_ords,
 };
 use crate::database::memory_db::{ActiveValue, DbAssetActMod};
 use crate::no_wallet::inspection::tests::{conceal_split, tampered_fascia};
@@ -18,7 +18,7 @@ use crate::wallet::{
 use crate::{
     AssetSchema, Assignment, BitcoinNetwork, Error, Fascia, FileContent, RgbTransfer, TS_BURN,
     TransferKind, TransferStatus, TypeOfTransition,
-    wallet::rust_only::validate_consignment_offchain,
+    no_wallet::{ValidationOptions, validate_consignment},
 };
 use amplify::confinement::{Confined, U32};
 use bdk_wallet::bitcoin::psbt::Psbt;
@@ -191,10 +191,23 @@ async fn ifa_burn_with_and_without_reason_settles() {
     // the kept consignment proves the burn with the signed transaction
     let first_burn = burned.idx;
     let bytes = wallet.get_consignment(first_burn).unwrap().unwrap();
+    let validation = validate_consignment(
+        &bytes,
+        &esplora_config(),
+        &HashMap::new(),
+        None,
+        &ValidationOptions {
+            bitcoin_network: BitcoinNetwork::Regtest,
+            offchain_txid: Some(res.txid.clone()),
+        },
+    )
+    .await
+    .unwrap();
     assert!(
-        validate_consignment_offchain(&bytes, &res.txid, BitcoinNetwork::Regtest)
-            .unwrap()
-            .valid
+        validation
+            .witnesses
+            .iter()
+            .any(|w| w.txid == res.txid && w.from_consignment)
     );
     let consignment = RgbTransfer::load(&bytes[..]).unwrap();
     assert_burn_split(&consignment, &res.txid);
@@ -427,12 +440,7 @@ async fn bfa_burn_settles_and_keeps_send_receive() {
     assert_eq!(burned.status, TransferStatus::Settled);
     assert_eq!(burned.burn_reason, Some(reason()));
 
-    // the history holds a mint, so only an online check can accept the consignment
     let bytes = &a.transfer_artifacts[&res.txid].consignment_bytes.borrow()[&asset_id].clone();
-    let validated =
-        validate_consignment_offchain(bytes, &res.txid, BitcoinNetwork::Regtest).unwrap();
-    assert!(!validated.valid);
-    assert_eq!(validated.error.as_deref(), Some("external_anchors"));
     assert_burn_split(&RgbTransfer::load(&bytes[..]).unwrap(), &res.txid);
 
     let begin = a

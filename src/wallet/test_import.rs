@@ -7,9 +7,10 @@ use super::test_bfa::{
     funded_wallet, s, send, send_and_settle, send_recipients, settle_both, wallet_data,
 };
 use super::test_burn::inflate_and_settle;
+use super::test_send::esplora_config;
 use crate::encryption::sha256_digest;
-use crate::no_wallet::RgbRejectListInfo;
 use crate::no_wallet::inspection::tests::bump_nonce;
+use crate::no_wallet::{RgbRejectListInfo, ValidationOptions, validate_consignment};
 use crate::wallet::idb_store::{load_snapshot, save_snapshot};
 use crate::wallet::offline::test_wallet::{
     add_fake_txos, assert_no_partial_change, set_media, state,
@@ -280,7 +281,7 @@ async fn import_contract_reject_list() {
         .save_new_asset(d_on.clone(), consignment.clone(), txid.clone())
         .await
     {
-        Err(Error::ConsignmentRejected { opouts }) => assert_eq!(opouts, vec![rejected]),
+        Err(Error::ConsignmentRejected { opouts }) => assert_eq!(opouts, vec![rejected.clone()]),
         res => panic!("unexpected result: {res:?}"),
     }
     assert!(ifa(&d).is_empty());
@@ -295,6 +296,47 @@ async fn import_contract_reject_list() {
     assert_eq!(listed[0].asset_id, asset_id);
     assert_eq!(listed[0].balance, zero());
     assert_eq!(reported(&d), (expected.clone(), expected, None));
+
+    // validation checks the inputs and outputs of the terminal transfer
+    let bytes = a.send_consignment_bytes(&txid, &asset_id).unwrap();
+    let transfer = consignment
+        .bundles
+        .iter()
+        .flat_map(|wb| wb.bundle.known_transitions.iter())
+        .find(|kt| kt.opid == opid)
+        .unwrap();
+    let inputs: Vec<_> = transfer.transition.inputs.iter().collect();
+    assert_eq!(inputs.len(), 1);
+    let input = inputs[0].to_string();
+    let mut all = vec![input.clone()];
+    for (ty, typed) in transfer.transition.assignments.iter() {
+        all.extend((0..typed.len_u16()).map(|no| Opout::new(opid, *ty, no).to_string()));
+    }
+    all.sort();
+    let shielded: Vec<String> = all.iter().filter(|o| **o != rejected).cloned().collect();
+    let validate = |list: &[String]| {
+        serve_reject_list(&url, &list.join("\n"));
+        let options = ValidationOptions {
+            bitcoin_network: BitcoinNetwork::Regtest,
+            offchain_txid: None,
+        };
+        let bytes = &bytes;
+        async move {
+            validate_consignment(bytes, &esplora_config(), &HashMap::new(), None, &options).await
+        }
+    };
+    let refused = |opouts: Vec<String>| Err(Error::ConsignmentRejected { opouts });
+    let allow = format!("!{rejected}");
+    assert!(validate(&[]).await.is_ok());
+    assert_eq!(
+        validate(std::slice::from_ref(&rejected)).await,
+        refused(vec![rejected.clone()])
+    );
+    assert!(validate(&[rejected.clone(), allow.clone()]).await.is_ok());
+    // a rejected input taints every checked opout
+    assert_eq!(validate(std::slice::from_ref(&input)).await, refused(all));
+    // an allowed terminal shields itself only
+    assert_eq!(validate(&[input, allow]).await, refused(shielded));
 }
 
 /// A wallet that issues with no indexer.

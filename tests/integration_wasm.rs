@@ -7,6 +7,9 @@ wasm_bindgen_test_configure!(run_in_browser);
 mod utils;
 
 use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
+use rgb_lib_wasm::no_wallet::{
+    IndexerConfig, ValidationOptions, WitnessValidationStatus, validate_consignment,
+};
 use rgb_lib_wasm::wallet::TransferKind;
 use rgb_lib_wasm::wallet::{
     AssetFilter, DatabaseType, Outpoint, Recipient, SinglesigKeys, SyncKeychain, SyncOptions,
@@ -766,20 +769,30 @@ async fn test_full_wallet_flow() {
                 && t.batch_transfer_idx == begun[0].batch_transfer_idx)
     );
 
-    // validate_consignment_offchain: validate the consignment before broadcast
+    // validate the consignment before broadcast
     assert!(!consignment_bytes.is_empty());
     assert_eq!(signed_txid, send_result.txid);
-    let validation = rgb_lib_wasm::wallet::rust_only::validate_consignment_offchain(
+    let validation = validate_consignment(
         &consignment_bytes,
-        &send_result.txid,
-        BitcoinNetwork::Regtest,
+        &IndexerConfig::Esplora {
+            url: ESPLORA_URL.to_string(),
+        },
+        &HashMap::new(),
+        None,
+        &ValidationOptions {
+            bitcoin_network: BitcoinNetwork::Regtest,
+            offchain_txid: Some(send_result.txid.clone()),
+        },
     )
+    .await
     .unwrap();
-    assert!(
-        validation.valid,
-        "Consignment should be valid, got error: {:?} details: {:?}",
-        validation.error, validation.details,
-    );
+    let witness = validation
+        .witnesses
+        .iter()
+        .find(|w| w.txid == send_result.txid)
+        .unwrap();
+    assert_eq!(witness.status, WitnessValidationStatus::Tentative);
+    assert!(witness.from_consignment);
 
     mine_blocks(1).await;
     wait_for_esplora_sync().await;
