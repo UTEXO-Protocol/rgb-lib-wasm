@@ -1,8 +1,10 @@
+use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
 use rgb_lib_wasm::wallet::{
-    AssetFilter, IndexerConfig, Online, OnlineOptions, ReceiveData, Recipient, SyncKeychain,
-    SyncOptions, SyncStrategy, Transfer, TransferScope, Wallet, WitnessData,
+    AssetFilter, DatabaseType, IndexerConfig, Online, OnlineOptions, ReceiveData, Recipient,
+    SinglesigKeys, SyncKeychain, SyncOptions, SyncStrategy, Transfer, TransferScope, Wallet,
+    WalletData, WitnessData,
 };
-use rgb_lib_wasm::{Assignment, Encryption, Error, TransferStatus};
+use rgb_lib_wasm::{AssetSchema, Assignment, BitcoinNetwork, Encryption, Error, TransferStatus};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -18,6 +20,7 @@ pub const PROXY_AUTH_URL: &str = "http://127.0.0.1:3020/json-rpc";
 #[allow(dead_code)]
 pub const PROXY_AUTH_SEED: &str =
     "c01959890b0f215ff37637c58762a4eab0a2ec8be09c6a8436034c8f34b1c07e";
+#[allow(dead_code)]
 pub const VSS_SERVER_URL: &str = "http://127.0.0.1:8082/vss";
 #[allow(dead_code)]
 pub const EVM_RPC_URL: &str = "http://127.0.0.1:8545";
@@ -622,6 +625,68 @@ pub async fn full_sync(wallet: &mut Wallet, online: &Online) {
 pub async fn fund_and_sync(wallet: &mut Wallet, online: &Online, amount: &str) {
     let addr = wallet.get_address().unwrap();
     fund_address(&addr, amount).await;
+    wait_for_esplora_sync().await;
+    full_sync(wallet, &online).await;
+}
+
+#[allow(dead_code)]
+pub fn test_wallet_data(
+    keys: &rgb_lib_wasm::keys::Keys,
+    schemas: Vec<AssetSchema>,
+    data_dir: &str,
+) -> (WalletData, SinglesigKeys) {
+    let wd = WalletData {
+        data_dir: data_dir.to_string(),
+        bitcoin_network: BitcoinNetwork::Regtest,
+        database_type: DatabaseType::Sqlite,
+        max_allocations_per_utxo: 5,
+        supported_schemas: schemas,
+        allow_reckless_schemas: false,
+        address_reuse_vanilla: false,
+        address_reuse_colored_auto: false,
+    };
+    (wd, SinglesigKeys::from_keys(keys, None))
+}
+
+#[allow(dead_code)]
+pub fn config_data(name: &str, bitcoin_network: BitcoinNetwork) -> WalletData {
+    WalletData {
+        data_dir: format!("/tmp/config-{name}-{}", js_sys::Date::now()),
+        bitcoin_network,
+        database_type: DatabaseType::Sqlite,
+        max_allocations_per_utxo: 5,
+        supported_schemas: vec![AssetSchema::Nia],
+        allow_reckless_schemas: false,
+        address_reuse_vanilla: false,
+        address_reuse_colored_auto: false,
+    }
+}
+
+#[allow(dead_code)]
+pub async fn flushed_empty_wallet(name: &str) -> (WalletData, SinglesigKeys) {
+    let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
+    let (wd, sk) = test_wallet_data(
+        &keys,
+        vec![AssetSchema::Nia],
+        &format!("/tmp/{name}-{}", js_sys::Date::now()),
+    );
+    let wallet = Wallet::new(wd.clone(), sk.clone()).await.unwrap();
+    wallet.flush().await.unwrap();
+    (wd, sk)
+}
+
+#[allow(dead_code)]
+pub async fn create_utxos(wallet: &mut Wallet, online: &Online, num: u8) {
+    let unsigned = wallet
+        .create_utxos_begin(online.clone(), true, false, Some(num), None, 1, true, false)
+        .await
+        .unwrap();
+    let signed = wallet.sign_psbt(unsigned, None).unwrap();
+    wallet
+        .create_utxos_end(online.clone(), signed)
+        .await
+        .unwrap();
+    mine_blocks(1).await;
     wait_for_esplora_sync().await;
     full_sync(wallet, &online).await;
 }

@@ -96,6 +96,12 @@ pub(super) fn issue(wallet: &Wallet, amounts: Vec<u64>) -> String {
         .asset_id
 }
 
+fn esplora_config() -> crate::no_wallet::IndexerConfig {
+    crate::no_wallet::IndexerConfig::Esplora {
+        url: ESPLORA_URL.to_string(),
+    }
+}
+
 async fn invoice(
     wallet: &mut Wallet,
     online: &Online,
@@ -327,7 +333,7 @@ async fn color_psbt_strips_rgb_data() {
     // b saves, so IndexedDB refuses the writes of `a` and consume_fascia returns the failed save
     b.flush().await.unwrap();
     let res = a.consume_fascia(fascia, Some(WitnessOrd::Tentative)).await;
-    assert!(matches!(res, Err(Error::Persistence { .. })), "{res:?}");
+    assert!(matches!(res, Err(Error::Database { .. })), "{res:?}");
 }
 
 // a call dropped in its save keeps the consumed fascia, and the next save stores it
@@ -376,12 +382,12 @@ async fn color_psbt_and_consume_restores_the_stock_when_its_save_fails() {
         .flush()
         .await
         .unwrap();
-    assert!(matches!(a.flush().await, Err(Error::Persistence { .. })));
+    assert!(matches!(a.flush().await, Err(Error::Database { .. })));
 
     let res = a
         .color_psbt_and_consume(&mut psbt, coloring_info(&asset_id, AMOUNT))
         .await;
-    assert!(matches!(res, Err(Error::Persistence { .. })));
+    assert!(matches!(res, Err(Error::Database { .. })));
     assert_eq!(state(&a), before);
 
     // put back a snapshot of `a`, so its next save commits
@@ -538,7 +544,7 @@ async fn donation_send_end_reports_a_failed_save() {
         .send_end_db_update_only(a_on.clone(), signed.clone())
         .await;
     assert!(
-        matches!(res, Err(Error::Persistence { ref details })
+        matches!(res, Err(Error::Database { ref details })
             if details.contains("IndexedDB keeps snapshot")
                 && details.contains("consignment for asset")),
         "{res:?}"
@@ -547,7 +553,7 @@ async fn donation_send_end_reports_a_failed_save() {
     let res = a.send_end(a_on.clone(), signed).await;
     crate::utils::FAULT.with(|f| f.set(None));
     assert!(
-        matches!(res, Err(Error::Persistence { ref details })
+        matches!(res, Err(Error::Database { ref details })
             if details.contains("IndexedDB keeps snapshot")
                 && details.contains("fault injected in after_broadcast")),
         "{res:?}"
@@ -1867,7 +1873,7 @@ async fn spv_proofs() {
     // the wallet-less fill reports the unmined witness and does not look up the proven one
     refuse_tx_lookups(&[&txid_1]);
     assert_eq!(
-        fill_spv_proofs(&bytes, ESPLORA_URL).await.unwrap(),
+        fill_spv_proofs(&bytes, &esplora_config()).await.unwrap(),
         (
             SpvProofFill {
                 without_proof: vec![WitnessWithoutProof {
@@ -2047,7 +2053,7 @@ async fn spv_proofs() {
 
     // once mined, the missing proof is set
     let proof_1 = proof_of(&bytes, &txid_1).unwrap();
-    let (fill, filled) = fill_spv_proofs(&bytes, ESPLORA_URL).await.unwrap();
+    let (fill, filled) = fill_spv_proofs(&bytes, &esplora_config()).await.unwrap();
     assert_eq!(
         fill,
         SpvProofFill {
@@ -2076,7 +2082,7 @@ async fn spv_proofs() {
     // a second fill looks up nothing and returns no bytes
     refuse_tx_lookups(&[&txid_1, &txid_2]);
     assert_eq!(
-        fill_spv_proofs(&filled, ESPLORA_URL).await.unwrap(),
+        fill_spv_proofs(&filled, &esplora_config()).await.unwrap(),
         (empty.clone(), None)
     );
     assert_eq!(refused_tx_lookups(), 0);
@@ -2093,13 +2099,13 @@ async fn spv_proofs() {
     };
     let stale = edited(|bw| bw.spv_proof.as_mut().unwrap().pos += 1);
     assert_eq!(
-        fill_spv_proofs(&stale, ESPLORA_URL).await.unwrap(),
+        fill_spv_proofs(&stale, &esplora_config()).await.unwrap(),
         (empty, None)
     );
 
     // a dropped proof is set again
     let dropped = edited(|bw| bw.spv_proof = None);
-    let (fill, refilled) = fill_spv_proofs(&dropped, ESPLORA_URL).await.unwrap();
+    let (fill, refilled) = fill_spv_proofs(&dropped, &esplora_config()).await.unwrap();
     assert!(fill.rewritten);
     assert_eq!(proof_of(&refilled.unwrap(), &txid_2), Some(proof_2));
 }
@@ -2276,7 +2282,7 @@ async fn send_end_save_failure_is_not_saved_again() {
     save_snapshot(&key, &stored, None).await.unwrap();
     assert!(matches!(
         a.send_end(a_on.clone(), signed).await,
-        Err(Error::Persistence { .. })
+        Err(Error::Database { .. })
     ));
     let saved = Wallet::new(a.get_wallet_data(), a.get_keys())
         .await

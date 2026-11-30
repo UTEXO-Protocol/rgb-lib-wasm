@@ -8,14 +8,13 @@ wasm_bindgen_test_configure!(run_in_browser);
 mod utils;
 
 use rgb_lib_wasm::bitcoin::psbt::Psbt;
+use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
+use rgb_lib_wasm::wallet::TransferKind;
 use rgb_lib_wasm::wallet::{
     AssetFilter, DatabaseType, Online, Outpoint, Recipient, SendBeginResult, SinglesigKeys,
     Transfer, TransferScope, Wallet, WalletData,
 };
-use rgb_lib_wasm::{
-    AssetSchema, Assignment, BitcoinNetwork, Encryption, Error, TransferKind, TransferStatus,
-    WitnessVersion, generate_keys,
-};
+use rgb_lib_wasm::{AssetSchema, Assignment, BitcoinNetwork, Encryption, Error, TransferStatus};
 use utils::*;
 
 // the maximum the wallet accepts
@@ -402,14 +401,15 @@ async fn send_end_retry_after_post_failure() {
     )]);
     let (res, signed, txid) = begin(&mut wallet, &online, map, false, false).await;
     let idx = res.batch_transfer_idx.unwrap();
-    assert!(wallet.send_consignment_bytes(&txid, &asset_id).is_none());
+    let transfer_idx = sends(&wallet, &txid)[0].idx;
+    assert_eq!(wallet.get_consignment(transfer_idx), Ok(None));
     fail_posts(":3010", true);
     assert!(matches!(
         end(&mut wallet, &online, &signed).await,
         Err(Error::Proxy { .. })
     ));
     // the failed end keeps the consignment it built
-    let built = wallet.send_consignment_bytes(&txid, &asset_id);
+    let built = wallet.get_consignment(transfer_idx).unwrap();
     assert!(built.is_some());
     let saved = sends(&wallet, &txid);
     assert_eq!(saved.len(), 2);
@@ -423,7 +423,7 @@ async fn send_end_retry_after_post_failure() {
     let (reloaded, online) = saved_wallet(&wallet).await;
     drop(wallet);
     let mut wallet = reloaded;
-    assert_eq!(wallet.send_consignment_bytes(&txid, &asset_id), built);
+    assert_eq!(wallet.get_consignment(transfer_idx), Ok(built));
     fail_posts(":3000", true);
     assert_eq!(
         end(&mut wallet, &online, &signed).await,
@@ -926,7 +926,8 @@ async fn settled_send(encryption: Encryption) {
         pending_send(Some(encryption)).await;
     end(&mut wallet, &online, &signed).await.unwrap();
     let plaintext = wallet
-        .send_consignment_bytes(&txid_of(&signed), &asset_id)
+        .get_consignment(sends(&wallet, &txid_of(&signed))[0].idx)
+        .unwrap()
         .unwrap();
     rpc_hook(
         PROXY_URL,
