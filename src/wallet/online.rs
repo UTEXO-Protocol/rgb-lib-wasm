@@ -6874,6 +6874,13 @@ impl Wallet {
                 )
                 .await;
         }
+        // An asset-bound first invoice already has its contract ID in the
+        // transfer record, but the validated contract may not be in stock yet.
+        let asset_unknown = match self.database.check_asset_exists(asset_id.clone()) {
+            Ok(_) => false,
+            Err(Error::AssetNotFound { .. }) => true,
+            Err(error) => return Err(error),
+        };
 
         let Some(blinding) = Self::proxy_seal_blinding(recipient_seed, &data.sender_pubkey)? else {
             error!(self.logger, "Invalid sender pubkey");
@@ -7302,8 +7309,7 @@ impl Wallet {
                                 .await;
                         };
                         // the proxy can delete the media before the mint settles: verify it now
-                        if asset_transfer.asset_id.is_none()
-                            && self.database.check_asset_exists(asset_id.clone()).is_err()
+                        if asset_unknown
                             && !self
                                 ._contract_media_verified(
                                     &runtime,
@@ -7391,44 +7397,44 @@ impl Wallet {
             .collect();
         let is_mint = received_mint.is_some();
 
-        // add asset info to transfer if missing
-        if asset_transfer.asset_id.is_none() {
-            let exists_check = self.database.check_asset_exists(asset_id.clone());
-            if exists_check.is_err() {
-                // unknown asset
-                debug!(self.logger, "Receiving unknown contract...");
-                let valid_contract = valid_consignment.clone().into_valid_contract();
+        // A first receive must import the validated contract even when the
+        // invoice already specified its ID in the transfer record.
+        if asset_unknown {
+            debug!(self.logger, "Receiving unknown contract...");
+            let valid_contract = valid_consignment.clone().into_valid_contract();
 
-                if !self
-                    ._contract_media_verified(
-                        &runtime,
-                        &valid_contract,
-                        asset_schema,
-                        data,
-                        recipient_seed,
-                    )
-                    .await?
-                {
-                    return self
-                        ._refuse_consignment_async(
-                            data,
-                            transfer,
-                            recipient_seed,
-                            updated_batch_transfer,
-                            mint_known,
-                        )
-                        .await;
-                }
-
-                self.save_new_asset_internal(
-                    &mut runtime,
+            if !self
+                ._contract_media_verified(
+                    &runtime,
+                    &valid_contract,
                     asset_schema,
-                    valid_contract,
-                    Some(valid_consignment.clone()),
-                )?;
-                debug!(self.logger, "Contract registered");
+                    data,
+                    recipient_seed,
+                )
+                .await?
+            {
+                return self
+                    ._refuse_consignment_async(
+                        data,
+                        transfer,
+                        recipient_seed,
+                        updated_batch_transfer,
+                        mint_known,
+                    )
+                    .await;
             }
 
+            self.save_new_asset_internal(
+                &mut runtime,
+                asset_schema,
+                valid_contract,
+                Some(valid_consignment.clone()),
+            )?;
+            debug!(self.logger, "Contract registered");
+        }
+
+        // Assetless invoices learn their asset ID from the consignment.
+        if asset_transfer.asset_id.is_none() {
             let mut updated_asset_transfer: DbAssetTransferActMod = asset_transfer.clone().into();
             updated_asset_transfer.asset_id = ActiveValue::Set(Some(asset_id.clone()));
             self.database
