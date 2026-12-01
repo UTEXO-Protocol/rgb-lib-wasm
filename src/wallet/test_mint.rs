@@ -269,7 +269,26 @@ async fn bfa_mint_settles_and_is_spendable() {
         .unwrap();
     let asset_id = asset.asset_id.clone();
 
-    let receive = mint_rcv(&mut b, &b_online).await;
+    // The first mint uses an asset-bound invoice before the receiver knows the contract.
+    assert!(matches!(
+        b.database.check_asset_exists(asset_id.clone()),
+        Err(Error::AssetNotFound { .. })
+    ));
+    let receive = blind_rcv(
+        &mut b,
+        &b_online,
+        Some(asset_id.clone()),
+        Assignment::Fungible(MINT_AMOUNT),
+        default_rcv_expiration(),
+        vec![transport_endpoint(PROXY_URL)],
+    )
+    .await
+    .unwrap();
+    let invoice = Invoice::new(receive.invoice.clone())
+        .unwrap()
+        .invoice_data();
+    assert_eq!(invoice.asset_id.as_deref(), Some(asset_id.as_str()));
+    assert_eq!(invoice.public_key, Some(receive.public_key.clone()));
     spy_rpc();
     clear_rpc_hooks();
     let before_block = evm_block_number().await + 1000;
