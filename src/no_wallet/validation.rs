@@ -18,6 +18,9 @@ pub struct ValidationOptions {
     /// TXID of a witness to take from the consignment, without a chain check. It can be
     /// unbroadcast, or conflict with a broadcast TX.
     pub offchain_txid: Option<String>,
+    /// ID of the asset the consignment must be for. Another asset fails with
+    /// [`Error::AssetIdMismatch`] before any witness is resolved.
+    pub expected_asset_id: Option<String>,
 }
 
 /// Result of validating a valid RGB consignment, see [`validate_consignment`].
@@ -168,6 +171,15 @@ pub async fn validate_consignment(
         .as_deref()
         .map(|txid| RgbTxid::from_str(txid).map_err(|_| Error::InvalidTxid))
         .transpose()?;
+    let expected_asset_id = options
+        .expected_asset_id
+        .as_deref()
+        .map(|asset_id| {
+            ContractId::from_str(asset_id).map_err(|_| Error::InvalidContractId {
+                contract_id: asset_id.to_string(),
+            })
+        })
+        .transpose()?;
     match UniversalFile::load(consignment_bytes) {
         Ok(UniversalFile::Transfer(c)) => {
             validate_loaded(
@@ -176,6 +188,7 @@ pub async fn validate_consignment(
                 evm_rpc_urls,
                 safe_height,
                 offchain_id,
+                expected_asset_id,
                 options,
             )
             .await
@@ -187,6 +200,7 @@ pub async fn validate_consignment(
                 evm_rpc_urls,
                 safe_height,
                 offchain_id,
+                expected_asset_id,
                 options,
             )
             .await
@@ -201,8 +215,17 @@ async fn validate_loaded<const TRANSFER: bool>(
     evm_rpc_urls: &HashMap<u64, String>,
     safe_height: Option<NonZeroU32>,
     offchain_id: Option<RgbTxid>,
+    expected_asset_id: Option<ContractId>,
     options: &ValidationOptions,
 ) -> Result<ConsignmentValidation, Error> {
+    if let Some(expected) = expected_asset_id
+        && consignment.contract_id() != expected
+    {
+        return Err(Error::AssetIdMismatch {
+            expected: expected.to_string(),
+            actual: consignment.contract_id().to_string(),
+        });
+    }
     if let Some(txid) = offchain_id
         && !consignment
             .bundled_witnesses()
@@ -468,6 +491,16 @@ mod tests {
         min_confirmations: Option<u8>,
         offchain_txid: Option<String>,
     ) -> Result<ConsignmentValidation, Error> {
+        validate_expecting(bytes, indexer, min_confirmations, offchain_txid, None)
+    }
+
+    fn validate_expecting(
+        bytes: &[u8],
+        indexer: &IndexerConfig,
+        min_confirmations: Option<u8>,
+        offchain_txid: Option<String>,
+        expected_asset_id: Option<String>,
+    ) -> Result<ConsignmentValidation, Error> {
         crate::block_on(validate_consignment(
             bytes,
             indexer,
@@ -476,6 +509,7 @@ mod tests {
             &ValidationOptions {
                 bitcoin_network: BitcoinNetwork::Regtest,
                 offchain_txid,
+                expected_asset_id,
             },
         ))
     }
@@ -535,7 +569,36 @@ mod tests {
         let send_bytes = save(send());
         let (terminal, history) = witnesses();
         let all_mined = vec![(terminal, Chain::Mined(110)), (history, Chain::Mined(100))];
-        let (indexer, _) = esplora(all_mined.clone(), vec![], REGTEST);
+        let (indexer, requests) = esplora(all_mined.clone(), vec![], REGTEST);
+
+        // another asset fails before the offchain TXID check and any witness request
+        let expected = mint().contract_id().to_string();
+        let mismatch = Err(Error::AssetIdMismatch {
+            expected: expected.clone(),
+            actual: send().contract_id().to_string(),
+        });
+        // the error gives the canonical ID
+        let bare = expected.trim_start_matches("rgb:").replace('-', "");
+        assert_ne!(bare, expected);
+        assert_eq!(
+            validate_expecting(&send_bytes, &indexer, None, None, Some(bare)),
+            mismatch
+        );
+        let contract = save(send().into_contract());
+        assert_eq!(
+            validate_expecting(
+                &contract,
+                &indexer,
+                None,
+                Some(terminal.to_string()),
+                Some(expected)
+            ),
+            mismatch
+        );
+        assert_eq!(
+            (hits(&requests, terminal), hits(&requests, history)),
+            (0, 0)
+        );
 
         assert_eq!(
             validate(b"not a consignment", &indexer, None, None),
@@ -555,22 +618,41 @@ mod tests {
             validate(&schema, &indexer, None, None),
             Err(Error::InvalidConsignment)
         );
+        // the expected asset ID is parsed after the offchain TXID and before the consignment
         assert_eq!(
-            validate(&send_bytes, &indexer, None, Some(s!("invalid"))),
+            validate_expecting(
+                &send_bytes,
+                &indexer,
+                None,
+                Some(s!("invalid")),
+                Some(s!("invalid"))
+            ),
             Err(Error::InvalidTxid)
+        );
+        assert_eq!(
+            validate_expecting(
+                b"not a consignment",
+                &indexer,
+                None,
+                None,
+                Some(s!("invalid"))
+            ),
+            Err(Error::InvalidContractId {
+                contract_id: s!("invalid")
+            })
         );
         let zeros = "0".repeat(64);
         assert_eq!(
             validate(&send_bytes, &indexer, None, Some(zeros.clone())),
             Err(Error::OffchainTxidNotFound { txid: zeros })
         );
-        let contract = save(send().into_contract());
         assert_eq!(
             validate(&contract, &indexer, None, Some(terminal.to_string())),
             Err(Error::OffchainTxidNotFound {
                 txid: terminal.to_string()
             })
         );
+
         // a contract that carries the bundles
         let transfer = send();
         let mut contract = transfer.clone().into_contract();
@@ -613,8 +695,12 @@ mod tests {
                 warnings: vec![],
             }
         );
-        // a witness above the safe height
-        let valid = validate(&send_bytes, &indexer, Some(6), None).unwrap();
+        // a witness above the safe height, for the expected asset
+        let asset_id = send.contract_id().to_string();
+        let valid =
+            validate_expecting(&send_bytes, &indexer, Some(6), None, Some(asset_id.clone()))
+                .unwrap();
+        assert_eq!(valid.asset_id, asset_id);
         assert_eq!(valid.safe_height, Some(105));
         assert_eq!(
             valid.warnings,
@@ -632,8 +718,10 @@ mod tests {
         );
         // a contract has no witness
         let contract = save(send.clone().into_contract());
-        let valid = validate(&contract, &indexer, Some(1), None).unwrap();
+        let valid =
+            validate_expecting(&contract, &indexer, Some(1), None, Some(asset_id.clone())).unwrap();
         assert!(!valid.is_transfer && valid.witnesses.is_empty() && valid.warnings.is_empty());
+        assert_eq!(valid.asset_id, asset_id);
 
         // a history witness absent from the chain
         let (indexer, _) = esplora(vec![(terminal, Chain::Mined(110))], vec![], REGTEST);
@@ -795,6 +883,7 @@ mod tests {
                 &ValidationOptions {
                     bitcoin_network: BitcoinNetwork::Regtest,
                     offchain_txid: None,
+                    expected_asset_id: None,
                 },
             ))
         };

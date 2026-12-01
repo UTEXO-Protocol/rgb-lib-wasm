@@ -174,6 +174,7 @@ export type RgbLibErrorVariant =
         details: string;
     }
     | { code: "AssetAlreadyKnown"; assetId: string }
+    | { code: "AssetIdMismatch"; expected: string; actual: string }
     | { code: "AssetNotFound"; assetId: string }
     | { code: "BatchTransferNotFound"; idx: number }
     | { code: "CannotEndTransfer"; txid: string }
@@ -701,6 +702,8 @@ export interface ValidationOptions {
     bitcoinNetwork: BitcoinNetwork;
     /** TXID of a witness to take from the consignment. It can be unbroadcast. */
     offchainTxid?: string | null;
+    /** ID of the asset the consignment must be for. */
+    expectedAssetId?: string | null;
 }
 
 export type WitnessValidationStatus =
