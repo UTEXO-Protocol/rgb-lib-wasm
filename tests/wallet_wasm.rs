@@ -619,7 +619,6 @@ async fn config_load_success() {
     };
     let sk = SinglesigKeys::from_keys(&keys, Some(2));
     let wallet = Wallet::new(wd.clone(), sk.clone()).await.unwrap();
-    wallet.flush().await.unwrap();
     let descriptors = wallet.get_descriptors();
     drop(wallet);
 
