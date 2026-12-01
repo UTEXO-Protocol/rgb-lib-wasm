@@ -320,6 +320,7 @@ pub struct WasmWallet {
 impl WasmWallet {
     /// Open the wallet stored under `<dataDir>/<masterFingerprint>`, or create one, from a
     /// WalletData object and a SinglesigKeys object.
+    /// It saves a new wallet, or changed settings, before it returns.
     #[wasm_bindgen(js_name = "create")]
     pub async fn create(
         #[wasm_bindgen(unchecked_param_type = "WalletDataInput")] wallet_data: JsValue,

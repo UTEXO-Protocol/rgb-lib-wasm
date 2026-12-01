@@ -650,19 +650,25 @@ async fn config_restore_updates_saved_settings() {
         1
     );
 
-    let changed = WalletData {
-        max_allocations_per_utxo: 3,
-        supported_schemas: vec![Nia, Ifa],
-        ..wd.clone()
-    };
-    let wallet = Wallet::new(changed, SinglesigKeys::from_keys_no_mnemonic(&keys, None))
+    // `new` saves each mutable setting on its own
+    let mut cur = wd.clone();
+    for step in 0..3 {
+        match step {
+            0 => cur.max_allocations_per_utxo = 3,
+            1 => cur.supported_schemas = vec![Nia, Ifa],
+            _ => cur.allow_reckless_schemas = true,
+        }
+        Wallet::new(
+            cur.clone(),
+            SinglesigKeys::from_keys_no_mnemonic(&keys, None),
+        )
         .await
         .unwrap();
-    wallet.flush().await.unwrap();
-    drop(wallet);
-    let got = load().await.unwrap().get_wallet_data();
-    assert_eq!(got.max_allocations_per_utxo, 3);
-    assert_eq!(got.supported_schemas, vec![Nia, Ifa]);
+        assert_eq!(
+            to_json(&load().await.unwrap().get_wallet_data()),
+            to_json(&cur)
+        );
+    }
 }
 
 #[wasm_bindgen_test]
@@ -710,17 +716,14 @@ async fn config_watch_only_toggle_success() {
 async fn config_load_inexistent_manifest_fail() {
     let keys = generate_keys(Regtest, WitnessVersion::Taproot);
     let wd = config_data("inexistent", Regtest);
-    let wallet = Wallet::new(wd.clone(), SinglesigKeys::from_keys(&keys, None))
+    let err = Wallet::load(&wd.data_dir, &keys.master_fingerprint, None)
         .await
+        .err()
         .unwrap();
-    let load = || Wallet::load(&wd.data_dir, &keys.master_fingerprint, None);
-    let err = load().await.err().unwrap();
     assert!(
         matches!(&err, Error::InexistentWalletManifest { path } if *path == format!("{}/{}", wd.data_dir, keys.master_fingerprint)),
         "{err:?}"
     );
-    wallet.flush().await.unwrap();
-    assert!(load().await.is_ok());
 }
 
 #[wasm_bindgen_test]
@@ -765,7 +768,7 @@ async fn config_load_after_backup_restore_success() {
 }
 
 #[wasm_bindgen_test]
-async fn restore_reports_failed_save() {
+async fn create_and_restore_report_failed_save() {
     let keys = generate_keys(Regtest, WitnessVersion::Taproot);
     let wd = config_data("restore-save", Regtest);
     let sk = SinglesigKeys::from_keys(&keys, None);
@@ -774,6 +777,7 @@ async fn restore_reports_failed_save() {
     w.flush().await.unwrap();
     let dir = format!("{}-restored", wd.data_dir);
     let key = format!("{dir}/{}", keys.master_fingerprint);
+    let fresh = config_data("new-save", Regtest);
 
     run_js(
         "globalThis.__put = IDBObjectStore.prototype.put;
@@ -782,9 +786,13 @@ async fn restore_reports_failed_save() {
         };",
     );
     let res = restore_backup(&bytes, "pw", &dir).await;
+    let new_res = Wallet::new(fresh.clone(), SinglesigKeys::from_keys(&keys, None)).await;
     run_js("IDBObjectStore.prototype.put = globalThis.__put;");
     assert!(matches!(res, Err(Error::Database { .. })), "{res:?}");
     assert_eq!(raw_value(&key).await, None);
+    assert!(matches!(new_res, Err(Error::Database { .. })));
+    let fresh_key = format!("{}/{}", fresh.data_dir, keys.master_fingerprint);
+    assert_eq!(raw_value(&fresh_key).await, None);
 }
 
 #[wasm_bindgen_test]
@@ -797,16 +805,20 @@ async fn restore_over_stored_wallet_refuses() {
     w.get_address().unwrap();
     let bytes = w.backup("pw").unwrap();
     w.flush().await.unwrap();
-    let key = format!("{}/{}", wd.data_dir, keys.master_fingerprint);
 
-    // a key with a wallet, then with a damaged value
+    // a wallet that `new` just created, then the same key with a damaged value
+    let target = config_data("over-new", Regtest);
+    Wallet::new(target.clone(), SinglesigKeys::from_keys(&keys, None))
+        .await
+        .unwrap();
+    let key = format!("{}/{}", target.data_dir, keys.master_fingerprint);
     for damaged in [false, true] {
         if damaged {
             put_raw_value(&key, "not a snapshot").await;
         }
         let before = raw_value(&key).await;
         assert!(before.is_some());
-        let res = restore_backup(&bytes, "pw", &wd.data_dir).await;
+        let res = restore_backup(&bytes, "pw", &target.data_dir).await;
         assert!(
             matches!(&res, Err(Error::WalletDirAlreadyExists { path }) if *path == key),
             "{res:?}"
@@ -817,7 +829,7 @@ async fn restore_over_stored_wallet_refuses() {
     // the allocation limit is checked before the stored value is read
     let wd = WalletData {
         max_allocations_per_utxo: 0,
-        ..wd
+        ..target
     };
     let res = Wallet::new(wd, SinglesigKeys::from_keys(&keys, None)).await;
     assert!(matches!(res, Err(Error::NoMaxAllocationsPerUtxo)));

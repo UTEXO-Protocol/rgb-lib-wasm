@@ -436,14 +436,9 @@ mod backup_store {
         let wallet_1 = Wallet::new(wd.clone(), SinglesigKeys::from_keys(&keys_1, None))
             .await
             .unwrap();
-        wallet_1.flush().await.unwrap();
-        let wallet_2 = Wallet::new(wd.clone(), SinglesigKeys::from_keys(&keys_2, None))
-            .await
-            .unwrap();
+        let key_2 = format!("{}/{}", wd.data_dir, keys_2.master_fingerprint);
         let snapshot = load_snapshot(&wallet_1.idb_key()).await.unwrap().unwrap();
-        save_snapshot(&wallet_2.idb_key(), &snapshot, None)
-            .await
-            .unwrap();
+        save_snapshot(&key_2, &snapshot, None).await.unwrap();
 
         let err = Wallet::load(&wd.data_dir, &keys_2.master_fingerprint, None)
             .await
