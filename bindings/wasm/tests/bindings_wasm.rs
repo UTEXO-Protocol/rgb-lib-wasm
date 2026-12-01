@@ -1626,12 +1626,13 @@ async fn fill_spv_proofs_reads_arguments() {
 #[wasm_bindgen_test]
 async fn validate_consignment_reads_arguments() {
     use rgb_lib_wasm::bdk_wallet::bitcoin::consensus::serialize;
-    use rgb_lib_wasm::{FileContent, RgbTransfer};
+    use rgb_lib_wasm::{ConsignmentExt, FileContent, RgbTransfer};
     const URL: &str = "http://127.0.0.1:8094/regtest/api";
-    let options = |txid: Option<&str>| {
+    let options = |txid: Option<&str>, asset_id: Option<&str>| {
         let txid = txid.map_or("null".to_string(), |t| format!(r#""{t}""#));
+        let asset_id = asset_id.map_or("null".to_string(), |a| format!(r#""{a}""#));
         js(&format!(
-            r#"{{"bitcoinNetwork":"Regtest","offchainTxid":{txid}}}"#
+            r#"{{"bitcoinNetwork":"Regtest","offchainTxid":{txid},"expectedAssetId":{asset_id}}}"#
         ))
     };
     let validate = |urls: JsValue, options: JsValue| {
@@ -1641,7 +1642,7 @@ async fn validate_consignment_reads_arguments() {
     };
     let map = || JsValue::from(js_sys::Map::new());
 
-    let e = validate(js_sys::Object::new().into(), options(None))
+    let e = validate(js_sys::Object::new().into(), options(None, None))
         .await
         .unwrap_err();
     assert_eq!(code(&e), "InvalidArgument");
@@ -1654,23 +1655,41 @@ async fn validate_consignment_reads_arguments() {
         config(URL),
         map(),
         JsValue::from(256),
-        options(None),
+        options(None, None),
         None,
     )
     .await
     .unwrap_err();
     assert_eq!(code(&e), "InvalidArgument");
     let zeros = "0".repeat(64);
-    let e = validate(map(), options(Some(&zeros))).await.unwrap_err();
+    let e = validate(map(), options(Some(&zeros), None))
+        .await
+        .unwrap_err();
     assert_eq!(code(&e), "OffchainTxidNotFound");
     assert_eq!(prop(&e, "txid"), JsValue::from_str(&zeros));
+    // the expected asset ID
+    let consignment = RgbTransfer::load(&send_without_proofs()[..]).unwrap();
+    let mint = RgbTransfer::load(
+        &include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/inspection/mint.rgbc"
+        ))[..],
+    )
+    .unwrap();
+    let expected = mint.contract_id().to_string();
+    let actual = consignment.contract_id().to_string();
+    let e = validate(map(), options(Some(&zeros), Some(&expected)))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), "AssetIdMismatch");
+    assert_eq!(prop(&e, "expected"), JsValue::from_str(&expected));
+    assert_eq!(prop(&e, "actual"), JsValue::from_str(&actual));
     // the fixture witnesses are unknown to the indexer
-    let e = validate(map(), options(None)).await.unwrap_err();
+    let e = validate(map(), options(None, None)).await.unwrap_err();
     assert_eq!(code(&e), "ConsignmentValidationFailed");
 
     // an indexer that has every witness mined
     let raw = js_sys::Object::new();
-    let consignment = RgbTransfer::load(&send_without_proofs()[..]).unwrap();
     for bw in consignment.bundles.iter() {
         let tx = js_sys::Uint8Array::from(&serialize(&bw.tx)[..]);
         js_sys::Reflect::set(&raw, &bw.witness_id().to_string().into(), &tx).unwrap();
@@ -1691,7 +1710,7 @@ async fn validate_consignment_reads_arguments() {
         };"#,
     )
     .unwrap();
-    let valid = validate(map(), options(None)).await;
+    let valid = validate(map(), options(None, None)).await;
     js_sys::eval("globalThis.fetch = globalThis.__origFetch;").unwrap();
     let valid = valid.unwrap();
     assert_eq!(prop(&valid, "isTransfer"), JsValue::TRUE);

@@ -199,6 +199,7 @@ async fn ifa_burn_with_and_without_reason_settles() {
         &ValidationOptions {
             bitcoin_network: BitcoinNetwork::Regtest,
             offchain_txid: Some(res.txid.clone()),
+            expected_asset_id: None,
         },
     )
     .await

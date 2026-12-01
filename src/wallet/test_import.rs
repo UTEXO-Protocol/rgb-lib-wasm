@@ -319,6 +319,7 @@ async fn import_contract_reject_list() {
         let options = ValidationOptions {
             bitcoin_network: BitcoinNetwork::Regtest,
             offchain_txid: None,
+            expected_asset_id: None,
         };
         let bytes = &bytes;
         async move {

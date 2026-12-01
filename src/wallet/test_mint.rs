@@ -473,6 +473,7 @@ async fn bfa_mint_settles_and_is_spendable() {
     let options = ValidationOptions {
         bitcoin_network: BitcoinNetwork::Regtest,
         offchain_txid: Some(txid.clone()),
+        expected_asset_id: None,
     };
     for lock in [false, true] {
         if lock {
@@ -588,6 +589,7 @@ async fn bfa_mint_settles_and_is_spendable() {
     // the mint claim is confirmed through the EVM RPC and the mined mint through Esplora
     let options = ValidationOptions {
         offchain_txid: None,
+        expected_asset_id: None,
         ..options
     };
     let validated = validate_consignment(&bytes, &esplora_config(), &evm_urls, None, &options)
@@ -888,6 +890,7 @@ async fn bfa_mint_history_refused_by_reject_list() {
         &ValidationOptions {
             bitcoin_network: BitcoinNetwork::Regtest,
             offchain_txid: None,
+            expected_asset_id: None,
         },
     )
     .await;
