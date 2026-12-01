@@ -275,7 +275,6 @@ async fn validate_loaded<const TRANSFER: bool>(
             .bundled_witnesses()
             .map(|bw| (bw.witness_id(), bw.spv_proof.clone())),
         offchain_id,
-        async |id| witness_status(indexer, id).await,
     )
     .await?;
     pending
@@ -320,32 +319,6 @@ async fn validate_loaded<const TRANSFER: bool>(
     })
 }
 
-/// The status of a witness, as rgb-ops' esplora resolver reports it.
-async fn witness_status(
-    indexer: &Indexer,
-    id: RgbTxid,
-) -> Result<Result<WitnessStatus, WitnessResolverError>, Error> {
-    let (tx, height, time) = match indexer.get_tx_with_status(&id).await {
-        Ok(Some(found)) => found,
-        Ok(None) => return Ok(Ok(WitnessStatus::Unresolved)),
-        Err(Error::Aborted) => return Err(Error::Aborted),
-        Err(e) => {
-            return Ok(Err(WitnessResolverError::ResolverIssue(
-                Some(id),
-                e.to_string(),
-            )));
-        }
-    };
-    let ord = match height.zip(time) {
-        None => WitnessOrd::Tentative,
-        Some((h, t)) => match NonZeroU32::new(h).and_then(|h| WitnessPos::bitcoin(h, t as i64)) {
-            Some(pos) => WitnessOrd::Mined(pos),
-            None => return Ok(Err(WitnessResolverError::InvalidResolverData)),
-        },
-    };
-    Ok(Ok(WitnessStatus::Resolved(tx, ord)))
-}
-
 /// Fetch the reject list at `source`. Check that an EVM endpoint is on the list's chain.
 async fn fetch_reject_list(
     source: &RejectListSource,
@@ -374,7 +347,7 @@ async fn fetch_reject_list(
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::wallet::online::fake_esplora;
     use bdk_wallet::bitcoin::{CompactTarget, block::Version, consensus::serialize};
@@ -382,20 +355,21 @@ mod tests {
 
     const SEND_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/inspection/send.rgbc");
     const MINT_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/inspection/mint.rgbc");
-    const REGTEST: &[u8] = b"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206";
+    pub(crate) const REGTEST: &[u8] =
+        b"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206";
     const MAINNET: &[u8] = b"000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f";
     const TIME: u32 = 1_700_000_000;
 
     #[derive(Clone, Copy)]
-    enum Chain {
+    pub(crate) enum Chain {
         Mined(u32),
         Fails,
     }
 
-    type Hits = Arc<Mutex<HashMap<String, usize>>>;
+    pub(crate) type Hits = Arc<Mutex<HashMap<String, usize>>>;
 
     /// The send fixture without SPV proofs.
-    fn send() -> RgbTransfer {
+    pub(crate) fn send() -> RgbTransfer {
         without_proofs(SEND_FIXTURE)
     }
 
@@ -413,7 +387,7 @@ mod tests {
     }
 
     /// A fake esplora at tip 110. It serves the given witnesses and headers, and counts requests.
-    fn esplora(
+    pub(crate) fn esplora(
         txs: Vec<(RgbTxid, Chain)>,
         headers: Vec<(u32, Option<BlockHeader>)>,
         genesis: &'static [u8],
@@ -463,7 +437,7 @@ mod tests {
         (IndexerConfig::Esplora { url }, hits)
     }
 
-    fn hits(hits: &Hits, id: RgbTxid) -> usize {
+    pub(crate) fn hits(hits: &Hits, id: RgbTxid) -> usize {
         let hits = hits.lock().unwrap();
         hits.iter()
             .filter(|(p, _)| p.contains(&id.to_string()))
@@ -472,7 +446,7 @@ mod tests {
     }
 
     /// The witness of the terminal operations and the history witness of `send.rgbc`.
-    fn witnesses() -> (RgbTxid, RgbTxid) {
+    pub(crate) fn witnesses() -> (RgbTxid, RgbTxid) {
         let transfer = send();
         let terminal_ops = transfer.terminal_ops();
         let (terminal, history): (Vec<_>, Vec<_>) = transfer.bundles.iter().partition(|wb| {
@@ -520,7 +494,7 @@ mod tests {
         bytes
     }
 
-    fn with_proof(height: u32, txid: RgbTxid) -> (Vec<u8>, BlockHeader) {
+    pub(crate) fn with_proof(height: u32, txid: RgbTxid) -> (Vec<u8>, BlockHeader) {
         let mut transfer = send();
         transfer.modify_bundle(txid, |wb| {
             wb.spv_proof = Some(SpvProof {

@@ -27,6 +27,7 @@ pub struct WitnessWithoutProof {
 /// Fill in the SPV proofs the witnesses of a transfer consignment miss, from an esplora indexer.
 ///
 /// Only witnesses without a proof are looked up. Existing proofs are kept.
+/// A failed proof request leaves its witness in without_proof.
 /// Returns the report and, only if a proof was set, the new consignment bytes.
 pub async fn fill_spv_proofs(
     consignment_bytes: &[u8],
@@ -59,12 +60,11 @@ pub async fn fill_spv_proofs(
     };
     for witness_id in missing {
         let txid = Txid::from_str(&witness_id.to_string()).map_err(|_| Error::InvalidTxid)?;
-        match indexer.get_merkle_proof(&txid).await? {
-            None => fill.without_proof.push(WitnessWithoutProof {
-                txid: witness_id.to_string(),
-                details: s!("TX is unknown or not mined"),
-            }),
-            Some(merkle_proof) => {
+        let details = match indexer.get_merkle_proof(&txid).await {
+            Ok(None) => s!("TX is unknown or not mined"),
+            Err(IndexerError::EsploraAsync(details)) => details,
+            Err(IndexerError::Aborted) => return Err(Error::Aborted),
+            Ok(Some(merkle_proof)) => {
                 let proof = spv_proof_from_esplora(merkle_proof).ok_or_else(|| Error::Indexer {
                     details: WitnessResolverError::InvalidResolverData.to_string(),
                 })?;
@@ -74,8 +74,13 @@ pub async fn fill_spv_proofs(
                     }
                 });
                 fill.rewritten = true;
+                continue;
             }
-        }
+        };
+        fill.without_proof.push(WitnessWithoutProof {
+            txid: witness_id.to_string(),
+            details,
+        });
     }
     // the lookup order is the internal byte order, so sort by TXID string
     fill.without_proof.sort_by(|a, b| a.txid.cmp(&b.txid));
@@ -250,10 +255,6 @@ mod tests {
                 details: WitnessResolverError::InvalidResolverData.to_string()
             })
         );
-
-        // a client error fails the call
-        let (url, _) = esplora(|_| ("400 Bad Request", vec![]));
-        assert!(matches!(fill(&bytes, &url), Err(Error::Indexer { .. })));
     }
 
     #[test]
@@ -312,23 +313,32 @@ mod tests {
         );
         assert_eq!(lookups.load(Ordering::SeqCst), 2);
 
-        // a mixed fill sets one proof and reports the other witness
-        let proven = id1.to_string();
-        let (url, _) = esplora(move |path| {
-            if path.contains(&proven) {
-                merkle_ok()
-            } else {
-                not_found()
-            }
-        });
-        let (report, filled) = fill(&bytes, &url).unwrap();
-        assert_eq!(
-            report,
-            SpvProofFill {
-                without_proof: vec![unmined(id2.to_string())],
-                rewritten: true,
-            }
-        );
-        assert_eq!(proofs(&filled.unwrap()), vec![Some(p_new()), None]);
+        // a failed proof request leaves its witness without a proof and the other one is filled
+        for (failing, expected) in [
+            (id1, vec![None, Some(p_new())]),
+            (id2, vec![Some(p_new()), None]),
+        ] {
+            let txid = failing.to_string();
+            let (url, lookups) = esplora(move |path| {
+                if path.contains(&txid) {
+                    ("400 Bad Request", vec![])
+                } else {
+                    merkle_ok()
+                }
+            });
+            let (report, filled) = fill(&bytes, &url).unwrap();
+            assert_eq!(
+                report,
+                SpvProofFill {
+                    without_proof: vec![WitnessWithoutProof {
+                        txid: failing.to_string(),
+                        details: s!(r#"HttpResponse { status: 400, message: "" }"#),
+                    }],
+                    rewritten: true,
+                }
+            );
+            assert_eq!(proofs(&filled.unwrap()), expected);
+            assert_eq!(lookups.load(Ordering::SeqCst), 2);
+        }
     }
 }
