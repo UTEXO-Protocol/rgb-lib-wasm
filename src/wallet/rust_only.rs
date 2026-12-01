@@ -286,7 +286,7 @@ impl Wallet {
         Ok(transfers)
     }
 
-    /// Consume an RGB fascia and durably flush the updated stock.
+    /// Consume an RGB fascia and save the stock. A failed save puts the stock back.
     ///
     /// <div class="warning">This method is meant for special usage and is normally not needed, use
     /// it only if you know what you're doing</div>
@@ -296,13 +296,17 @@ impl Wallet {
         witness_ord: Option<WitnessOrd>,
     ) -> Result<(), Error> {
         info!(self.logger, "Consuming fascia...");
+        let cp = self.shared_checkpoint("consume_fascia");
         self.rgb_runtime()?.consume_fascia(fascia, witness_ord)?;
-        self.flush().await?;
+        self.flush()
+            .await
+            .inspect_err(|_| self.rollback_shared(cp))?;
         info!(self.logger, "Consume fascia completed");
         Ok(())
     }
 
     /// Manually set the [`WitnessOrd`] of a witness TX.
+    /// A failed save puts the stock back.
     ///
     /// <div class="warning">This method is meant for special usage and is normally not needed, use
     /// it only if you know what you're doing</div>
@@ -311,9 +315,10 @@ impl Wallet {
         witness_id: RgbTxid,
         witness_ord: WitnessOrd,
     ) -> Result<(), Error> {
+        let cp = self.shared_checkpoint("upsert_witness");
         self.rgb_runtime()?
             .upsert_witness(witness_id, witness_ord)?;
-        self.flush().await
+        self.flush().await.inspect_err(|_| self.rollback_shared(cp))
     }
 
     /// Return whether the RGB asset with the provided ID is known to the wallet.

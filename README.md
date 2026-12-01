@@ -169,8 +169,9 @@ is queued again. Await `flush()` to know that the state is stored.
 `backup` returns its bytes also when a save failed. `lastSaveError()` returns
 the error of the last failed save, until a save commits.
 
-Lightning-specific `consume_fascia` and `color_psbt_and_consume` operations
-await this durable commit before returning success.
+`color_psbt_and_consume`, `consume_fascia` and `upsert_witness` await their
+save. When it fails, they return the `Database` error and put the RGB stock back
+as it was before the call.
 
 ### Going online
 

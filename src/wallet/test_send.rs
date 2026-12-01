@@ -320,7 +320,7 @@ async fn color_psbt_strips_rgb_data() {
     // consume_fascia saves the stock before it returns
     let id = fascia.witness_id().to_string();
     let before = state(&a)["stock"].clone();
-    a.consume_fascia(fascia.clone(), Some(WitnessOrd::Tentative))
+    a.consume_fascia(fascia, Some(WitnessOrd::Tentative))
         .await
         .unwrap();
     let b = Wallet::new(a.get_wallet_data(), a.get_keys())
@@ -329,11 +329,6 @@ async fn color_psbt_strips_rgb_data() {
     assert_eq!(state(&b)["stock"], state(&a)["stock"]);
     assert_ne!(state(&a)["stock"], before);
     assert_eq!(witness_ord(&b, &id), Some(WitnessOrd::Tentative));
-
-    // b saves, so IndexedDB refuses the writes of `a` and consume_fascia returns the failed save
-    b.flush().await.unwrap();
-    let res = a.consume_fascia(fascia, Some(WitnessOrd::Tentative)).await;
-    assert!(matches!(res, Err(Error::Database { .. })), "{res:?}");
 }
 
 // a call dropped in its save keeps the consumed fascia, and the next save stores it
@@ -365,37 +360,48 @@ async fn dropped_color_psbt_and_consume_keeps_the_saved_stock() {
 
 // a failed save puts the stock back, so a later save cannot store the failed call
 #[wasm_bindgen_test]
-async fn color_psbt_and_consume_restores_the_stock_when_its_save_fails() {
+async fn stock_calls_restore_the_stock_when_their_save_fails() {
     let _reset = ResetMocks;
     let (mut a, _a_on) = nia_wallet(1).await;
     let asset_id = issue(&a, vec![AMOUNT]);
     let mut psbt = psbt_to_color(&mut a, false).await;
+    let (fascia, _) = a
+        .color_psbt(&mut psbt.clone(), coloring_info(&asset_id, AMOUNT))
+        .unwrap();
+    let witness = fascia.witness_id();
     a.flush().await.unwrap();
-    let key = a.idb_key();
-    let mut own = load_snapshot(&key).await.unwrap().unwrap();
     let before = state(&a);
     let allocations_before = allocations(&mut a).await;
-    // another wallet saves, so IndexedDB refuses the writes of `a`
-    Wallet::new(a.get_wallet_data(), a.get_keys())
-        .await
-        .unwrap()
-        .flush()
-        .await
-        .unwrap();
-    assert!(matches!(a.flush().await, Err(Error::Database { .. })));
 
+    // IndexedDB refuses every put, so each save fails
+    js_sys::eval(
+        "globalThis.__put = IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put = function () {
+            throw new DOMException('put rejected', 'UnknownError');
+        };",
+    )
+    .unwrap();
+    let mut results = vec![];
     let res = a
         .color_psbt_and_consume(&mut psbt, coloring_info(&asset_id, AMOUNT))
-        .await;
-    assert!(matches!(res, Err(Error::Database { .. })));
-    assert_eq!(state(&a), before);
-
-    // put back a snapshot of `a`, so its next save commits
-    let stored = load_snapshot(&key).await.unwrap().unwrap();
-    own.sequence = stored.sequence + 1;
-    save_snapshot(&key, &own, Some((stored.writer, stored.sequence)))
         .await
-        .unwrap();
+        .map(|_| ());
+    results.push((res, state(&a)));
+    let res = a.consume_fascia(fascia, None).await;
+    results.push((res, state(&a)));
+    let res = a.upsert_witness(witness, WitnessOrd::Tentative).await;
+    results.push((res, state(&a)));
+    js_sys::eval("IDBObjectStore.prototype.put = globalThis.__put;").unwrap();
+
+    for (i, (res, after)) in results.into_iter().enumerate() {
+        assert!(
+            matches!(&res, Err(Error::Database { details })
+                if details.starts_with("IndexedDB put error") && details.contains("put rejected")),
+            "call {i}: {res:?}"
+        );
+        assert_eq!(after, before, "call {i}");
+    }
+
     a.flush().await.unwrap();
     let mut a2 = Wallet::new(a.get_wallet_data(), a.get_keys())
         .await
