@@ -62,6 +62,14 @@ fn from_js<T: serde::de::DeserializeOwned>(value: JsValue, what: &str) -> Result
     serde_wasm_bindgen::from_value(value).map_err(|e| arg_err(format!("Invalid {what}: {e}")))
 }
 
+/// Read the batch index. `None` selects every batch, so only `null` and `undefined` give it.
+fn batch_idx_from_js(value: JsValue) -> Result<Option<i32>, JsValue> {
+    if value.is_null() || value.is_undefined() {
+        return Ok(None);
+    }
+    from_js(value, "batchTransferIdx").map(Some)
+}
+
 /// Convert an exported contract to `{ contract: Uint8Array, media: Uint8Array[] }`.
 pub fn exported_contract_to_js(
     exported: &rgb_lib_wasm::wallet::ExportedContract,
@@ -400,9 +408,10 @@ impl WasmWallet {
         &self,
         ticker: &str,
         name: &str,
-        precision: u8,
+        #[wasm_bindgen(unchecked_param_type = "number")] precision: JsValue,
         #[wasm_bindgen(unchecked_param_type = "(bigint | number)[]")] amounts_js: JsValue,
     ) -> Result<JsValue, JsValue> {
+        let precision: u8 = from_js(precision, "precision")?;
         let amounts: Vec<u64> = from_js(amounts_js, "amounts array")?;
         let asset = self
             .inner
@@ -424,7 +433,7 @@ impl WasmWallet {
         &self,
         ticker: &str,
         name: &str,
-        precision: u8,
+        #[wasm_bindgen(unchecked_param_type = "number")] precision: JsValue,
         #[wasm_bindgen(unchecked_param_type = "(bigint | number)[]")] amounts_js: JsValue,
         #[wasm_bindgen(unchecked_param_type = "(bigint | number)[]")] inflation_amounts_js: JsValue,
         reject_list_url: Option<String>,
@@ -432,6 +441,7 @@ impl WasmWallet {
         linked_from_contract: Option<String>,
         skip_contract_checks: bool,
     ) -> Result<JsValue, JsValue> {
+        let precision: u8 = from_js(precision, "precision")?;
         let amounts: Vec<u64> = from_js(amounts_js, "amounts array")?;
         let inflation_amounts: Vec<u64> = from_js(inflation_amounts_js, "inflation_amounts array")?;
         let asset = self
@@ -464,8 +474,8 @@ impl WasmWallet {
         &self,
         ticker: &str,
         name: &str,
-        precision: u8,
-        mint_rights: u8,
+        #[wasm_bindgen(unchecked_param_type = "number")] precision: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] mint_rights: JsValue,
         #[wasm_bindgen(unchecked_param_type = "bigint | number")] chain_id: JsValue,
         contract_address: &str,
         reject_list_address: Option<String>,
@@ -473,6 +483,8 @@ impl WasmWallet {
         linked_from_contract: Option<String>,
         skip_contract_checks: bool,
     ) -> Result<JsValue, JsValue> {
+        let precision: u8 = from_js(precision, "precision")?;
+        let mint_rights: u8 = from_js(mint_rights, "mintRights")?;
         let chain_id: u64 = from_js(chain_id, "chain ID")?;
         let asset = self
             .inner
@@ -688,8 +700,9 @@ impl WasmWallet {
         fascia: &[u8],
         #[wasm_bindgen(unchecked_param_type = "bigint | number | null")] entropy: JsValue,
         #[wasm_bindgen(unchecked_param_type = "bigint | number")] max_fascia_size: JsValue,
-        max_bundles: u32,
+        #[wasm_bindgen(unchecked_param_type = "number")] max_bundles: JsValue,
     ) -> Result<JsValue, JsValue> {
+        let max_bundles: u32 = from_js(max_bundles, "maxBundles")?;
         let entropy: Option<u64> = from_js(entropy, "entropy")?;
         let max_fascia_size: u64 = from_js(max_fascia_size, "max fascia size")?;
         to_js(
@@ -726,11 +739,15 @@ impl WasmWallet {
         #[wasm_bindgen(unchecked_param_type = "AssignmentInput")] assignment_js: JsValue,
         #[wasm_bindgen(unchecked_param_type = "bigint | number")] expiration_timestamp_js: JsValue,
         #[wasm_bindgen(unchecked_param_type = "string[]")] transport_endpoints_js: JsValue,
-        min_confirmations: u8,
-        encryption: Option<String>,
-        quota: Option<u32>,
-        signal: Option<JsAbortSignal>,
+        #[wasm_bindgen(unchecked_param_type = "number")] min_confirmations: JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "string | null")] encryption: Option<String>,
+        #[wasm_bindgen(unchecked_optional_param_type = "number | null")] quota: JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "AbortSignal | null")] signal: Option<
+            JsAbortSignal,
+        >,
     ) -> Result<JsValue, JsValue> {
+        let min_confirmations: u8 = from_js(min_confirmations, "minConfirmations")?;
+        let quota: Option<u32> = from_js(quota, "quota")?;
         let online = from_js::<Option<Online>>(online_js, "Online object")?;
         let expiration_timestamp: u64 = from_js(expiration_timestamp_js, "expiration timestamp")?;
         let assignment: rgb_lib_wasm::Assignment = from_js(assignment_js, "assignment")?;
@@ -772,12 +789,16 @@ impl WasmWallet {
         #[wasm_bindgen(unchecked_param_type = "AssignmentInput")] assignment_js: JsValue,
         #[wasm_bindgen(unchecked_param_type = "bigint | number")] expiration_timestamp_js: JsValue,
         #[wasm_bindgen(unchecked_param_type = "string[]")] transport_endpoints_js: JsValue,
-        min_confirmations: u8,
-        encryption: Option<String>,
-        quota: Option<u32>,
-        address: Option<String>,
-        signal: Option<JsAbortSignal>,
+        #[wasm_bindgen(unchecked_param_type = "number")] min_confirmations: JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "string | null")] encryption: Option<String>,
+        #[wasm_bindgen(unchecked_optional_param_type = "number | null")] quota: JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "string | null")] address: Option<String>,
+        #[wasm_bindgen(unchecked_optional_param_type = "AbortSignal | null")] signal: Option<
+            JsAbortSignal,
+        >,
     ) -> Result<JsValue, JsValue> {
+        let min_confirmations: u8 = from_js(min_confirmations, "minConfirmations")?;
+        let quota: Option<u32> = from_js(quota, "quota")?;
         let online = from_js::<Option<Online>>(online_js, "Online object")?;
         let expiration_timestamp: u64 = from_js(expiration_timestamp_js, "expiration timestamp")?;
         let assignment: rgb_lib_wasm::Assignment = from_js(assignment_js, "assignment")?;
@@ -814,9 +835,11 @@ impl WasmWallet {
     #[wasm_bindgen(js_name = "deleteTransfers")]
     pub fn delete_transfers(
         &self,
-        batch_transfer_idx: Option<i32>,
+        #[wasm_bindgen(unchecked_param_type = "number | null | undefined")]
+        batch_transfer_idx: JsValue,
         no_asset_only: bool,
     ) -> Result<bool, JsValue> {
+        let batch_transfer_idx = batch_idx_from_js(batch_transfer_idx)?;
         self.inner
             .borrow()
             .delete_transfers(batch_transfer_idx, no_asset_only)
@@ -880,12 +903,14 @@ impl WasmWallet {
         #[wasm_bindgen(unchecked_param_type = "Online")] online_js: JsValue,
         up_to: bool,
         exact: bool,
-        num: Option<u8>,
-        size: Option<u32>,
+        #[wasm_bindgen(unchecked_param_type = "number | null | undefined")] num: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number | null | undefined")] size: JsValue,
         #[wasm_bindgen(unchecked_param_type = "bigint | number")] fee_rate: JsValue,
         skip_sync: bool,
         signal: Option<JsAbortSignal>,
     ) -> Result<u8, JsValue> {
+        let num: Option<u8> = from_js(num, "num")?;
+        let size: Option<u32> = from_js(size, "size")?;
         let fee_rate: u64 = from_js(fee_rate, "fee rate")?;
         let online: Online = from_js(online_js, "Online object")?;
         let mut wallet = self.inner.borrow_mut();
@@ -908,13 +933,15 @@ impl WasmWallet {
         #[wasm_bindgen(unchecked_param_type = "Online")] online_js: JsValue,
         up_to: bool,
         exact: bool,
-        num: Option<u8>,
-        size: Option<u32>,
+        #[wasm_bindgen(unchecked_param_type = "number | null | undefined")] num: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number | null | undefined")] size: JsValue,
         #[wasm_bindgen(unchecked_param_type = "bigint | number")] fee_rate: JsValue,
         skip_sync: bool,
         dry_run: bool,
         signal: Option<JsAbortSignal>,
     ) -> Result<String, JsValue> {
+        let num: Option<u8> = from_js(num, "num")?;
+        let size: Option<u32> = from_js(size, "size")?;
         let fee_rate: u64 = from_js(fee_rate, "fee rate")?;
         let online: Online = from_js(online_js, "Online object")?;
         let abort = JsAbort::new(signal)?;
@@ -958,11 +985,12 @@ impl WasmWallet {
         #[wasm_bindgen(unchecked_param_type = "Record<string, RecipientInput[]>")] recipient_map_js: JsValue,
         donation: bool,
         #[wasm_bindgen(unchecked_param_type = "bigint | number")] fee_rate: JsValue,
-        min_confirmations: u8,
+        #[wasm_bindgen(unchecked_param_type = "number")] min_confirmations: JsValue,
         #[wasm_bindgen(unchecked_param_type = "bigint | number")] expiration_timestamp_js: JsValue,
         sender_transport_endpoint: Option<String>,
         signal: Option<JsAbortSignal>,
     ) -> Result<JsValue, JsValue> {
+        let min_confirmations: u8 = from_js(min_confirmations, "minConfirmations")?;
         let fee_rate: u64 = from_js(fee_rate, "fee rate")?;
         let expiration_timestamp: u64 = from_js(expiration_timestamp_js, "expiration timestamp")?;
         let online: Online = from_js(online_js, "Online object")?;
@@ -1001,13 +1029,15 @@ impl WasmWallet {
         #[wasm_bindgen(unchecked_param_type = "Record<string, RecipientInput[]>")] recipient_map_js: JsValue,
         donation: bool,
         #[wasm_bindgen(unchecked_param_type = "bigint | number")] fee_rate: JsValue,
-        min_confirmations: u8,
+        #[wasm_bindgen(unchecked_param_type = "number")] min_confirmations: JsValue,
         #[wasm_bindgen(unchecked_param_type = "bigint | number")] expiration_timestamp_js: JsValue,
         sender_transport_endpoint: Option<String>,
-        lock_time: Option<u32>,
+        #[wasm_bindgen(unchecked_param_type = "number | null | undefined")] lock_time: JsValue,
         dry_run: bool,
         signal: Option<JsAbortSignal>,
     ) -> Result<JsValue, JsValue> {
+        let min_confirmations: u8 = from_js(min_confirmations, "minConfirmations")?;
+        let lock_time: Option<u32> = from_js(lock_time, "lockTime")?;
         let fee_rate: u64 = from_js(fee_rate, "fee rate")?;
         let expiration_timestamp: u64 = from_js(expiration_timestamp_js, "expiration timestamp")?;
         let online: Online = from_js(online_js, "Online object")?;
@@ -1165,11 +1195,13 @@ impl WasmWallet {
     pub async fn fail_transfers(
         &self,
         #[wasm_bindgen(unchecked_param_type = "Online")] online_js: JsValue,
-        batch_transfer_idx: Option<i32>,
+        #[wasm_bindgen(unchecked_param_type = "number | null | undefined")]
+        batch_transfer_idx: JsValue,
         no_asset_only: bool,
         skip_sync: bool,
         signal: Option<JsAbortSignal>,
     ) -> Result<bool, JsValue> {
+        let batch_transfer_idx = batch_idx_from_js(batch_transfer_idx)?;
         let online: Online = from_js(online_js, "Online object")?;
         let mut wallet = self.inner.borrow_mut();
         abortable(
@@ -1184,9 +1216,10 @@ impl WasmWallet {
     pub async fn get_fee_estimation(
         &self,
         #[wasm_bindgen(unchecked_param_type = "Online")] online_js: JsValue,
-        blocks: u16,
+        #[wasm_bindgen(unchecked_param_type = "number")] blocks: JsValue,
         signal: Option<JsAbortSignal>,
     ) -> Result<f64, JsValue> {
+        let blocks: u16 = from_js(blocks, "blocks")?;
         let online: Online = from_js(online_js, "Online object")?;
         let wallet = self.inner.borrow();
         abortable(signal, wallet.get_fee_estimation(online, blocks)).await
@@ -1263,9 +1296,10 @@ impl WasmWallet {
         asset_id: &str,
         #[wasm_bindgen(unchecked_param_type = "(bigint | number)[]")] inflation_amounts_js: JsValue,
         #[wasm_bindgen(unchecked_param_type = "bigint | number")] fee_rate: JsValue,
-        min_confirmations: u8,
+        #[wasm_bindgen(unchecked_param_type = "number")] min_confirmations: JsValue,
         signal: Option<JsAbortSignal>,
     ) -> Result<JsValue, JsValue> {
+        let min_confirmations: u8 = from_js(min_confirmations, "minConfirmations")?;
         let fee_rate: u64 = from_js(fee_rate, "fee rate")?;
         let online: Online = from_js(online_js, "Online object")?;
         let inflation_amounts: Vec<u64> = from_js(inflation_amounts_js, "inflation_amounts array")?;
@@ -1297,10 +1331,11 @@ impl WasmWallet {
         asset_id: &str,
         #[wasm_bindgen(unchecked_param_type = "(bigint | number)[]")] inflation_amounts_js: JsValue,
         #[wasm_bindgen(unchecked_param_type = "bigint | number")] fee_rate: JsValue,
-        min_confirmations: u8,
+        #[wasm_bindgen(unchecked_param_type = "number")] min_confirmations: JsValue,
         dry_run: bool,
         signal: Option<JsAbortSignal>,
     ) -> Result<JsValue, JsValue> {
+        let min_confirmations: u8 = from_js(min_confirmations, "minConfirmations")?;
         let fee_rate: u64 = from_js(fee_rate, "fee rate")?;
         let online: Online = from_js(online_js, "Online object")?;
         let inflation_amounts: Vec<u64> = from_js(inflation_amounts_js, "inflation_amounts array")?;
@@ -1352,9 +1387,10 @@ impl WasmWallet {
         #[wasm_bindgen(unchecked_param_type = "bigint | number")] amount: JsValue,
         burn_reason: Option<String>,
         #[wasm_bindgen(unchecked_param_type = "bigint | number")] fee_rate: JsValue,
-        min_confirmations: u8,
+        #[wasm_bindgen(unchecked_param_type = "number")] min_confirmations: JsValue,
         signal: Option<JsAbortSignal>,
     ) -> Result<JsValue, JsValue> {
+        let min_confirmations: u8 = from_js(min_confirmations, "minConfirmations")?;
         let amount: u64 = from_js(amount, "amount")?;
         let fee_rate: u64 = from_js(fee_rate, "fee rate")?;
         let online: Online = from_js(online_js, "Online object")?;
@@ -1384,10 +1420,11 @@ impl WasmWallet {
         #[wasm_bindgen(unchecked_param_type = "bigint | number")] amount: JsValue,
         burn_reason: Option<String>,
         #[wasm_bindgen(unchecked_param_type = "bigint | number")] fee_rate: JsValue,
-        min_confirmations: u8,
+        #[wasm_bindgen(unchecked_param_type = "number")] min_confirmations: JsValue,
         dry_run: bool,
         signal: Option<JsAbortSignal>,
     ) -> Result<JsValue, JsValue> {
+        let min_confirmations: u8 = from_js(min_confirmations, "minConfirmations")?;
         let amount: u64 = from_js(amount, "amount")?;
         let fee_rate: u64 = from_js(fee_rate, "fee rate")?;
         let online: Online = from_js(online_js, "Online object")?;
@@ -1432,7 +1469,11 @@ impl WasmWallet {
         js_name = "getConsignment",
         unchecked_return_type = "Uint8Array | null"
     )]
-    pub fn get_consignment(&self, transfer_idx: i32) -> Result<JsValue, JsValue> {
+    pub fn get_consignment(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] transfer_idx: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let transfer_idx: i32 = from_js(transfer_idx, "transferIdx")?;
         let bytes = self
             .inner
             .borrow()
@@ -1451,10 +1492,11 @@ impl WasmWallet {
         asset_id: &str,
         linked_to_contract: &str,
         #[wasm_bindgen(unchecked_param_type = "bigint | number")] fee_rate: JsValue,
-        min_confirmations: u8,
+        #[wasm_bindgen(unchecked_param_type = "number")] min_confirmations: JsValue,
         skip_contract_checks: bool,
         signal: Option<JsAbortSignal>,
     ) -> Result<JsValue, JsValue> {
+        let min_confirmations: u8 = from_js(min_confirmations, "minConfirmations")?;
         let fee_rate: u64 = from_js(fee_rate, "fee rate")?;
         let online: Online = from_js(online_js, "Online object")?;
         let mut wallet = self.inner.borrow_mut();
@@ -1483,11 +1525,12 @@ impl WasmWallet {
         asset_id: &str,
         linked_to_contract: &str,
         #[wasm_bindgen(unchecked_param_type = "bigint | number")] fee_rate: JsValue,
-        min_confirmations: u8,
+        #[wasm_bindgen(unchecked_param_type = "number")] min_confirmations: JsValue,
         skip_contract_checks: bool,
         dry_run: bool,
         signal: Option<JsAbortSignal>,
     ) -> Result<JsValue, JsValue> {
+        let min_confirmations: u8 = from_js(min_confirmations, "minConfirmations")?;
         let fee_rate: u64 = from_js(fee_rate, "fee rate")?;
         let online: Online = from_js(online_js, "Online object")?;
         let abort = JsAbort::new(signal)?;
@@ -1537,10 +1580,11 @@ impl WasmWallet {
         #[wasm_bindgen(unchecked_param_type = "RecipientInput")] recipient_js: JsValue,
         #[wasm_bindgen(unchecked_param_type = "bigint | number")] before_block: JsValue,
         #[wasm_bindgen(unchecked_param_type = "bigint | number")] fee_rate: JsValue,
-        min_confirmations: u8,
+        #[wasm_bindgen(unchecked_param_type = "number")] min_confirmations: JsValue,
         sender_transport_endpoint: &str,
         signal: Option<JsAbortSignal>,
     ) -> Result<JsValue, JsValue> {
+        let min_confirmations: u8 = from_js(min_confirmations, "minConfirmations")?;
         let before_block: u64 = from_js(before_block, "before block")?;
         let fee_rate: u64 = from_js(fee_rate, "fee rate")?;
         let online: Online = from_js(online_js, "Online object")?;
@@ -1914,9 +1958,10 @@ pub fn inspect_fascia(
     fascia: &[u8],
     #[wasm_bindgen(unchecked_param_type = "bigint | number | null")] entropy: JsValue,
     #[wasm_bindgen(unchecked_param_type = "bigint | number")] max_fascia_size: JsValue,
-    max_bundles: u32,
+    #[wasm_bindgen(unchecked_param_type = "number")] max_bundles: JsValue,
     network: &str,
 ) -> Result<JsValue, JsValue> {
+    let max_bundles: u32 = from_js(max_bundles, "maxBundles")?;
     let entropy: Option<u64> = from_js(entropy, "entropy")?;
     let max_fascia_size: u64 = from_js(max_fascia_size, "max fascia size")?;
     let bitcoin_network = js_to_network(network)?;

@@ -147,9 +147,9 @@ async fn witness_receive_takes_number_and_bigint() {
                 any(),
                 v,
                 endpoints(),
-                1,
+                JsValue::from(1),
                 None,
-                None,
+                JsValue::UNDEFINED,
                 None,
                 None,
             )
@@ -181,9 +181,9 @@ async fn receive_rejects_malformed_expiration() {
                 any(),
                 JsValue::from_str(v),
                 endpoints(),
-                1,
+                JsValue::from(1),
                 None,
-                None,
+                JsValue::UNDEFINED,
                 None,
                 None,
             )
@@ -212,9 +212,9 @@ async fn receive_takes_an_optional_online_and_an_encryption() {
                 any(),
                 exp.clone(),
                 endpoints(),
-                1,
+                JsValue::from(1),
                 None,
-                None,
+                JsValue::UNDEFINED,
                 None,
                 None,
             )
@@ -230,9 +230,9 @@ async fn receive_takes_an_optional_online_and_an_encryption() {
             any(),
             exp.clone(),
             endpoints(),
-            1,
+            JsValue::from(1),
             Some("Sometimes".to_string()),
-            None,
+            JsValue::UNDEFINED,
             None,
             None,
         )
@@ -246,9 +246,9 @@ async fn receive_takes_an_optional_online_and_an_encryption() {
             any(),
             exp.clone(),
             endpoints(),
-            1,
+            JsValue::from(1),
             None,
-            Some(0),
+            JsValue::from(0),
             None,
             None,
         )
@@ -262,9 +262,9 @@ async fn receive_takes_an_optional_online_and_an_encryption() {
             any(),
             exp.clone(),
             endpoints(),
-            1,
+            JsValue::from(1),
             None,
-            Some(0),
+            JsValue::from(0),
             None,
         )
         .await
@@ -278,9 +278,9 @@ async fn receive_takes_an_optional_online_and_an_encryption() {
                 any(),
                 exp.clone(),
                 endpoints(),
-                1,
+                JsValue::from(1),
                 Some(encryption.to_string()),
-                None,
+                JsValue::UNDEFINED,
                 None,
                 None,
             )
@@ -324,9 +324,9 @@ async fn address_reuse_settings_and_parameter() {
             any(),
             exp,
             no_endpoints,
-            1,
+            JsValue::from(1),
             None,
-            None,
+            JsValue::UNDEFINED,
             address,
             None,
         )
@@ -417,7 +417,10 @@ async fn get_received_mint_is_empty_when_unknown() {
 
 #[wasm_bindgen_test]
 async fn get_consignment_fails_for_unknown_transfer() {
-    let e = err(wallet().await.get_consignment(999).unwrap_err());
+    let e = err(wallet()
+        .await
+        .get_consignment(JsValue::from(999))
+        .unwrap_err());
     assert!(
         e.starts_with("Batch transfer with idx 999 not found"),
         "{e}"
@@ -851,7 +854,7 @@ async fn inspect_fascia_js() {
         fascia,
         JsValue::NULL,
         n(u64::MAX),
-        u32::MAX,
+        JsValue::from(u32::MAX),
         "Regtest",
     )
     .unwrap();
@@ -868,12 +871,28 @@ async fn inspect_fascia_js() {
 
     let error = |result: Result<JsValue, JsValue>| err(result.unwrap_err());
     let size = JsValue::from_f64(u32::MAX as f64);
-    inspect_fascia(psbt, fascia, JsValue::NULL, size, u32::MAX, "Regtest").unwrap();
+    inspect_fascia(
+        psbt,
+        fascia,
+        JsValue::NULL,
+        size,
+        JsValue::from(u32::MAX),
+        "Regtest",
+    )
+    .unwrap();
     for size in [
         JsValue::from_str("1000000"),
         JsValue::from_f64(2f64.powi(53)),
     ] {
-        let e = inspect_fascia(psbt, fascia, JsValue::NULL, size, u32::MAX, "Regtest").unwrap_err();
+        let e = inspect_fascia(
+            psbt,
+            fascia,
+            JsValue::NULL,
+            size,
+            JsValue::from(u32::MAX),
+            "Regtest",
+        )
+        .unwrap_err();
         assert_eq!(code(&e), "InvalidArgument");
         assert!(err(e).starts_with("Invalid max fascia size"));
     }
@@ -883,12 +902,32 @@ async fn inspect_fascia_js() {
             &[0],
             JsValue::NULL,
             n(u64::MAX),
-            u32::MAX,
+            JsValue::from(u32::MAX),
             "Regtest"
         ))
         .contains("Invalid fascia")
     );
-    assert!(inspect_fascia(psbt, fascia, JsValue::NULL, n(u64::MAX), u32::MAX, "Bogus").is_err());
+    assert!(
+        inspect_fascia(
+            psbt,
+            fascia,
+            JsValue::NULL,
+            n(u64::MAX),
+            JsValue::from(u32::MAX),
+            "Bogus"
+        )
+        .is_err()
+    );
+    let e = inspect_fascia(
+        psbt,
+        fascia,
+        JsValue::NULL,
+        n(u64::MAX),
+        JsValue::from_f64(4294967297.0),
+        "Regtest",
+    )
+    .unwrap_err();
+    assert_eq!(code(&e), "InvalidArgument");
     let network = rgb_lib_wasm::Error::InvalidBitcoinNetwork {
         network: "regtest".into(),
     };
@@ -898,7 +937,7 @@ async fn inspect_fascia_js() {
             fascia,
             JsValue::NULL,
             n(u64::MAX),
-            u32::MAX,
+            JsValue::from(u32::MAX),
             "regtest"
         )),
         network.to_string()
@@ -911,34 +950,62 @@ async fn inspect_fascia_js() {
         fascia,
         JsValue::NULL,
         n(size - 1),
-        u32::MAX,
+        JsValue::from(u32::MAX),
         "Regtest",
     )
     .unwrap_err();
     assert_eq!(code(&e), "FileTooLarge");
     assert_eq!(prop(&e, "maxSize"), n(size - 1));
     assert!(err(e).contains(&too_large));
-    inspect_fascia(psbt, fascia, JsValue::NULL, n(size), u32::MAX, "Regtest").unwrap();
+    inspect_fascia(
+        psbt,
+        fascia,
+        JsValue::NULL,
+        n(size),
+        JsValue::from(u32::MAX),
+        "Regtest",
+    )
+    .unwrap();
     assert_eq!(
         error(inspect_fascia(
             psbt,
             fascia,
             JsValue::NULL,
             n(u64::MAX),
-            0,
+            JsValue::from(0),
             "Regtest"
         )),
         "Error during RGB inspection: fascia bundle count 1 exceeds the maximum of 0"
     );
-    inspect_fascia(psbt, fascia, JsValue::NULL, n(u64::MAX), 1, "Regtest").unwrap();
+    inspect_fascia(
+        psbt,
+        fascia,
+        JsValue::NULL,
+        n(u64::MAX),
+        JsValue::from(1),
+        "Regtest",
+    )
+    .unwrap();
     // the size check runs before the ownership check
     assert!(
-        error(w.inspect_fascia(psbt, fascia, JsValue::NULL, n(size - 1), u32::MAX))
-            .contains(&too_large)
+        error(w.inspect_fascia(
+            psbt,
+            fascia,
+            JsValue::NULL,
+            n(size - 1),
+            JsValue::from(u32::MAX)
+        ))
+        .contains(&too_large)
     );
     assert!(
-        error(w.inspect_fascia(psbt, fascia, JsValue::NULL, n(u64::MAX), u32::MAX))
-            .contains("found a PSBT input that does not belong to this wallet")
+        error(w.inspect_fascia(
+            psbt,
+            fascia,
+            JsValue::NULL,
+            n(u64::MAX),
+            JsValue::from(u32::MAX)
+        ))
+        .contains("found a PSBT input that does not belong to this wallet")
     );
     let mut non_segwit = psbt.parse::<rgb_lib_wasm::bitcoin::Psbt>().unwrap();
     non_segwit.inputs[0].witness_utxo = None;
@@ -948,7 +1015,7 @@ async fn inspect_fascia_js() {
             fascia,
             JsValue::NULL,
             n(u64::MAX),
-            u32::MAX
+            JsValue::from(u32::MAX)
         ))
         .contains("RGB-related PSBTs require segwit")
     );
@@ -1031,8 +1098,8 @@ async fn funded_wallet(supported_schemas: Vec<AssetSchema>) -> (WasmWallet, JsVa
             online.clone(),
             true,
             false,
-            Some(5),
-            None,
+            JsValue::from(5),
+            JsValue::UNDEFINED,
             n(1),
             true,
             false,
@@ -1071,8 +1138,8 @@ async fn issue_bfa_reports_supply_and_locations() {
         .issue_asset_bfa(
             "BFA",
             "Bridged",
-            0,
-            1,
+            JsValue::from(0),
+            JsValue::from(1),
             n(31337),
             "0x00000000000000000000000000000000000000b1",
             Some(reject_list.to_string()),
@@ -1121,7 +1188,7 @@ async fn inflate_begin_returns_result_object() {
         .issue_asset_ifa(
             "IFA",
             "Inflatable",
-            0,
+            JsValue::from(0),
             serde_wasm_bindgen::to_value(&vec![600u64, 400]).unwrap(),
             serde_wasm_bindgen::to_value(&vec![100u64]).unwrap(),
             None,
@@ -1134,7 +1201,15 @@ async fn inflate_begin_returns_result_object() {
     let amounts = || serde_wasm_bindgen::to_value(&vec![50u64]).unwrap();
 
     let res = wallet
-        .inflate_begin(online.clone(), &asset_id, amounts(), n(1), 1, true, None)
+        .inflate_begin(
+            online.clone(),
+            &asset_id,
+            amounts(),
+            n(1),
+            JsValue::from(1),
+            true,
+            None,
+        )
         .await
         .unwrap();
     assert!(prop(&res, "psbt").is_string());
@@ -1146,7 +1221,15 @@ async fn inflate_begin_returns_result_object() {
     assert!(prop(&details, "entropy").is_bigint());
 
     let res = wallet
-        .inflate_begin(online.clone(), &asset_id, amounts(), n(1), 1, false, None)
+        .inflate_begin(
+            online.clone(),
+            &asset_id,
+            amounts(),
+            n(1),
+            JsValue::from(1),
+            false,
+            None,
+        )
         .await
         .unwrap();
     assert!(prop(&res, "batchTransferIdx").as_f64().is_some());
@@ -1199,7 +1282,7 @@ async fn inflate_begin_returns_result_object() {
     // an issuance gives the contract and an inflation gives null
     let consignment = |t: &JsValue| {
         wallet
-            .get_consignment(prop(t, "idx").as_f64().unwrap() as i32)
+            .get_consignment(JsValue::from(prop(t, "idx").as_f64().unwrap() as i32))
             .unwrap()
     };
     let issuance = transfers
@@ -1224,7 +1307,7 @@ async fn send_begin_takes_amount_sat_as_number_and_bigint() {
         .issue_asset_nia(
             "NIA",
             "Nia",
-            0,
+            JsValue::from(0),
             serde_wasm_bindgen::to_value(&vec![1000u64]).unwrap(),
         )
         .unwrap();
@@ -1238,9 +1321,9 @@ async fn send_begin_takes_amount_sat_as_number_and_bigint() {
             any(),
             (now_secs() + 100_000).into(),
             endpoints(),
-            1,
+            JsValue::from(1),
             None,
-            None,
+            JsValue::UNDEFINED,
             None,
             None,
         )
@@ -1265,10 +1348,10 @@ async fn send_begin_takes_amount_sat_as_number_and_bigint() {
             map,
             false,
             n(1),
-            1,
+            JsValue::from(1),
             (now_secs() + 3600).into(),
             Some("rpc://127.0.0.1:3000/json-rpc".to_string()),
-            None,
+            JsValue::UNDEFINED,
             true,
             None,
         )
@@ -1334,7 +1417,7 @@ async fn begun_send_and_burn_survive_reload_in_camel_case() {
         .issue_asset_nia(
             "NIA",
             "Nia",
-            0,
+            JsValue::from(0),
             serde_wasm_bindgen::to_value(&vec![1000u64]).unwrap(),
         )
         .unwrap();
@@ -1347,9 +1430,9 @@ async fn begun_send_and_burn_survive_reload_in_camel_case() {
             any(),
             (now_secs() + 100_000).into(),
             endpoints(),
-            1,
+            JsValue::from(1),
             None,
-            None,
+            JsValue::UNDEFINED,
             None,
             None,
         )
@@ -1370,10 +1453,10 @@ async fn begun_send_and_burn_survive_reload_in_camel_case() {
             map,
             false,
             n(1),
-            1,
+            JsValue::from(1),
             (now_secs() + 3600).into(),
             Some("rpc://127.0.0.1:3000/json-rpc".to_string()),
-            None,
+            JsValue::UNDEFINED,
             false,
             None,
         )
@@ -1383,7 +1466,7 @@ async fn begun_send_and_burn_survive_reload_in_camel_case() {
         .issue_asset_ifa(
             "IFA",
             "Ifa",
-            0,
+            JsValue::from(0),
             serde_wasm_bindgen::to_value(&vec![600u64, 400]).unwrap(),
             serde_wasm_bindgen::to_value(&vec![100u64]).unwrap(),
             None,
@@ -1394,7 +1477,16 @@ async fn begun_send_and_burn_survive_reload_in_camel_case() {
         .unwrap();
     let ifa_id = prop(&ifa, "assetId").as_string().unwrap();
     let burn = sender
-        .burn_begin(sender_online, &ifa_id, n(100), None, n(1), 1, false, None)
+        .burn_begin(
+            sender_online,
+            &ifa_id,
+            n(100),
+            None,
+            n(1),
+            JsValue::from(1),
+            false,
+            None,
+        )
         .await
         .unwrap();
     for res in [&send, &burn] {
@@ -1735,7 +1827,7 @@ async fn one_step_calls_need_online() {
             map(),
             false,
             n(1),
-            1,
+            JsValue::from(1),
             JsValue::from(now_secs() + 3600),
             None,
             None,
@@ -1749,7 +1841,7 @@ async fn one_step_calls_need_online() {
             map(),
             false,
             n(1),
-            1,
+            JsValue::from(1),
             JsValue::from_str("soon"),
             None,
             None,
@@ -1763,7 +1855,16 @@ async fn one_step_calls_need_online() {
 async fn one_step_calls_return_results() {
     let (wallet, online) = funded_wallet(vec![AssetSchema::Nia, AssetSchema::Ifa]).await;
     let created = wallet
-        .create_utxos(online.clone(), false, true, Some(1), None, n(1), true, None)
+        .create_utxos(
+            online.clone(),
+            false,
+            true,
+            JsValue::from(1),
+            JsValue::UNDEFINED,
+            n(1),
+            true,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(created, 1);
@@ -1784,7 +1885,7 @@ async fn one_step_calls_return_results() {
         .issue_asset_ifa(
             "IFA",
             "Inflatable",
-            0,
+            JsValue::from(0),
             serde_wasm_bindgen::to_value(&vec![600u64, 400]).unwrap(),
             serde_wasm_bindgen::to_value(&vec![100u64]).unwrap(),
             None,
@@ -1800,7 +1901,7 @@ async fn one_step_calls_return_results() {
             &asset_id,
             serde_wasm_bindgen::to_value(&vec![50u64]).unwrap(),
             n(1),
-            1,
+            JsValue::from(1),
             None,
         )
         .await
@@ -1858,8 +1959,8 @@ async fn create_utxos_exact_partial_funds() {
             online.clone(),
             false,
             true,
-            Some(5),
-            Some(1000),
+            JsValue::from(5),
+            JsValue::from(1000),
             n(1),
             true,
             false,
@@ -1872,8 +1973,8 @@ async fn create_utxos_exact_partial_funds() {
             online.clone(),
             false,
             true,
-            Some(5),
-            Some(1000),
+            JsValue::from(5),
+            JsValue::from(1000),
             n(1),
             true,
             None,
@@ -1887,7 +1988,16 @@ async fn create_utxos_exact_partial_funds() {
     }
     assert_eq!(pending_len(&wallet), 0);
     let created = wallet
-        .create_utxos(online, false, false, Some(5), Some(1000), n(1), true, None)
+        .create_utxos(
+            online,
+            false,
+            false,
+            JsValue::from(5),
+            JsValue::from(1000),
+            n(1),
+            true,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(created, 2);
@@ -1901,8 +2011,8 @@ async fn create_utxos_exact_short_by_fee() {
             online.clone(),
             false,
             true,
-            Some(2),
-            Some(1000),
+            JsValue::from(2),
+            JsValue::from(1000),
             n(1),
             true,
             false,
@@ -1915,7 +2025,16 @@ async fn create_utxos_exact_short_by_fee() {
     assert!(needed > 2050);
     assert_eq!(pending_len(&wallet), 0);
     let created = wallet
-        .create_utxos(online, false, false, Some(2), Some(1000), n(1), true, None)
+        .create_utxos(
+            online,
+            false,
+            false,
+            JsValue::from(2),
+            JsValue::from(1000),
+            n(1),
+            true,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(created, 1);
@@ -1970,9 +2089,9 @@ async fn refresh_reports_proxy_failures_to_js() {
                 any(),
                 (now_secs() + 100_000).into(),
                 eps,
-                1,
+                JsValue::from(1),
                 None,
-                None,
+                JsValue::UNDEFINED,
                 None,
                 None,
             )
@@ -2173,7 +2292,17 @@ async fn signal_already_aborted_stops_every_call() {
             .await
             .err(),
         wallet
-            .create_utxos_begin(o(), false, false, None, None, n(1), false, false, fired())
+            .create_utxos_begin(
+                o(),
+                false,
+                false,
+                JsValue::UNDEFINED,
+                JsValue::UNDEFINED,
+                n(1),
+                false,
+                false,
+                fired(),
+            )
             .await
             .err(),
         wallet
@@ -2182,10 +2311,10 @@ async fn signal_already_aborted_stops_every_call() {
                 empty(),
                 false,
                 n(1),
-                1,
+                JsValue::from(1),
                 0.into(),
                 None,
-                None,
+                JsValue::UNDEFINED,
                 false,
                 fired(),
             )
@@ -2200,19 +2329,46 @@ async fn signal_already_aborted_stops_every_call() {
             .await
             .err(),
         wallet
-            .inflate_begin(o(), "id", amounts(), n(1), 1, false, fired())
+            .inflate_begin(o(), "id", amounts(), n(1), JsValue::from(1), false, fired())
             .await
             .err(),
         wallet
-            .burn_begin(o(), "id", n(1), None, n(1), 1, false, fired())
+            .burn_begin(
+                o(),
+                "id",
+                n(1),
+                None,
+                n(1),
+                JsValue::from(1),
+                false,
+                fired(),
+            )
             .await
             .err(),
         wallet
-            .link_begin(o(), "id", "id", n(1), 1, false, false, fired())
+            .link_begin(
+                o(),
+                "id",
+                "id",
+                n(1),
+                JsValue::from(1),
+                false,
+                false,
+                fired(),
+            )
             .await
             .err(),
         wallet
-            .mint_begin(o(), "id", recipient, n(1), n(1), 1, "rpc://x", fired())
+            .mint_begin(
+                o(),
+                "id",
+                recipient,
+                n(1),
+                n(1),
+                JsValue::from(1),
+                "rpc://x",
+                fired(),
+            )
             .await
             .err(),
         wallet.get_btc_balance(o(), false, fired()).await.err(),
@@ -2225,9 +2381,9 @@ async fn signal_already_aborted_stops_every_call() {
                 any(),
                 0.into(),
                 endpoints(),
-                1,
+                JsValue::from(1),
                 None,
-                None,
+                JsValue::UNDEFINED,
                 fired(),
             )
             .await
@@ -2239,20 +2395,38 @@ async fn signal_already_aborted_stops_every_call() {
                 any(),
                 0.into(),
                 endpoints(),
-                1,
+                JsValue::from(1),
                 None,
-                None,
+                JsValue::UNDEFINED,
                 None,
                 fired(),
             )
             .await
             .err(),
         wallet
-            .create_utxos(o(), false, false, None, None, n(1), false, fired())
+            .create_utxos(
+                o(),
+                false,
+                false,
+                JsValue::UNDEFINED,
+                JsValue::UNDEFINED,
+                n(1),
+                false,
+                fired(),
+            )
             .await
             .err(),
         wallet
-            .send(o(), empty(), false, n(1), 1, 0.into(), None, fired())
+            .send(
+                o(),
+                empty(),
+                false,
+                n(1),
+                JsValue::from(1),
+                0.into(),
+                None,
+                fired(),
+            )
             .await
             .err(),
         wallet
@@ -2260,21 +2434,24 @@ async fn signal_already_aborted_stops_every_call() {
             .await
             .err(),
         wallet
-            .fail_transfers(o(), None, false, false, fired())
+            .fail_transfers(o(), JsValue::UNDEFINED, false, false, fired())
             .await
             .err(),
-        wallet.get_fee_estimation(o(), 1, fired()).await.err(),
+        wallet
+            .get_fee_estimation(o(), JsValue::from(1), fired())
+            .await
+            .err(),
         wallet.drain_to(o(), "addr", n(1), fired()).await.err(),
         wallet
-            .inflate(o(), "id", amounts(), n(1), 1, fired())
+            .inflate(o(), "id", amounts(), n(1), JsValue::from(1), fired())
             .await
             .err(),
         wallet
-            .burn(o(), "id", n(1), None, n(1), 1, fired())
+            .burn(o(), "id", n(1), None, n(1), JsValue::from(1), fired())
             .await
             .err(),
         wallet
-            .link(o(), "id", "id", n(1), 1, false, fired())
+            .link(o(), "id", "id", n(1), JsValue::from(1), false, fired())
             .await
             .err(),
         wallet.backup_to_store(fired()).await.err(),
@@ -2576,9 +2753,9 @@ async fn backup_store_backup_and_restore() {
             any(),
             exp,
             endpoints(),
-            1,
+            JsValue::from(1),
             None,
-            None,
+            JsValue::UNDEFINED,
             None,
             None,
         )
@@ -2813,4 +2990,166 @@ async fn signal_stops_a_backup_store_read_not_an_upload() {
         .await
         .unwrap_err());
     assert!(e.starts_with("VSS version conflict"), "{e}");
+}
+
+#[wasm_bindgen_test]
+async fn integer_arguments_out_of_range_are_refused() {
+    let w = JsValue::from(wallet().await);
+    // 4294967297 is 2**32 + 1
+    let rows = [
+        ("issueAssetNia", r#"["T","N",256,[1]]"#, "precision"),
+        (
+            "issueAssetIfa",
+            r#"["T","N",256,[1],[],null,false,null,false]"#,
+            "precision",
+        ),
+        (
+            "issueAssetBfa",
+            r#"["T","N",256,0,1,"0x5fbdb2315678afecb367f032d93f642f64180aa3",null,false,null,false]"#,
+            "precision",
+        ),
+        (
+            "issueAssetBfa",
+            r#"["T","N",0,256,1,"0x5fbdb2315678afecb367f032d93f642f64180aa3",null,false,null,false]"#,
+            "mintRights",
+        ),
+        (
+            "inspectFascia",
+            r#"["x",[],null,1,4294967297]"#,
+            "maxBundles",
+        ),
+        (
+            "blindReceive",
+            r#"[null,null,"Any",4000000000,[],256]"#,
+            "minConfirmations",
+        ),
+        (
+            "blindReceive",
+            r#"[null,null,"Any",4000000000,[],1,null,4294967297]"#,
+            "quota",
+        ),
+        (
+            "witnessReceive",
+            r#"[null,null,"Any",4000000000,[],256]"#,
+            "minConfirmations",
+        ),
+        (
+            "witnessReceive",
+            r#"[null,null,"Any",4000000000,[],1,null,4294967297]"#,
+            "quota",
+        ),
+        ("deleteTransfers", "[4294967297,false]", "batchTransferIdx"),
+        (
+            "createUtxos",
+            r#"[{"id":1},false,false,256,null,1,true]"#,
+            "num",
+        ),
+        (
+            "createUtxos",
+            r#"[{"id":1},false,false,null,4294967297,1,true]"#,
+            "size",
+        ),
+        (
+            "createUtxosBegin",
+            r#"[{"id":1},false,false,256,null,1,true,false]"#,
+            "num",
+        ),
+        (
+            "createUtxosBegin",
+            r#"[{"id":1},false,false,null,4294967297,1,true,false]"#,
+            "size",
+        ),
+        (
+            "send",
+            r#"[{"id":1},{},false,1,256,4000000000,null]"#,
+            "minConfirmations",
+        ),
+        (
+            "sendBegin",
+            r#"[{"id":1},{},false,1,256,4000000000,null,null,false]"#,
+            "minConfirmations",
+        ),
+        (
+            "sendBegin",
+            r#"[{"id":1},{},false,1,1,4000000000,null,4294967297,false]"#,
+            "lockTime",
+        ),
+        (
+            "failTransfers",
+            r#"[{"id":1},4294967297,false,true]"#,
+            "batchTransferIdx",
+        ),
+        ("getFeeEstimation", r#"[{"id":1},65536]"#, "blocks"),
+        ("inflate", r#"[{"id":1},"a",[1],1,256]"#, "minConfirmations"),
+        (
+            "inflateBegin",
+            r#"[{"id":1},"a",[1],1,256,false]"#,
+            "minConfirmations",
+        ),
+        ("burn", r#"[{"id":1},"a",1,null,1,256]"#, "minConfirmations"),
+        (
+            "burnBegin",
+            r#"[{"id":1},"a",1,null,1,256,false]"#,
+            "minConfirmations",
+        ),
+        (
+            "link",
+            r#"[{"id":1},"a","c",1,256,false]"#,
+            "minConfirmations",
+        ),
+        (
+            "linkBegin",
+            r#"[{"id":1},"a","c",1,256,false,false]"#,
+            "minConfirmations",
+        ),
+        (
+            "mintBegin",
+            r#"[{"id":1},"a",{},1,1,256,"rpc://127.0.0.1:3000/json-rpc"]"#,
+            "minConfirmations",
+        ),
+        ("getConsignment", "[4294967297]", "transferIdx"),
+    ];
+    // `document.all == null` is true. It must not select every batch.
+    let all = js_sys::eval("document.all").unwrap();
+    let rows = rows
+        .map(|(name, args, what)| (name, js_sys::Array::from(&js(args)).to_vec(), what))
+        .into_iter()
+        .chain([
+            (
+                "deleteTransfers",
+                vec![all.clone(), false.into()],
+                "batchTransferIdx",
+            ),
+            (
+                "failTransfers",
+                vec![js(r#"{"id":1}"#), all, false.into(), true.into()],
+                "batchTransferIdx",
+            ),
+        ]);
+    let mut failures: Vec<String> = vec![];
+    for (name, args, what) in rows {
+        let res = match method(&w, name, &args) {
+            Ok(v) => wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&v)).await,
+            Err(e) => Err(e),
+        };
+        match res {
+            Ok(_) => failures.push(format!("{name} {what}: returned Ok")),
+            Err(e) => {
+                let c = prop(&e, "code").as_string().unwrap_or_default();
+                let d = prop(&e, "details")
+                    .as_string()
+                    .unwrap_or_else(|| format!("{e:?}"));
+                if c != "InvalidArgument" || !d.starts_with(&format!("Invalid {what}:")) {
+                    failures.push(format!("{name} {what}: code {c:?}, details {d:?}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    // `null` selects every batch. A valid index selects only one batch.
+    let all = method(&w, "deleteTransfers", &[JsValue::NULL, false.into()]);
+    assert_eq!(all.unwrap(), JsValue::FALSE);
+    let e = method(&w, "deleteTransfers", &[7.into(), false.into()]).unwrap_err();
+    assert_eq!(prop(&e, "code"), "BatchTransferNotFound");
+    assert_eq!(prop(&e, "idx"), JsValue::from(7));
 }
