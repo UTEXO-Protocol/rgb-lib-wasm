@@ -201,7 +201,27 @@ async fn test_receive_and_transfers() {
         .unwrap();
     assert_eq!(transfer.expiration_timestamp, Some(expiration));
 
-    // witness_receive: invalid asset
+    // A fresh wallet can request a valid contract before it has received it.
+    let first_asset_id = "rgb:UZssdm5T-OMTf7W6-6M6Ro1V-z2GYTAB-18xfcg1-uKe8F74";
+    let first_receive = wallet
+        .witness_receive(
+            Some(online.clone()),
+            Some(first_asset_id.into()),
+            Assignment::Fungible(100),
+            rcv_expiration(),
+            vec![transport_endpoint(PROXY_URL)],
+            1,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let first_invoice = Invoice::new(first_receive.invoice).unwrap().invoice_data();
+    assert_eq!(first_invoice.asset_id.as_deref(), Some(first_asset_id));
+    assert_eq!(first_invoice.public_key, Some(first_receive.public_key));
+
+    // Malformed IDs are still rejected before creating a receive request.
     let err = wallet
         .witness_receive(
             Some(online.clone()),
@@ -216,7 +236,7 @@ async fn test_receive_and_transfers() {
         )
         .await
         .unwrap_err();
-    assert!(format!("{:?}", err).contains("AssetNotFound"));
+    assert!(matches!(err, Error::InvalidInvoice { .. }));
     // Note: blind_receive requires funded UTXOs even for error paths,
     // so it's only tested in integration_wasm.rs
 
