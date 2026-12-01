@@ -1408,8 +1408,9 @@ impl Wallet {
     /// Open the wallet stored under `<data_dir>/<master_fingerprint>`, or create one.
     ///
     /// A stored wallet of another network gives [`Error::BitcoinNetworkMismatch`]. Other fixed
-    /// settings give [`Error::WalletSettingMismatch`]. Other settings come from `wallet_data` and
-    /// are saved with the next save.
+    /// settings give [`Error::WalletSettingMismatch`]. Other settings come from `wallet_data`.
+    /// The call saves a new wallet, or changed settings, before it returns.
+    /// A failed save gives [`Error::Database`].
     /// It asks the browser to keep the storage. A refusal does not fail the call.
     pub async fn new(wallet_data: WalletData, keys: SinglesigKeys) -> Result<Self, Error> {
         // As in rgb-lib: the keys and the allocation limit, the stored settings, then the schemas.
@@ -1421,18 +1422,28 @@ impl Wallet {
         let snapshot = super::idb_store::load_snapshot(&key)
             .await
             .map_err(|details| Error::Database { details })?;
-        if let Some(snapshot) = &snapshot {
-            snapshot
-                .manifest
-                .check_settings_unchanged(&wallet_data, &keys)?;
+        let save = match &snapshot {
+            Some(snapshot) => {
+                let stored = &snapshot.manifest;
+                stored.check_settings_unchanged(&wallet_data, &keys)?;
+                stored.max_allocations_per_utxo != wallet_data.max_allocations_per_utxo
+                    || stored.supported_schemas != wallet_data.supported_schemas
+                    || stored.allow_reckless_schemas != wallet_data.allow_reckless_schemas
+            }
+            None => true,
+        };
+        let wallet = Self::build_from(wallet_data, keys, descs)?.apply_snapshot(snapshot)?;
+        if save {
+            wallet.flush().await?;
         }
-        Self::build_from(wallet_data, keys, descs)?.apply_snapshot(snapshot)
+        Ok(wallet)
     }
 
     /// Load a saved wallet, identified by its data directory and master fingerprint.
     ///
     /// The settings come from the last save. Pass the `mnemonic` to load a wallet able to sign,
-    /// or `None` to load it watch-only. A wallet that was never saved cannot be loaded.
+    /// or `None` to load it watch-only. A key with no saved wallet gives
+    /// [`Error::InexistentWalletManifest`].
     pub async fn load(
         data_dir: &str,
         master_fingerprint: &str,

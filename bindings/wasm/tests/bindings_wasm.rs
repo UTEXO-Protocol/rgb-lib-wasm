@@ -305,6 +305,8 @@ async fn address_reuse_settings_and_parameter() {
         assert_eq!(prop(&data, setting).as_bool(), Some(false));
         wd[setting] = serde_json::Value::Bool(true);
     }
+    // these settings are fixed at creation, so use another wallet
+    wd["dataDir"] = "/tmp/rgb_bindings_test-reuse".into();
     let wallet = WasmWallet::create(js(&wd.to_string()), js(&keys))
         .await
         .unwrap();

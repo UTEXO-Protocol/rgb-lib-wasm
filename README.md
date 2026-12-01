@@ -116,9 +116,6 @@ const walletKeys = {
 
 // create() opens the wallet stored under <dataDir>/<masterFingerprint>, or creates one
 const wallet = await Wallet.create(walletData, walletKeys);
-
-// Await durable IndexedDB commit before persisting dependent application state.
-await wallet.flush();
 ```
 
 On `Mainnet`, a wallet that supports `Ifa` or `Bfa` fails with `Cannot use <schema> schema on mainnet`.
@@ -155,7 +152,8 @@ changed vanilla keychain, account xpub, `addressReuseVanilla` or
 `addressReuseColoredAuto` with `WalletSettingMismatch`.
 `restoreFromStore` refuses a backup of another network with
 `BitcoinNetworkMismatch`.
-Other settings changed in `create` are stored with the next save.
+`create` saves a new wallet, or changed settings, before it returns. It returns a
+`Database` error if the save fails.
 
 Every call that changes the wallet saves it. Saves are written in order, and
 none is dropped. An async call returns after its save commits, and returns a
