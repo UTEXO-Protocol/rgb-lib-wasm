@@ -7564,21 +7564,12 @@ impl Wallet {
         Ok(consignments)
     }
 
-    /// Put the operation of a broadcast TX in the stock.
-    fn _consume_broadcast_fascia(runtime: &mut RgbRuntime, fascia: Fascia) -> Result<(), Error> {
-        let witness_id = fascia.witness_id();
-        runtime.consume_fascia(fascia, None)?;
-        runtime.upsert_witness(witness_id, WitnessOrd::Tentative)?;
-        Ok(())
-    }
-
-    /// Build the missing consignments of a pending send from its fascia, store them and return the
-    /// fascia with all of them. A donation fascia carries the signed TX, so that its recipients
-    /// can broadcast it.
+    /// Build and store the consignments of a pending send, and return them with its fascia. Reuse
+    /// the stored ones only at a send end (`signed_tx`), and for a donation only with a signed TX.
     pub(crate) async fn _build_send_consignments(
         &self,
         txid: &str,
-        tx: &BdkTransaction,
+        signed_tx: Option<&BdkTransaction>,
     ) -> Result<(Fascia, HashMap<String, Vec<u8>>), Error> {
         let artifacts = self
             .transfer_artifacts
@@ -7587,14 +7578,26 @@ impl Wallet {
                 txid: txid.to_string(),
             })?;
         let mut fascia = artifacts.fascia()?;
-        if artifacts.batch_info.as_ref().is_some_and(|b| b.donation) {
+        let donation = artifacts.batch_info.as_ref().is_some_and(|b| b.donation);
+        if donation && let Some(tx) = signed_tx {
             fascia.update_witness_tx(tx.clone());
         }
+        let witness_id = fascia.witness_id();
+        let reusable = |bytes: &Vec<u8>| {
+            signed_tx.is_some()
+                && (!donation
+                    || RgbTransfer::load(&bytes[..]).is_ok_and(|c| {
+                        c.bundles.iter().any(|b| {
+                            b.witness_id() == witness_id
+                                && Self::donation_signed_tx(&b.tx).is_some()
+                        })
+                    }))
+        };
         let mut consignment_bytes = artifacts.consignment_bytes.borrow().clone();
         let missing: BTreeMap<String, InfoAssetTransfer> = artifacts
             .asset_infos
             .iter()
-            .filter(|(asset_id, _)| !consignment_bytes.contains_key(*asset_id))
+            .filter(|(asset_id, _)| !consignment_bytes.get(*asset_id).is_some_and(reusable))
             .map(|(asset_id, ti)| (asset_id.clone(), ti.clone()))
             .collect();
         if missing.is_empty() {
@@ -7877,7 +7880,7 @@ impl Wallet {
         let fascia = self.transfer_artifacts[txid].fascia()?;
         let mut runtime = self.rgb_runtime()?;
         self._broadcast_signed_tx(signed_tx).await?;
-        Self::_consume_broadcast_fascia(&mut runtime, fascia)?;
+        runtime.consume_fascia(fascia, None)?;
         drop(runtime);
         self.keep_only_consignments(txid);
         let mut updated_batch_transfer: DbBatchTransferActMod = batch_transfer.clone().into();
@@ -9788,7 +9791,7 @@ impl Wallet {
         let mut save = !self.broadcast_txs.is_empty();
         if let Some((txid, consignment_bytes, asset_infos, _)) = kept
             && let Some(artifacts) = self.transfer_artifacts.get_mut(&txid)
-            && (consignment_bytes.len() > artifacts.consignment_bytes.get_mut().len()
+            && (consignment_bytes != *artifacts.consignment_bytes.get_mut()
                 || used(&asset_infos) > used(&artifacts.asset_infos))
         {
             *artifacts.consignment_bytes.get_mut() = consignment_bytes;
@@ -9852,7 +9855,9 @@ impl Wallet {
         let signed_tx_hash_raw = sha256_digest(&tx_bytes);
         let signed_tx_hash = hex::encode(signed_tx_hash_raw);
 
-        let (fascia, consignment_bytes) = self._build_send_consignments(&signed_txid, &tx).await?;
+        let (fascia, consignment_bytes) = self
+            ._build_send_consignments(&signed_txid, Some(&tx))
+            .await?;
 
         // sender operation key (one per operation, shared across all recipients)
         let seed: [u8; 32] = info_contents
@@ -10011,7 +10016,7 @@ impl Wallet {
                 )
                 .await?;
             self._broadcast_psbt(psbt).await?;
-            Self::_consume_broadcast_fascia(&mut runtime, fascia)?;
+            runtime.consume_fascia(fascia, None)?;
             idx
         } else {
             let idx = self
@@ -10056,17 +10061,14 @@ impl Wallet {
         info!(self.logger, "Sending (end) db update only...");
         self.check_online(online)?;
         let psbt = Psbt::from_str(&signed_psbt)?;
-        let txid = psbt.unsigned_tx.compute_txid().to_string();
-        self._check_end_initiated(&txid)?;
-        // the transfer data uses the signed TXID, the DB rows use the unsigned one
+        let unsigned = psbt.unsigned_tx.compute_txid().to_string();
+        self._check_end_initiated(&unsigned)?;
         let tx = psbt.extract_tx().map_err(InternalError::from)?;
-        let signed_txid = tx.compute_txid().to_string();
-        let artifacts =
-            self.transfer_artifacts
-                .get(&signed_txid)
-                .ok_or_else(|| Error::UnknownTransfer {
-                    txid: signed_txid.clone(),
-                })?;
+        let txid = tx.compute_txid().to_string();
+        let artifacts = self
+            .transfer_artifacts
+            .get(&txid)
+            .ok_or_else(|| Error::UnknownTransfer { txid: txid.clone() })?;
         // another operation (including a non-donation send) would skip its checks and steps
         let info_contents = artifacts
             .batch_info
@@ -10080,9 +10082,7 @@ impl Wallet {
 
         let mut consignment_hashes = HashMap::new();
         {
-            let bytes = self.transfer_artifacts[&signed_txid]
-                .consignment_bytes
-                .borrow();
+            let bytes = self.transfer_artifacts[&txid].consignment_bytes.borrow();
             for asset_id in asset_infos.keys() {
                 let consignment = bytes.get(asset_id).ok_or_else(|| Error::IO {
                     details: format!("consignment for asset {asset_id} not found"),
@@ -10101,7 +10101,7 @@ impl Wallet {
                 &[],
             )
             .await?;
-        self.keep_only_consignments(&signed_txid);
+        self.keep_only_consignments(&txid);
         self.update_backup_info(false)?;
 
         info!(self.logger, "Send (end) db update only completed");
@@ -10695,7 +10695,7 @@ impl Wallet {
         // the artifacts stay until the stock has the fascia, so a failed sync can be retried
         let mut runtime = self.rgb_runtime()?;
         let tx = self._broadcast_psbt(psbt).await?;
-        Self::_consume_broadcast_fascia(&mut runtime, fascia)?;
+        runtime.consume_fascia(fascia, None)?;
         // Drop runtime so Stock returns to RefCell before auto-save
         drop(runtime);
 
@@ -11003,9 +11003,10 @@ impl Wallet {
         main_transition: TypeOfTransition,
     ) -> Result<(OperationResult, BTreeMap<String, InfoAssetTransfer>), Error> {
         let psbt = Psbt::from_str(&signed_psbt)?;
-        let txid = psbt.unsigned_tx.compute_txid().to_string();
-
-        self._check_end_initiated(&txid)?;
+        let unsigned = psbt.unsigned_tx.compute_txid().to_string();
+        self._check_end_initiated(&unsigned)?;
+        let tx = psbt.clone().extract_tx().map_err(InternalError::from)?;
+        let txid = tx.compute_txid().to_string();
 
         let artifacts = self
             .transfer_artifacts
@@ -11024,7 +11025,7 @@ impl Wallet {
         let mut fascia = fascia_from_bytes(fascia_bytes)?;
 
         // the consignment carries the signed transaction
-        fascia.update_witness_tx(psbt.clone().extract_tx().map_err(InternalError::from)?);
+        fascia.update_witness_tx(tx);
         let mut runtime = self.rgb_runtime()?;
         let mut consignment_bytes = HashMap::new();
         for (asset_id, transfer_info) in &transfer_info_map {
@@ -11065,7 +11066,6 @@ impl Wallet {
             .await?;
         let tx = self._broadcast_psbt(psbt).await?;
         runtime.consume_fascia(fascia, None)?;
-        runtime.upsert_witness(RgbTxid::from_str(&txid).unwrap(), WitnessOrd::Tentative)?;
         // Drop runtime so Stock returns to RefCell before auto-save
         drop(runtime);
         self.transfer_artifacts.insert(
@@ -11787,8 +11787,10 @@ impl Wallet {
         self.check_online(online)?;
 
         let psbt = Psbt::from_str(&signed_psbt)?;
-        let txid = psbt.unsigned_tx.compute_txid().to_string();
-        let batch_transfer = self._check_end_initiated(&txid)?;
+        let unsigned = psbt.unsigned_tx.compute_txid().to_string();
+        self._check_end_initiated(&unsigned)?;
+        let tx = psbt.extract_tx().map_err(InternalError::from)?;
+        let txid = tx.compute_txid().to_string();
         let artifacts = self
             .transfer_artifacts
             .get(&txid)
@@ -11796,7 +11798,9 @@ impl Wallet {
         if !artifacts.is_operation(|t| *t == TypeOfTransition::Mint) {
             return Err(Error::WrongOperation { txid });
         }
-        let batch_transfer = batch_transfer.ok_or(Error::UnknownTransfer { txid: txid.clone() })?;
+        let batch_transfer = self
+            ._get_outgoing_batch_transfer(&txid)?
+            .ok_or(Error::UnknownTransfer { txid: txid.clone() })?;
         let entropy = artifacts
             .batch_info
             .as_ref()
@@ -11827,8 +11831,8 @@ impl Wallet {
             .await?;
 
         let mut runtime = self.rgb_runtime()?;
-        let tx = self._broadcast_psbt(psbt).await?;
-        Self::_consume_broadcast_fascia(&mut runtime, fascia)?;
+        let tx = self._broadcast_signed_tx(tx).await?;
+        runtime.consume_fascia(fascia, None)?;
         drop(runtime);
 
         let mut updated: DbBatchTransferActMod = batch_transfer.into();
@@ -13450,6 +13454,16 @@ mod send_end_tests {
             .insert(txid.clone(), donation_inflate);
         let res = db_update_only_err(&mut wallet);
         assert_eq!(res, Error::WrongOperation { txid });
+
+        // the error carries the signed TXID
+        let (psbt, _, signed) = two_txid_psbt();
+        let transfer = info_asset(TypeOfTransition::Transfer, vec![], HashMap::new());
+        wallet.transfer_artifacts.insert(
+            signed.clone(),
+            artifacts(BTreeMap::from([(s!("asset"), transfer)])),
+        );
+        let res = block_on(wallet.send_end_db_update_only(online.clone(), psbt)).unwrap_err();
+        assert_eq!(res, Error::WrongOperation { txid: signed });
     }
 
     #[test]
@@ -14459,6 +14473,203 @@ mod send_end_tests {
         assert!(wallet.transfer_artifacts.contains_key(&txid));
     }
 
+    #[test]
+    fn burn_link_mint_end_txids_as_rgb_lib() {
+        fn end_err(wallet: &mut Wallet, online: &Online, op: &str, psbt: &str) -> Error {
+            let (online, psbt) = (online.clone(), psbt.to_string());
+            match op {
+                "burn" => block_on(wallet.burn_end(online, psbt)),
+                "link" => block_on(wallet.link_end(online, psbt)),
+                _ => block_on(wallet.mint_end(online, psbt)),
+            }
+            .unwrap_err()
+        }
+        let (psbt, unsigned, signed) = two_txid_psbt();
+        let (bad_psbt, _) = unextractable_psbt();
+        let mut got = vec![];
+        let mut want = vec![];
+        for (op, main) in [
+            ("burn", TypeOfTransition::Burn),
+            ("link", TypeOfTransition::Link),
+            ("mint", TypeOfTransition::Mint),
+        ] {
+            let (mut w, online) = setup();
+            let err = match end_err(&mut w, &online, op, &bad_psbt) {
+                Error::Internal { .. } => Error::Internal { details: s!("") },
+                e => e,
+            };
+            got.push((op, 1, err));
+            want.push((op, 1, Error::Internal { details: s!("") }));
+
+            let (mut w, online) = setup();
+            w.transfer_artifacts
+                .insert(unsigned.clone(), operation_artifacts(main));
+            got.push((op, 2, end_err(&mut w, &online, op, &psbt)));
+            want.push((
+                op,
+                2,
+                Error::UnknownTransfer {
+                    txid: signed.clone(),
+                },
+            ));
+        }
+        let (mut w, online) = setup();
+        w.transfer_artifacts
+            .insert(signed.clone(), operation_artifacts(TypeOfTransition::Burn));
+        got.push(("mint", 3, end_err(&mut w, &online, "mint", &psbt)));
+        want.push((
+            "mint",
+            3,
+            Error::WrongOperation {
+                txid: signed.clone(),
+            },
+        ));
+        // mint end takes the batch of the signed TXID
+        let (mut w, online) = setup();
+        w.transfer_artifacts
+            .insert(signed.clone(), operation_artifacts(TypeOfTransition::Mint));
+        seed_batch(&w, &unsigned, TransferStatus::Initiated, false, None);
+        got.push(("mint", 4, end_err(&mut w, &online, "mint", &psbt)));
+        want.push((
+            "mint",
+            4,
+            Error::UnknownTransfer {
+                txid: signed.clone(),
+            },
+        ));
+        seed_batch(&w, &signed, TransferStatus::Initiated, false, None);
+        got.push(("mint", 5, end_err(&mut w, &online, "mint", &psbt)));
+        want.push((
+            "mint",
+            5,
+            Error::Internal {
+                details: s!("mint transfer is missing the external chain block"),
+            },
+        ));
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn create_consignments_looks_up_signed_txid() {
+        let (psbt, unsigned, signed) = two_txid_psbt();
+        let (mut w, _) = setup();
+        w.transfer_artifacts
+            .insert(unsigned, operation_artifacts(TypeOfTransition::Burn));
+        let res = block_on(w.create_consignments(psbt));
+        assert_eq!(res, Err(Error::UnknownTransfer { txid: signed }));
+    }
+
+    #[test]
+    fn create_consignments_uses_stored_fascia() {
+        let (mut w, online) = rgb_op_setup(2);
+        let asset_id = issue_ifa(&w, vec![], false, None);
+        let mut proxy = mockito::Server::new();
+        let _info = rpc_mock(&mut proxy, "server.info", INFO_BODY);
+        // no post gets a usable response
+        let _post = rpc_mock(&mut proxy, "consignment.post", "");
+        let endpoint = format!("rpc://{}", proxy.host_with_port());
+        let script = new_script(&mut w);
+        let rid = recipient_id_from_script_buf(script, BitcoinNetwork::Regtest);
+        let public_key = hex::encode(recipient_pubkey());
+        let invoice_id = crate::encryption::invoice_id(&rid, &public_key);
+        let _check = rpc_mock(
+            &mut proxy,
+            "invoice.check",
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":null,"result":{{"{invoice_id}":{{"status":"available","pow_difficulty":"0"}}}}}}"#
+            ),
+        );
+        let expiration = now().unix_timestamp() as u64 + 1000;
+        let recipient = Recipient {
+            recipient_id: rid,
+            witness_data: Some(WitnessData {
+                amount_sat: 1000,
+                blinding: None,
+            }),
+            assignment: Assignment::Fungible(10),
+            transport_endpoints: vec![endpoint.clone()],
+            public_key: Some(public_key),
+            encryption: Encryption::Required,
+            expiration_timestamp: Some(expiration),
+        };
+        let begin = block_on(w.send_begin(
+            online.clone(),
+            HashMap::from([(asset_id.clone(), vec![recipient])]),
+            true,
+            1,
+            1,
+            expiration,
+            Some(endpoint),
+            None,
+            false,
+        ))
+        .unwrap();
+        let signed = w.sign_psbt(begin.psbt, None).unwrap();
+        let tx = Psbt::from_str(&signed).unwrap().unsigned_tx;
+        let txid = tx.compute_txid().to_string();
+        let witness_id = RgbTxid::from_str(&txid).unwrap();
+        let cached = |w: &Wallet| w.send_consignment_bytes(&txid, &asset_id).unwrap();
+        let carries_signed_tx = |bytes: Vec<u8>| {
+            RgbTransfer::load(&bytes[..])
+                .unwrap()
+                .bundles
+                .iter()
+                .find(|b| b.witness_id() == witness_id)
+                .and_then(|b| Wallet::donation_signed_tx(&b.tx))
+                .is_some()
+        };
+
+        // a retry posts the same bytes, also with another signature
+        block_on(w.send_end(online.clone(), signed.clone())).unwrap_err();
+        let posted = cached(&w);
+        let mut other = Psbt::from_str(&signed).unwrap().extract_tx().unwrap();
+        other.input[0].witness.push([0]);
+        let (_, built) = block_on(w._build_send_consignments(&txid, Some(&other))).unwrap();
+        let retried = built[&asset_id] == posted;
+        let posted_signed = carries_signed_tx(posted);
+
+        // the call builds them again from the stored fascia, without the signed TX
+        block_on(w.create_consignments(signed.clone())).unwrap();
+        let created = carries_signed_tx(cached(&w));
+
+        // a send end adds the signed TX, and keeps it when its post fails
+        block_on(w.send_end(online.clone(), signed.clone())).unwrap_err();
+        let failed = carries_signed_tx(cached(&w));
+
+        // also after a partial post
+        let artifacts = w.transfer_artifacts.get_mut(&txid).unwrap();
+        let info = artifacts.asset_infos.get_mut(&asset_id).unwrap();
+        info.recipients[0].transport_endpoints[0].used = true;
+        block_on(w.create_consignments(signed.clone())).unwrap();
+        block_on(w.send_end(online, signed)).unwrap();
+        let ended = carries_signed_tx(cached(&w));
+
+        assert_eq!(
+            (retried, posted_signed, created, failed, ended),
+            (true, true, false, true, true)
+        );
+    }
+
+    #[test]
+    fn send_end_db_update_only_signed_txid() {
+        let (psbt, _, signed) = two_txid_psbt();
+        let url = fake_esplora(|path| match path {
+            "/tx" => ("200 OK", vec![]),
+            p if p.ends_with("/status") => ("200 OK", b"{\"confirmed\":false}".to_vec()),
+            _ => ("404 Not Found", vec![]),
+        });
+        let (mut w, online) = setup_at(&url);
+        let mut donation = operation_artifacts(TypeOfTransition::Transfer);
+        donation.batch_info.as_mut().unwrap().donation = true;
+        w.transfer_artifacts.insert(signed.clone(), donation);
+        let idx = seed_batch(&w, &signed, TransferStatus::Initiated, false, None);
+        let res = block_on(w.send_end_db_update_only(online, psbt)).unwrap();
+        assert_eq!(
+            (res.txid, res.batch_transfer_idx, status(&w, idx)),
+            (signed, idx, TransferStatus::WaitingConfirmations)
+        );
+    }
+
     fn link_end_err(wallet: &mut Wallet, online: &Online, psbt: &str) -> Error {
         block_on(wallet.link_end(online.clone(), psbt.to_string())).unwrap_err()
     }
@@ -14470,7 +14681,7 @@ mod send_end_tests {
 
     #[test]
     fn link_end_refuses_other_operation() {
-        let (psbt, txid) = dummy_psbt();
+        let (psbt, unsigned, txid) = two_txid_psbt();
         let (mut wallet, online) = setup();
         wallet
             .transfer_artifacts
@@ -14483,7 +14694,7 @@ mod send_end_tests {
         let res = block_on(wallet.burn_end(online.clone(), psbt.clone())).unwrap_err();
         assert_eq!(res, Error::WrongOperation { txid: txid.clone() });
         let res = send_end_err(&mut wallet, &online, &psbt);
-        assert_eq!(res, Error::WrongOperation { txid: txid.clone() });
+        assert_eq!(res, Error::WrongOperation { txid: unsigned });
         assert!(wallet.transfer_artifacts.contains_key(&txid));
     }
 
@@ -14770,7 +14981,8 @@ mod send_end_tests {
     }
 
     // After a dry-run burn begin, the end registers the change before it broadcasts it. The
-    // transfer keeps the begin time, records its consignment hash and needs no encryption.
+    // transfer keeps the begin time, records its consignment hash and needs no encryption. The
+    // end uses the signed TXID.
     #[test]
     fn dry_run_burn_end_registers_change_before_broadcast() {
         let (mut wallet, online) = rgb_op_setup(2);
@@ -14800,8 +15012,15 @@ mod send_end_tests {
         .unwrap();
         let after = now().unix_timestamp();
         assert!(begin.batch_transfer_idx.is_none());
-        let signed = wallet.sign_psbt(begin.psbt, None).unwrap();
-        let tx = Psbt::from_str(&signed).unwrap().unsigned_tx;
+        let mut psbt = Psbt::from_str(&wallet.sign_psbt(begin.psbt, None).unwrap()).unwrap();
+        // a scriptSig makes the signed TXID differ from the unsigned one
+        psbt.inputs[0].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51]));
+        let unsigned = psbt.unsigned_tx.compute_txid().to_string();
+        let tx = psbt.clone().extract_tx().unwrap();
+        let txid = tx.compute_txid().to_string();
+        assert_ne!(unsigned, txid);
+        let artifacts = wallet.transfer_artifacts[&unsigned].clone();
+        wallet.transfer_artifacts.insert(txid.clone(), artifacts);
         let first = wallet
             .get_first_address(KeychainKind::External)
             .unwrap()
@@ -14811,12 +15030,34 @@ mod send_end_tests {
             .iter()
             .position(|o| o.script_pubkey == first)
             .unwrap() as u32;
-        let txid = tx.compute_txid().to_string();
         expect_registered_at_broadcast(&wallet, &txid, vout);
         crate::utils::CLOCK_OFFSET.with(|o| o.set(100));
-        block_on(wallet.burn_end(online, signed)).unwrap();
+        let res = block_on(wallet.burn_end(online, psbt.to_string())).unwrap();
         crate::utils::CLOCK_OFFSET.with(|o| o.set(0));
         assert_checked_at_broadcast();
+        let ords = wallet
+            .rgb_runtime()
+            .unwrap()
+            .stock
+            .as_store()
+            .all_witness_ords()
+            .unwrap();
+        let got = (
+            ords.contains_key(&RgbTxid::from_str(&unsigned).unwrap()),
+            res.txid,
+            wallet
+                ._get_outgoing_batch_transfer(&txid)
+                .unwrap()
+                .map(|b| b.status),
+            ords.get(&RgbTxid::from_str(&txid).unwrap()).copied(),
+        );
+        let want = (
+            false,
+            txid.clone(),
+            Some(TransferStatus::WaitingConfirmations),
+            Some(WitnessOrd::Tentative),
+        );
+        assert_eq!(got, want);
         let transfers = wallet
             .list_transfers(
                 AssetFilter::Id(asset.asset_id.clone()),
