@@ -4182,10 +4182,15 @@ impl Wallet {
         let (inputs, usable_btc_amount) = self
             .internal_unspents()
             .filter(|u| !reserved.contains(&u.outpoint))
-            .fold((vec![], 0), |(mut inputs, sum), u| {
+            .try_fold((vec![], 0u64), |(mut inputs, sum), u| {
                 inputs.push(u.outpoint);
-                (inputs, sum + u.txout.value.to_sat())
-            });
+                let sum =
+                    sum.checked_add(u.txout.value.to_sat())
+                        .ok_or_else(|| Error::Internal {
+                            details: s!("total UTXO value cannot exceed u64::MAX"),
+                        })?;
+                Ok::<_, Error>((inputs, sum))
+            })?;
         let utxo_size = size.unwrap_or(UTXO_SIZE);
         if utxo_size == 0 {
             return Err(Error::InvalidAmountZero);
@@ -6026,7 +6031,9 @@ impl Wallet {
                 validation_status
                     .ops_dag
                     .as_ref()
-                    .expect("build_ops_dag is true"),
+                    .ok_or_else(|| Error::Internal {
+                        details: s!("no operations DAG to check against the reject list"),
+                    })?,
                 &reject_opouts,
                 &allow_opouts,
                 &received.clone().into_keys().collect(),
@@ -7825,10 +7832,9 @@ impl Wallet {
     /// Whether one of the inputs of the TX of an outgoing transfer has been spent by another
     /// confirmed transaction, so that the TX can never confirm.
     fn tx_inputs_spent_elsewhere(&self, batch_transfer: &DbBatchTransfer) -> Result<bool, Error> {
-        let txid = batch_transfer
-            .txid
-            .as_ref()
-            .expect("batch transfer should have a TXID");
+        let Some(txid) = &batch_transfer.txid else {
+            return Ok(false);
+        };
         let tx = self.signed_tx(txid)?;
         let inputs: HashSet<BdkOutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
         Ok(self.bdk_wallet.transactions().any(|wallet_tx| {
@@ -12685,6 +12691,25 @@ mod send_end_tests {
         batch_idx
     }
 
+    #[test]
+    fn tx_inputs_spent_elsewhere_without_a_txid() {
+        let (wallet, _) = setup();
+        let batch = DbBatchTransfer {
+            idx: 1,
+            txid: None,
+            status: TransferStatus::WaitingCounterparty,
+            created_at: 0,
+            updated_at: 0,
+            expiration: None,
+            min_confirmations: 1,
+            operation_secret_key: None,
+            broadcast_deadline: None,
+            retention_deadline: None,
+            unsigned_psbt: None,
+        };
+        assert_eq!(wallet.tx_inputs_spent_elsewhere(&batch), Ok(false));
+    }
+
     // An outgoing batch of one proxy recipient (`recipient_pubkey()`), registered on the sender
     // proxy `sender_proxy` with the operation key `OPERATION_SEED`.
     fn seed_outgoing(
@@ -14117,6 +14142,21 @@ mod send_end_tests {
     }
 
     pub(super) fn fund_vanilla(wallet: &mut Wallet, sats: u64) {
+        fund_vanilla_outputs(wallet, &[sats]);
+    }
+
+    // One TX with one internal output for each amount.
+    fn fund_vanilla_outputs(wallet: &mut Wallet, sats: &[u64]) {
+        let output = sats
+            .iter()
+            .map(|sats| TxOut {
+                value: BdkAmount::from_sat(*sats),
+                script_pubkey: wallet
+                    ._get_new_address(KeychainKind::Internal)
+                    .unwrap()
+                    .script_pubkey(),
+            })
+            .collect();
         let tx = BdkTransaction {
             version: BdkTxVersion::TWO,
             lock_time: BdkLockTime::ZERO,
@@ -14124,13 +14164,7 @@ mod send_end_tests {
                 previous_output: OutPoint::new(Txid::from_byte_array([1; 32]), 0),
                 ..Default::default()
             }],
-            output: vec![TxOut {
-                value: BdkAmount::from_sat(sats),
-                script_pubkey: wallet
-                    ._get_new_address(KeychainKind::Internal)
-                    .unwrap()
-                    .script_pubkey(),
-            }],
+            output,
         };
         wallet.bdk_wallet.apply_unconfirmed_txs([(tx, 1)]);
     }
@@ -15279,6 +15313,20 @@ mod send_end_tests {
             unspents,
             &mut SelectedInputs::default(),
             MAX_UTXO_ASSET_ALLOCATIONS,
+        );
+    }
+
+    #[test]
+    fn create_utxos_input_sum_past_u64_max() {
+        let (mut wallet, online) = setup();
+        fund_vanilla_outputs(&mut wallet, &[u64::MAX, 1]);
+        let res =
+            block_on(wallet.create_utxos_begin(online, false, false, None, None, 1, true, false));
+        assert_eq!(
+            res,
+            Err(Error::Internal {
+                details: s!("total UTXO value cannot exceed u64::MAX")
+            })
         );
     }
 
@@ -19770,6 +19818,86 @@ mod bfa_tests {
             block_on(wallet._get_reject_list_async(&source)),
             Err(Error::NoEvmRpcUrl { chain_id: 31337 })
         ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn received_reject_list_check_needs_the_ops_dag() {
+        use crate::api::evm::REJECT_LIST_LENGTH_SELECTOR;
+        use crate::api::evm::tests::*;
+        use crate::wallet::offline::test_wallet::make_test_wallet;
+
+        // A transfer with no bundles, from the BFA issuance. The slice skips the file magic.
+        let mut data = &include_bytes!("../../tests/fixtures/inspection/issuance_bfa.rgbc")[7..];
+        let contract = Contract::strict_decode(&mut StrictReader::with(StreamReader::new::<
+            FILE_MAX_LEN,
+        >(&mut data)))
+        .unwrap();
+        let consignment = RgbTransfer {
+            version: contract.version,
+            transfer: true,
+            genesis: contract.genesis,
+            bundles: Default::default(),
+        };
+        let Some(RejectListSource::Evm(EvmContract { chain_id, .. })) =
+            genesis_reject_list_source_validated(AssetSchema::Bfa, &consignment.genesis).unwrap()
+        else {
+            panic!("the BFA fixture has an EVM reject list")
+        };
+
+        let mut server = mockito::Server::new();
+        // The list is empty. The latest and finalized blocks are the same.
+        let _mocks = [
+            mock_rpc(
+                &mut server,
+                r#"{"method":"eth_blockNumber"}"#,
+                r#""result":"0x10""#,
+            ),
+            mock_finalized_block(&mut server, 0x10),
+            mock_eth_call_hits(
+                &mut server,
+                "0x10",
+                REJECT_LIST_LENGTH_SELECTOR,
+                &format!("0x{:064x}", 0),
+                2,
+            ),
+        ];
+        let mut wallet = make_test_wallet();
+        let mut online_data = OnlineData::for_test(&server.url());
+        online_data.evm_chains = HashMap::from([(
+            chain_id,
+            EvmChain {
+                rpc_url: server.url(),
+                min_mint_lock_blocks: 2,
+                max_mint_lock_blocks: 10,
+            },
+        )]);
+        wallet.online_data = Some(online_data);
+
+        let pending = consignment
+            .clone()
+            .validate_deterministic(
+                &AssetSchema::Bfa.schema_rules(),
+                &ValidationConfig {
+                    chain_net: consignment.genesis.chain_net,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let res = block_on(wallet._check_received_consignment(
+            pending,
+            &consignment,
+            RgbTxid::from_str(&"07".repeat(32)).unwrap(),
+            &HashMap::new(),
+            AssetSchema::Bfa,
+            true,
+        ));
+        assert_eq!(
+            res.err(),
+            Some(Error::Internal {
+                details: s!("no operations DAG to check against the reject list")
+            })
+        );
     }
 
     // Walk the history of an operation with no shared cache.
