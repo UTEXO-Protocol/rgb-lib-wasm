@@ -4266,9 +4266,18 @@ impl Wallet {
                 vec![]
             };
             let (schema, contract_id) = if let Some(aid) = asset_id.clone() {
-                let asset = self.database.check_asset_exists(aid.clone())?;
-                let contract_id = ContractId::from_str(&aid).expect("invalid contract ID");
-                (Some(asset.schema), Some(contract_id))
+                let contract_id =
+                    ContractId::from_str(&aid).map_err(|e| Error::InvalidInvoice {
+                        details: format!("invalid RGB contract ID: {e}"),
+                    })?;
+                // A first receive may name a contract before its validated genesis is in stock.
+                // The consignment must still match this contract when the transfer is accepted.
+                let schema = match self.database.check_asset_exists(aid) {
+                    Ok(asset) => Some(asset.schema),
+                    Err(Error::AssetNotFound { .. }) => None,
+                    Err(error) => return Err(error),
+                };
+                (schema, Some(contract_id))
             } else {
                 (None, None)
             };
@@ -6016,6 +6025,51 @@ mod receive_expiration_tests {
             .with_body(r#"{"jsonrpc":"2.0","id":null,"result":true}"#)
             .create();
         (server, vec![info, prepare])
+    }
+
+    #[test]
+    fn first_receive_can_bind_an_unknown_contract_without_btc() {
+        let mut wallet = make_test_wallet();
+        let online = online(&mut wallet);
+        let (server, _mocks) = proxy_with_quota(1, 100);
+        let asset_id = "rgb:UZssdm5T-OMTf7W6-6M6Ro1V-z2GYTAB-18xfcg1-uKe8F74";
+        assert!(matches!(
+            wallet.database.check_asset_exists(asset_id.to_owned()),
+            Err(Error::AssetNotFound { .. })
+        ));
+
+        let received = crate::block_on(wallet.witness_receive(
+            Some(online.clone()),
+            Some(asset_id.to_owned()),
+            Assignment::Any,
+            now().unix_timestamp() as u64 + 3600,
+            vec![format!("rpc://{}", server.host_with_port())],
+            1,
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+        let invoice = Invoice::new(received.invoice).unwrap().invoice_data();
+        assert_eq!(invoice.asset_id.as_deref(), Some(asset_id));
+        assert!(invoice.public_key.is_some());
+        assert!(!received.recipient_id.is_empty());
+
+        add_fake_txos(&wallet);
+        let blinded = crate::block_on(wallet.blind_receive(
+            Some(online),
+            Some(asset_id.to_owned()),
+            Assignment::Any,
+            now().unix_timestamp() as u64 + 3600,
+            vec![format!("rpc://{}", server.host_with_port())],
+            3,
+            None,
+            None,
+        ))
+        .unwrap();
+        let invoice = Invoice::new(blinded.invoice).unwrap().invoice_data();
+        assert_eq!(invoice.asset_id.as_deref(), Some(asset_id));
+        assert!(invoice.public_key.is_some());
     }
 
     #[test]
