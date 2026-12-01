@@ -82,18 +82,27 @@ fn nia_listed(wallet: &Wallet) -> Vec<(String, Balance)> {
 async fn import_contract_then_receive() {
     let (mut a, a_on, asset_id, consignment, txid) = nia_consignment().await;
     let (mut b, b_on) = online_wallet(vec![AssetSchema::Nia]).await;
-    let endpoints = vec![transport_endpoint(PROXY_URL)];
-
-    let unknown = witness_rcv(
+    // The invoice can be bound to the contract before it has been imported.
+    let receive = witness_rcv(
         &mut b,
         &b_on,
         Some(asset_id.clone()),
         Assignment::Fungible(300),
         default_rcv_expiration(),
-        endpoints.clone(),
+        vec![transport_endpoint(PROXY_URL)],
     )
-    .await;
-    assert!(matches!(unknown, Err(Error::AssetNotFound { .. })));
+    .await
+    .unwrap();
+    let invoice = Invoice::new(receive.invoice.clone()).unwrap();
+    assert_eq!(invoice.invoice_data().asset_id, Some(asset_id.clone()));
+    assert_eq!(
+        invoice.invoice_data().public_key,
+        Some(receive.public_key.clone())
+    );
+    assert!(matches!(
+        b.database.check_asset_exists(asset_id.clone()),
+        Err(Error::AssetNotFound { .. })
+    ));
 
     assert_no_partial_change(&mut b, "save_new_asset", 0, async |w| {
         w.save_new_asset(b_on.clone(), consignment.clone(), txid.clone())
@@ -144,21 +153,8 @@ async fn import_contract_then_receive() {
             .any(|c| c.to_string() == asset_id)
     );
 
-    // a witness invoice for the asset needs no BTC
+    // The pre-import witness invoice remains usable with no BTC after reload.
     assert!(b.list_unspents(None, false, true).await.unwrap().is_empty());
-    let receive = witness_rcv(
-        &mut b,
-        &b_on,
-        Some(asset_id.clone()),
-        Assignment::Fungible(300),
-        default_rcv_expiration(),
-        endpoints,
-    )
-    .await
-    .unwrap();
-    let invoice = Invoice::new(receive.invoice.clone()).unwrap();
-    assert_eq!(invoice.invoice_data().asset_id, Some(asset_id.clone()));
-
     let rid = receive.recipient_id;
     let recipient_map = HashMap::from([(
         asset_id.clone(),
