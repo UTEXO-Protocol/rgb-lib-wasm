@@ -653,6 +653,11 @@ pub enum Error {
     #[error("Burn request with zero amount")]
     NoBurnAmount,
 
+    /// The consignment has claims (mint locks) to confirm, but no claim resolver was provided (see
+    /// [`validate_consignment_with_resolver`](crate::no_wallet::validate_consignment_with_resolver))
+    #[error("No claim resolver provided to confirm the consignment's claims")]
+    NoClaimResolver,
+
     /// No consignment found
     #[error("No consignment found")]
     NoConsignment,
@@ -679,6 +684,11 @@ pub enum Error {
     /// Cannot issue an asset with zero mint rights
     #[error("Issuance request with zero mint rights")]
     NoMintRights,
+
+    /// The asset has a reject list, but no reject list resolver was provided to read it (see
+    /// [`validate_consignment_with_resolver`](crate::no_wallet::validate_consignment_with_resolver))
+    #[error("No reject list resolver provided to read the asset's reject list")]
+    NoRejectListResolver,
 
     /// Cannot create a wallet with no supported schemas
     #[error("Cannot create a wallet with no supported schemas")]
@@ -1311,5 +1321,20 @@ mod tests {
         );
         let e: Error = ClaimResolverError::Validation(ValidationError::UnknownClaim).into();
         assert!(matches!(e, Error::Internal { .. }));
+    }
+
+    #[test]
+    fn resolver_error_codes_in_ts() {
+        const TYPES_TS: &str = include_str!("../bindings/wasm/src/types.d.ts");
+        for (e, code) in [
+            (Error::NoClaimResolver, "NoClaimResolver"),
+            (Error::NoRejectListResolver, "NoRejectListResolver"),
+        ] {
+            assert_eq!(serde_json::to_value(&e).unwrap().as_str(), Some(code));
+            assert!(
+                TYPES_TS.contains(&format!("| \"{code}\"")),
+                "{code} missing from types.d.ts"
+            );
+        }
     }
 }

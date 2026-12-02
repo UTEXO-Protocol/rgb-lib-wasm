@@ -8,6 +8,8 @@ pub(crate) mod spv;
 #[cfg(feature = "esplora")]
 pub(crate) mod validation;
 
+#[cfg(feature = "esplora")]
+pub use crate::api::evm::{EvmRejectList, EvmRejectListEntry};
 pub use inspection::{
     BundleFilter, ConsignmentInspection, Opout, RgbBridgeLocationInfo, RgbEvmContractInfo,
     RgbGenesisInfo, RgbInputInfo, RgbInspection, RgbMediaInfo, RgbOperationInfo, RgbOutputInfo,
@@ -19,8 +21,9 @@ pub(crate) use inspection::{bundle_info, fascia_inspection, parse_fascia};
 pub use spv::{SpvProofFill, WitnessWithoutProof, fill_spv_proofs};
 #[cfg(feature = "esplora")]
 pub use validation::{
-    ConsignmentValidation, ValidatedWitness, ValidationOptions, ValidationWarning,
-    WitnessValidationStatus, validate_consignment,
+    ConsignmentValidation, RejectListSource, ResolveRejectList, ValidatedWitness,
+    ValidationOptions, ValidationWarning, WitnessValidationStatus, validate_consignment,
+    validate_consignment_with_resolver,
 };
 
 /// Indexer the wallet connects to. See [`OnlineOptions::indexer_config`](crate::wallet::OnlineOptions::indexer_config).

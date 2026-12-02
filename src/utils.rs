@@ -1041,16 +1041,20 @@ pub(crate) fn spv_proof_from_esplora(proof: esplora_client::MerkleProof) -> Opti
 
 /// Offchain resolver variant for wasm32.
 ///
-/// Checks the consignment first for the specific witness ID, then falls back to PreFetchResolver.
+/// Checks the consignment first for the specific witness ID, then falls back to the fallback
+/// resolver.
 #[cfg(feature = "esplora")]
-pub(crate) struct OffchainResolverWasm<'a, 'cons, const TRANSFER: bool> {
+pub(crate) struct OffchainResolverWasm<'a, 'cons, R: ResolveWitness + ?Sized, const TRANSFER: bool>
+{
     pub(crate) witness_id: Option<RgbTxid>,
     pub(crate) consignment: &'cons Consignment<TRANSFER>,
-    pub(crate) fallback: &'a PreFetchResolver,
+    pub(crate) fallback: &'a R,
 }
 
 #[cfg(feature = "esplora")]
-impl<const TRANSFER: bool> ResolveWitness for OffchainResolverWasm<'_, '_, TRANSFER> {
+impl<R: ResolveWitness + ?Sized, const TRANSFER: bool> ResolveWitness
+    for OffchainResolverWasm<'_, '_, R, TRANSFER>
+{
     fn resolve_witness(&self, witness_id: RgbTxid) -> Result<WitnessStatus, WitnessResolverError> {
         if Some(witness_id) != self.witness_id {
             return self.fallback.resolve_witness(witness_id);

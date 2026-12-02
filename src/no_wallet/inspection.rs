@@ -226,6 +226,16 @@ pub enum RgbRejectListInfo {
     Evm(RgbEvmContractInfo),
 }
 
+#[cfg(feature = "esplora")]
+impl From<RejectListSource> for RgbRejectListInfo {
+    fn from(source: RejectListSource) -> Self {
+        match source {
+            RejectListSource::Url(url) => Self::Url(url),
+            RejectListSource::Evm(contract) => Self::Evm((&contract).into()),
+        }
+    }
+}
+
 impl From<RejectListLocation> for RgbRejectListInfo {
     fn from(location: RejectListLocation) -> Self {
         match location {
@@ -361,7 +371,9 @@ pub fn inspect_consignment(
 }
 
 /// Read a validated consignment file (`ValidConsignment::load_file` of rgb-ops) from bytes.
-fn valid_consignment<const TRANSFER: bool>(mut data: &[u8]) -> Option<Consignment<TRANSFER>> {
+pub(crate) fn valid_consignment<const TRANSFER: bool>(
+    mut data: &[u8],
+) -> Option<Consignment<TRANSFER>> {
     let mut magic = [0u8; 7];
     data.read_exact(&mut magic).ok()?;
     let expected: &[u8; 3] = if TRANSFER { b"VTF" } else { b"VCO" };
