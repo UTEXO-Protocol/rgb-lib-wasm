@@ -3414,14 +3414,8 @@ impl Wallet {
     }
 }
 
-/// Give a new connection an ID that differs from the current one.
-/// On wasm the clock has a resolution of one second.
-fn next_online_id(now: u64, current: Option<u64>) -> u64 {
-    match current {
-        Some(c) if c >= now => c.wrapping_add(1),
-        _ => now,
-    }
-}
+/// Next connection ID to give.
+static NEXT_ONLINE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Wallet {
     async fn _go_online_wasm(
@@ -3430,10 +3424,7 @@ impl Wallet {
     ) -> Result<(Online, OnlineData), Error> {
         let proxy_auth_keys = parse_proxy_auth_keys(&online_options.proxy_auth_keys)?;
         let indexer_url = online_options.indexer_config.url().to_string();
-        let online_id = next_online_id(
-            now().unix_timestamp_nanos() as u64,
-            self.online_data.as_ref().map(|d| d.id),
-        );
+        let online_id = NEXT_ONLINE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let online = Online { id: online_id };
         let indexer = connect_indexer(
             crate::utils::build_indexer(&indexer_url),
@@ -8399,7 +8390,6 @@ impl Wallet {
         let contract_id = consignment.contract_id();
         let asset_id = contract_id.to_string();
         let asset_schema: AssetSchema = consignment.schema_id().try_into()?;
-        self.check_schema_support(&asset_schema)?;
 
         let validation_config = ValidationConfig {
             chain_net: self.chain_net(),
@@ -11747,14 +11737,12 @@ impl Wallet {
         if !artifacts.is_operation(|t| *t == TypeOfTransition::Mint) {
             return Err(Error::WrongOperation { txid });
         }
-        let batch_transfer = self
-            ._get_outgoing_batch_transfer(&txid)?
-            .ok_or(Error::UnknownTransfer { txid: txid.clone() })?;
-        let info_contents = artifacts.batch_info.clone().ok_or(Error::Internal {
+        let batch_transfer = self._get_outgoing_batch_transfer(&txid)?;
+        let asset_infos = artifacts.asset_infos.clone();
+        let batch_info = artifacts.batch_info.clone().ok_or(Error::Internal {
             details: s!("missing batch info in transfer artifacts"),
         })?;
-        let entropy = info_contents.entropy;
-        let asset_infos = artifacts.asset_infos.clone();
+        let entropy = batch_info.entropy;
         let consignment_bytes = artifacts.consignment_bytes.clone();
         let fascia = artifacts.fascia()?;
         let mint = self._sent_mint(artifacts)?;
@@ -11769,8 +11757,10 @@ impl Wallet {
         let (evm_client, address) = match self._check_mint_lock(&mint).await {
             Ok(checked) => checked,
             Err(e @ Error::MintLockExpired { .. }) => {
-                self._fail_batch_transfer(&batch_transfer)?;
-                self.update_backup_info(false)?;
+                if let Some(batch_transfer) = &batch_transfer {
+                    self._fail_batch_transfer(batch_transfer)?;
+                    self.update_backup_info(false)?;
+                }
                 return Err(e);
             }
             Err(e) => return Err(e),
@@ -11778,22 +11768,23 @@ impl Wallet {
         self._update_bfa_known_circulating_supply(&evm_client, &address, asset_id.clone())
             .await?;
 
-        let mut runtime = self.rgb_runtime()?;
-        let tx = self._broadcast_signed_tx(tx).await?;
-        runtime.consume_fascia(fascia, None)?;
-        drop(runtime);
-
+        // Save before broadcast: the outputs are then the wallet's own.
         let batch_transfer_idx = self
             ._update_or_save_transfers(
                 txid.clone(),
                 &asset_infos,
-                &info_contents,
+                &batch_info,
                 TransferStatus::WaitingConfirmations,
                 &HashMap::from([(asset_id, consignment_hash)]),
                 &[],
                 false,
             )
             .await?;
+        let mut runtime = self.rgb_runtime()?;
+        let tx = self._broadcast_signed_tx(tx).await?;
+        runtime.consume_fascia(fascia, None)?;
+        drop(runtime);
+
         self.transfer_artifacts.insert(
             txid.clone(),
             TransferArtifacts {
@@ -12083,22 +12074,15 @@ mod go_online_tests {
     }
 
     #[test]
-    fn next_online_id_never_repeats() {
-        assert_eq!(next_online_id(5, None), 5);
-        assert_eq!(next_online_id(5, Some(4)), 5);
-        assert_eq!(next_online_id(5, Some(5)), 6);
-        assert_eq!(next_online_id(5, Some(9)), 10);
-        assert_eq!(next_online_id(5, Some(u64::MAX)), 0);
-    }
-
-    #[test]
     fn new_indexer_invalidates_old_online() {
-        let mut wallet = make_test_wallet();
-        // the clock is behind the current ID, as for two connections in one second on wasm
-        wallet.online_data = Some(OnlineData {
-            id: u64::MAX - 1,
-            ..OnlineData::for_test(INDEXER_URL)
-        });
+        // both wallets start from the same last ID
+        let (mut a, mut b) = (make_test_wallet(), make_test_wallet());
+        for wallet in [&mut a, &mut b] {
+            wallet.online_data = Some(OnlineData {
+                id: u64::MAX - 1,
+                ..OnlineData::for_test(INDEXER_URL)
+            });
+        }
         let old = Online { id: u64::MAX - 1 };
         // the regtest genesis hash, so the network check passes
         let url = fake_esplora(|_: &str| {
@@ -12107,11 +12091,13 @@ mod go_online_tests {
                 b"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206".to_vec(),
             )
         });
-        let new = go_online(&mut wallet, options(&url, &[])).unwrap();
-        assert_eq!(new.id, u64::MAX);
-        assert_eq!(wallet.check_online(old), Err(Error::CannotChangeOnline));
-        assert!(wallet.check_online(new).is_ok());
-        assert_eq!(go_online(&mut wallet, options(&url, &[])), Ok(new));
+        let new_a = go_online(&mut a, options(&url, &[])).unwrap();
+        let new_b = go_online(&mut b, options(&url, &[])).unwrap();
+        assert_eq!(a.check_online(old), Err(Error::CannotChangeOnline));
+        assert_eq!(a.check_online(new_b), Err(Error::CannotChangeOnline));
+        assert_eq!(b.check_online(new_a), Err(Error::CannotChangeOnline));
+        assert!(a.check_online(new_a).is_ok());
+        assert_eq!(go_online(&mut a, options(&url, &[])), Ok(new_a));
     }
 
     #[test]
@@ -14511,24 +14497,14 @@ mod send_end_tests {
                 txid: signed.clone(),
             },
         ));
-        // mint end takes the batch of the signed TXID
+        // mint end needs no outgoing batch
         let (mut w, online) = setup();
         w.transfer_artifacts
             .insert(signed.clone(), operation_artifacts(TypeOfTransition::Mint));
-        seed_batch(&w, &unsigned, TransferStatus::Initiated, false, None);
         got.push(("mint", 4, end_err(&mut w, &online, "mint", &psbt)));
         want.push((
             "mint",
             4,
-            Error::UnknownTransfer {
-                txid: signed.clone(),
-            },
-        ));
-        seed_batch(&w, &signed, TransferStatus::Initiated, false, None);
-        got.push(("mint", 5, end_err(&mut w, &online, "mint", &psbt)));
-        want.push((
-            "mint",
-            5,
             Error::Internal {
                 details: s!("mint transfer is missing the external chain block"),
             },

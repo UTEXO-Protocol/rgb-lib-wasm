@@ -1413,9 +1413,7 @@ impl Wallet {
             return Err(Error::NoMaxAllocationsPerUtxo);
         }
         let key = idb_key_for(&PathBuf::from(&wallet_data.data_dir).join(&keys.master_fingerprint));
-        let snapshot = super::idb_store::load_snapshot(&key)
-            .await
-            .map_err(|details| Error::Database { details })?;
+        let snapshot = super::idb_store::load_snapshot(&key).await?;
         let save = match &snapshot {
             Some(snapshot) => {
                 let stored = &snapshot.manifest;
@@ -1445,8 +1443,7 @@ impl Wallet {
     ) -> Result<Self, Error> {
         let key = idb_key_for(&PathBuf::from(data_dir).join(master_fingerprint));
         let snapshot = super::idb_store::load_snapshot(&key)
-            .await
-            .map_err(|details| Error::Database { details })?
+            .await?
             .ok_or(Error::InexistentWalletManifest { path: key })?;
         if snapshot.manifest.master_fingerprint != master_fingerprint {
             return Err(Error::FingerprintMismatch);
@@ -5113,19 +5110,11 @@ impl Wallet {
                 chain_net.chain_hash().to_bytes(),
             ));
 
-        let bdk_wallet = match wallet_params.load_wallet(&mut bdk_database) {
-            Ok(Some(wallet)) => wallet,
-            Ok(None) => {
-                return Err(Error::Database {
-                    details: s!("persisted BDK changeset did not contain a loadable wallet"),
-                });
-            }
-            Err(error) => {
-                return Err(Error::Database {
-                    details: format!("failed to load persisted BDK wallet: {error}"),
-                });
-            }
-        };
+        let bdk_wallet = wallet_params
+            .load_wallet(&mut bdk_database)?
+            .ok_or_else(|| Error::Database {
+                details: s!("persisted BDK changeset did not contain a loadable wallet"),
+            })?;
         Ok((bdk_database, bdk_wallet))
     }
 
@@ -5962,6 +5951,22 @@ mod keys_and_settings_tests {
         let (_, got_sk) = WalletManifest::new(&wd, &SinglesigKeys::from_keys(&keys, None))
             .into_parts(s!("dir"), None);
         assert_eq!(got_sk.vanilla_keychain, Some(0));
+    }
+
+    #[test]
+    fn load_bdk_errors_map() {
+        use crate::wallet::offline::test_wallet::{make_test_wallet, make_test_wallet_on_network};
+
+        let a = make_test_wallet();
+        assert!(matches!(
+            a.load_bdk(make_test_wallet().bdk_changeset()).err(),
+            Some(Error::Internal { .. })
+        ));
+        let testnet = make_test_wallet_on_network(a.keys.clone(), BitcoinNetwork::Testnet);
+        assert!(matches!(
+            a.load_bdk(testnet.bdk_changeset()).err(),
+            Some(Error::BitcoinNetworkMismatch)
+        ));
     }
 }
 

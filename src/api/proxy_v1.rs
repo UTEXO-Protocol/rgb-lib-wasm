@@ -491,8 +491,9 @@ pub(crate) fn lookup_answer<R>(
 
 impl ProxyClient {
     pub(crate) fn new(base_url: &str) -> Result<Self, Error> {
+        let client = RestClient::builder().build()?;
         Ok(Self {
-            client: RestClient::new(),
+            client,
             base_url: base_url.to_string(),
         })
     }

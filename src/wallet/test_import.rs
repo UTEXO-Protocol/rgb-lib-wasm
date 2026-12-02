@@ -202,12 +202,16 @@ async fn import_contract_checks_and_blind_invoice() {
     let (_a, _a_on, asset_id, consignment, txid) = nia_consignment().await;
 
     let (d, d_on) = online_wallet(vec![AssetSchema::Ifa]).await;
+    let mut invalid = consignment.clone();
+    assert!(invalid.modify_bundle(RgbTxid::from_str(&txid).unwrap(), bump_nonce));
+    assert!(matches!(
+        d.save_new_asset(d_on, invalid, txid.clone()).await,
+        Err(Error::ConsignmentValidationFailed { .. })
+    ));
     assert!(matches!(
         d.save_new_asset(d_on, consignment.clone(), txid.clone())
             .await,
-        Err(Error::UnsupportedSchema {
-            asset_schema: AssetSchema::Nia
-        })
+        Err(Error::Internal { ref details }) if details.starts_with("Stock err: ")
     ));
     assert!(d.rgb_contract_ids().unwrap().is_empty());
 

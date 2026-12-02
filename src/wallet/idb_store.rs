@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use rgbstd::persistence::Stock;
 
 use crate::{
+    Error,
     database::{memory_db::InMemoryDb, rgb_store::MemRgbStore},
     utils::MemStock,
 };
@@ -234,16 +235,44 @@ async fn load_value(key: &str) -> Result<Option<JsValue>, String> {
         .map_err(|e| format!("IndexedDB get error: {e:?}"))
 }
 
+#[derive(Deserialize)]
+struct ManifestVersion {
+    version: u8,
+}
+
+#[derive(Deserialize)]
+struct SnapshotVersion {
+    manifest: ManifestVersion,
+}
+
+/// Decode a snapshot. Check the manifest version first, as rgb-lib does.
+pub(crate) fn decode_snapshot(json: &str) -> Result<WalletSnapshot, Error> {
+    let decode_err = |e: serde_json::Error| Error::Database {
+        details: format!("Deserialize error: {e}"),
+    };
+    let version = serde_json::from_str::<SnapshotVersion>(json)
+        .map_err(decode_err)?
+        .manifest
+        .version;
+    if version != super::offline::WALLET_MANIFEST_VERSION {
+        return Err(Error::UnsupportedWalletManifestVersion {
+            version: version.to_string(),
+        });
+    }
+    serde_json::from_str(json).map_err(decode_err)
+}
+
 /// Load a wallet snapshot from IndexedDB for the given key.
-pub(crate) async fn load_snapshot(key: &str) -> Result<Option<WalletSnapshot>, String> {
-    match load_value(key).await? {
+pub(crate) async fn load_snapshot(key: &str) -> Result<Option<WalletSnapshot>, Error> {
+    match load_value(key)
+        .await
+        .map_err(|details| Error::Database { details })?
+    {
         Some(js_val) => {
-            let json_str = js_val
-                .as_string()
-                .ok_or_else(|| "IndexedDB value is not a string".to_string())?;
-            let snapshot: WalletSnapshot =
-                serde_json::from_str(&json_str).map_err(|e| format!("Deserialize error: {e}"))?;
-            Ok(Some(snapshot))
+            let json_str = js_val.as_string().ok_or_else(|| Error::Database {
+                details: "IndexedDB value is not a string".to_string(),
+            })?;
+            Ok(Some(decode_snapshot(&json_str)?))
         }
         None => Ok(None),
     }
@@ -262,6 +291,19 @@ mod tests {
     use rgbstd::containers::ConsignmentExt;
     use rgbstd::contract::IssuerWrapper;
     use schemata::NonInflatableAsset;
+
+    #[test]
+    fn decode_snapshot_checks_version_first() {
+        assert!(matches!(
+            decode_snapshot(r#"{"manifest":{"version":2}}"#),
+            Err(Error::UnsupportedWalletManifestVersion { ref version }) if version == "2"
+        ));
+        assert!(matches!(
+            decode_snapshot(r#"{"manifest":{"version":1}}"#),
+            Err(Error::Database { .. })
+        ));
+        assert!(matches!(decode_snapshot("x"), Err(Error::Database { .. })));
+    }
 
     #[test]
     fn stock_serialize_round_trip_empty() {

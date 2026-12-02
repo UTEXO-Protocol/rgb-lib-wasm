@@ -186,6 +186,8 @@ await wallet.sync(online, { keychain: 'Colored', strategy: 'FastSync' });
 await wallet.sync(online, { keychain: { Vanilla: { lookback: 20 } }, strategy: 'FastSync' });
 ```
 
+Each `goOnline` takes its `Online` `id` from a process-wide counter, so the handle of another wallet gives `CannotChangeOnline`.
+
 ### Creating UTXOs
 
 RGB allocations live on UTXOs. Before issuing or receiving assets you need colored UTXOs:
@@ -272,6 +274,8 @@ An invoice with a quota above 1 is reusable: it can receive that number of trans
 - `refresh` finds each payment on the proxies and creates one transfer for it.
 - The wallet keeps the invoice, and the outputs it pays, until the proxies drop its transfers.
 - A quota of 0, a quota above 1 with no transport endpoints, or a blind quota above the limit fails with `Invalid quota: <details>`.
+
+A BFA mint claim is checked against the EVM bridge before validation, because the validator is synchronous and the browser fetches only asynchronously. The wallet reads the locks in order and stops where rgb-lib stops: at the first expired lock or the first failed read.
 
 ### Parsing invoices
 

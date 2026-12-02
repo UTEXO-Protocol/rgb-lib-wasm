@@ -282,7 +282,7 @@ async fn drain_to_reservation_interaction() {
 
     // a drain spends the reserved inputs too, so it cannot reserve them
     let res = drain_begin(&mut w, &online).await;
-    assert!(matches!(res, Err(Error::Internal { .. })), "{res:?}");
+    assert!(matches!(res, Err(Error::Database { .. })), "{res:?}");
     assert_eq!(reserved(&w), before);
     assert_eq!(pending(&w), pending_before);
 }
@@ -300,7 +300,7 @@ async fn drain_to_repeated_begin_fails() {
         .await
         .unwrap();
     let res = w.drain_to_begin(online.clone(), address, 1, false).await;
-    assert!(matches!(res, Err(Error::Internal { .. })), "{res:?}");
+    assert!(matches!(res, Err(Error::Database { .. })), "{res:?}");
     let txid = txid_of(&first);
     row(&w, &txid);
     assert_eq!(reserved(&w), inputs_of(&first));

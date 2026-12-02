@@ -15,6 +15,7 @@ use crate::no_wallet::{
 use crate::no_wallet::{
     ValidatedWitness, ValidationOptions, WitnessValidationStatus, validate_consignment,
 };
+use crate::wallet::idb_store::load_snapshot;
 use crate::wallet::offline::MOCK_ISSUE_MEDIA;
 use crate::wallet::offline::test_wallet::{assert_no_partial_change, state_but_bdk};
 use crate::wallet::online::assert_aborted_restores;
@@ -118,6 +119,24 @@ async fn mint_end(
 ) -> Result<OperationResult, Error> {
     let signed = minter.sign_psbt(res.psbt.clone(), None).unwrap();
     minter.mint_end(minter_online.clone(), signed).await
+}
+
+/// Remove the batch with `idx` and its colorings, as the wallet deletes a batch. Keep the
+/// artifacts.
+fn del_batch(wallet: &Wallet, idx: i32) {
+    for at in wallet.database.iter_asset_transfers().unwrap() {
+        if at.batch_transfer_idx == idx {
+            wallet.database.del_coloring(at.idx).unwrap();
+        }
+    }
+    let bt = wallet
+        .database
+        .iter_batch_transfers()
+        .unwrap()
+        .into_iter()
+        .find(|bt| bt.idx == idx)
+        .unwrap();
+    wallet.database.del_batch_transfer(&bt).unwrap();
 }
 
 /// Mint `amount` of `asset_id` to a blinded UTXO of `receiver` and settle it. Return the
@@ -232,14 +251,64 @@ async fn bfa_mint_reused_invoice() {
     expected.sort();
     assert_eq!(opids, expected);
 
-    // both mints complete once their locks are final
+    // both mints complete once their locks are final, also when the outgoing batch is gone
     lock_mint(&bridge, &res_1, MINT_AMOUNT).await;
     lock_mint(&bridge, &res_2, MINT_AMOUNT).await;
     refresh(&mut b, &b_online).await;
-    for res in [&res_1, &res_2] {
-        mint_end(&mut a, &a_online, res).await.unwrap();
-    }
+    mint_end(&mut a, &a_online, &res_1).await.unwrap();
+    del_batch(&a, res_2.batch_transfer_idx);
+    let end = mint_end(&mut a, &a_online, &res_2).await.unwrap();
+
+    // the saved wallet has the new outgoing batch, its colorings and the consignment hash
+    let saved = load_snapshot(&a.idb_key()).await.unwrap().unwrap();
+    let db_data = saved.db.get_db_data(false).unwrap();
+    let sent = db_data
+        .batch_transfers
+        .iter()
+        .find(|bt| bt.idx == end.batch_transfer_idx)
+        .unwrap();
+    assert!(
+        !sent
+            .incoming(&db_data.asset_transfers, &db_data.transfers)
+            .unwrap()
+    );
+    assert_eq!(sent.txid, Some(end.txid.clone()));
+    assert_eq!(sent.status, TransferStatus::WaitingConfirmations);
+    let asset_transfers: Vec<i32> = db_data
+        .asset_transfers
+        .iter()
+        .filter(|at| at.batch_transfer_idx == end.batch_transfer_idx)
+        .map(|at| at.idx)
+        .collect();
+    assert!(
+        db_data
+            .colorings
+            .iter()
+            .any(|c| asset_transfers.contains(&c.asset_transfer_idx))
+    );
+    let consignment = a.transfer_artifacts[&end.txid].consignment_bytes.borrow()[&asset_id].clone();
+    let hash = hex::encode(sha256_digest(&consignment));
+    let outgoing: Vec<_> = db_data
+        .transfers
+        .iter()
+        .filter(|t| asset_transfers.contains(&t.asset_transfer_idx) && !t.incoming)
+        .collect();
+    assert!(!outgoing.is_empty());
+    assert!(
+        outgoing
+            .iter()
+            .all(|t| t.consignment_hash.as_ref() == Some(&hash))
+    );
+
     settle_both(&mut a, &a_online, &mut b, &b_online).await;
+    let sent = a
+        .database
+        .iter_batch_transfers()
+        .unwrap()
+        .into_iter()
+        .find(|bt| bt.idx == end.batch_transfer_idx)
+        .unwrap();
+    assert_eq!(sent.status, TransferStatus::Settled);
     assert_eq!(
         b.get_asset_balance(asset_id).unwrap().settled,
         MINT_AMOUNT * 2
@@ -1537,6 +1606,20 @@ async fn bfa_mint_lock_before_block() {
     assert!(
         matches!(result, Err(Error::CannotEndTransfer { .. })),
         "{result:?}"
+    );
+    // with no outgoing batch, the mint still expires and no batch comes back
+    del_batch(&a, res.batch_transfer_idx);
+    let result = mint_end(&mut a, &a_online, &res).await;
+    assert!(
+        matches!(result, Err(Error::MintLockExpired { ref opid, .. }) if *opid == res.details.opid),
+        "{result:?}"
+    );
+    assert!(
+        a.database
+            .iter_batch_transfers()
+            .unwrap()
+            .iter()
+            .all(|bt| bt.idx != res.batch_transfer_idx)
     );
 
     // no lock before the block: the receiver fails the mint once the blocks before it are
