@@ -1060,9 +1060,6 @@ pub(crate) enum InternalError {
     #[error("PSBT parse error: {0}")]
     PsbtParse(#[from] bdk_wallet::bitcoin::psbt::PsbtParseError),
 
-    #[error("TXO already reserved")]
-    ReservedTxoExists,
-
     #[error("RGB load error: {0}")]
     RgbLoad(#[from] rgbstd::containers::LoadError),
 
@@ -1178,9 +1175,22 @@ impl From<rgbinvoice::TransportParseError> for Error {
     }
 }
 
+impl From<bdk_wallet::LoadError> for Error {
+    fn from(e: bdk_wallet::LoadError) -> Self {
+        match e {
+            bdk_wallet::LoadError::Mismatch(bdk_wallet::LoadMismatch::Genesis { .. }) => {
+                Error::BitcoinNetworkMismatch
+            }
+            _ => Error::Internal {
+                details: e.to_string(),
+            },
+        }
+    }
+}
+
 impl From<bdk_wallet::CreateWithPersistError<std::convert::Infallible>> for Error {
     fn from(e: bdk_wallet::CreateWithPersistError<std::convert::Infallible>) -> Self {
-        Error::IO {
+        Error::Internal {
             details: e.to_string(),
         }
     }
@@ -1189,12 +1199,17 @@ impl From<bdk_wallet::CreateWithPersistError<std::convert::Infallible>> for Erro
 impl From<bdk_wallet::LoadWithPersistError<std::convert::Infallible>> for Error {
     fn from(e: bdk_wallet::LoadWithPersistError<std::convert::Infallible>) -> Self {
         match e {
-            bdk_wallet::LoadWithPersistError::InvalidChangeSet(
-                bdk_wallet::LoadError::Mismatch(bdk_wallet::LoadMismatch::Genesis { .. }),
-            ) => Error::BitcoinNetworkMismatch,
-            _ => Error::IO {
-                details: e.to_string(),
-            },
+            bdk_wallet::LoadWithPersistError::Persist(e) => match e {},
+            bdk_wallet::LoadWithPersistError::InvalidChangeSet(e) => Error::from(e),
+        }
+    }
+}
+
+#[cfg(feature = "esplora")]
+impl From<reqwest::Error> for Error {
+    fn from(e: reqwest::Error) -> Self {
+        Error::RestClientBuild {
+            details: e.to_string(),
         }
     }
 }
@@ -1301,6 +1316,29 @@ mod tests {
                 details: s!("Stock err: AbsentValidWitness")
             }
         );
+    }
+
+    #[test]
+    fn bdk_errors_map() {
+        use bdk_wallet::CreateWithPersistError;
+        use std::convert::Infallible;
+
+        assert!(matches!(
+            Error::from(CreateWithPersistError::<Infallible>::Descriptor(
+                bdk_wallet::descriptor::DescriptorError::InvalidDescriptorCharacter(0)
+            )),
+            Error::Internal { .. }
+        ));
+    }
+
+    #[cfg(feature = "esplora")]
+    #[test]
+    fn reqwest_errors_map() {
+        let e = reqwest::Client::new().get("not a url").build().unwrap_err();
+        assert!(matches!(
+            Error::from(e),
+            Error::RestClientBuild { ref details } if !details.is_empty()
+        ));
     }
 
     #[test]

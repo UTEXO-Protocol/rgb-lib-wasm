@@ -76,8 +76,7 @@ impl RejectListClient {
         let mut resp = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(CLIENT_TIMEOUT)
-            .build()
-            .map_err(Self::req_err)?
+            .build()?
             .get(&self.base_url)
             .send()
             .await

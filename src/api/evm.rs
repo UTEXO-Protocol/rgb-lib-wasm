@@ -44,18 +44,14 @@ pub(crate) struct EvmClient {
 
 fn strip_hex_prefix<'a>(value: &'a str, what: &str) -> Result<&'a str, Error> {
     value.strip_prefix("0x").ok_or_else(|| Error::Network {
-        details: format!("invalid EVM {what}: missing 0x prefix"),
+        details: format!("invalid EVM {what} {value}: missing 0x prefix"),
     })
 }
 
 fn parse_quantity(value: &str, what: &str) -> Result<u64, Error> {
     u64::from_str_radix(strip_hex_prefix(value, what)?, 16).map_err(|e| Error::Network {
-        details: format!("invalid EVM {what}: {e}"),
+        details: format!("invalid EVM {what} {value}: {e}"),
     })
-}
-
-fn parse_block_number(hex_block: &str) -> Result<u64, Error> {
-    parse_quantity(hex_block, "block number")
 }
 
 /// Decode the ABI word (32 bytes) at word `index` of the `0x`-prefixed hex `data`.
@@ -286,6 +282,24 @@ impl EvmClient {
         Error::Network { details }
     }
 
+    /// Hide the value in `err` when the value repeats part of the RPC URL.
+    fn hide_node_value(&self, value: &str, what: &str, err: Error) -> Error {
+        if self.url_parts().iter().any(|p| value.contains(p.as_str())) {
+            Error::Network {
+                details: format!(
+                    "invalid EVM {what}: <value hidden: it holds part of the RPC URL>"
+                ),
+            }
+        } else {
+            err
+        }
+    }
+
+    /// Parse a quantity from the node. Hide the value when it repeats part of the RPC URL.
+    fn node_quantity(&self, value: &str, what: &str) -> Result<u64, Error> {
+        parse_quantity(value, what).map_err(|e| self.hide_node_value(value, what, e))
+    }
+
     fn null_result(method: &str) -> Error {
         Error::Network {
             details: format!("{method} returned null result"),
@@ -334,7 +348,7 @@ impl EvmClient {
 
     /// EIP-155 chain ID of the chain the node is on (`eth_chainId`).
     pub(crate) async fn chain_id(&self) -> Result<u64, Error> {
-        parse_quantity(
+        self.node_quantity(
             &self.rpc::<_, String>("eth_chainId", NO_PARAMS).await?,
             "chain ID",
         )
@@ -342,15 +356,23 @@ impl EvmClient {
 
     /// Number of the latest block (`eth_blockNumber`).
     pub(crate) async fn block_number(&self) -> Result<u64, Error> {
-        parse_block_number(&self.rpc::<_, String>("eth_blockNumber", NO_PARAMS).await?)
+        self.node_quantity(
+            &self.rpc::<_, String>("eth_blockNumber", NO_PARAMS).await?,
+            "block number",
+        )
     }
 
     /// Number of the latest finalized block.
     pub(crate) async fn finalized_block_number(&self) -> Result<u64, Error> {
-        let header: BlockHeader = self
-            .rpc("eth_getBlockByNumber", ("finalized", false))
-            .await?;
-        parse_block_number(&header.number)
+        let method = "eth_getBlockByNumber";
+        let header: Option<BlockHeader> = self
+            .try_rpc(method, ("finalized", false))
+            .await?
+            .map_err(|err| self.rpc_error(method, err))?;
+        let header = header.ok_or_else(|| Error::Network {
+            details: s!("the node reports no finalized block"),
+        })?;
+        self.node_quantity(&header.number, "block number")
     }
 
     /// Check that the node serves what confirming mints needs: the latest finalized block and the
@@ -396,7 +418,9 @@ impl EvmClient {
             return Ok(None);
         }
         // compare the exact hex length: trailing data is refused
-        if strip_hex_prefix(&result, "ABI data")?.len() != 64 {
+        let hex = strip_hex_prefix(&result, "ABI data")
+            .map_err(|e| self.hide_node_value(&result, "ABI data", e))?;
+        if hex.len() != 64 {
             return Err(abi_error("unexpected getFundsInBlock result size"));
         }
         // the record is the block plus one, zero means there is none
@@ -607,9 +631,8 @@ pub(crate) struct MintClaimResolver {
 }
 
 impl MintClaimResolver {
-    /// Fetch the lock status of each of `claims` from the bridge at `location`, as of one finalized
-    /// block read once for all the claims. Fetch none when
-    /// the node is on another chain, which the claim resolution then reports.
+    /// Read the locks in order at one finalized block. Stop at the first expired lock.
+    /// Fetch none when the node is on another chain.
     pub(crate) async fn fetch(
         client: &EvmClient,
         location: &BridgeLocation,
@@ -636,12 +659,13 @@ impl MintClaimResolver {
             let status = client
                 .mint_lock_status(address, &lock_id, *amount, *before_block, finalized_block)
                 .await?;
-            if status == MintLockStatus::Expired {
-                resolver.expired.insert(*opid);
-            }
             resolver
                 .statuses
                 .insert((lock_id, *amount, *before_block), status);
+            if status == MintLockStatus::Expired {
+                resolver.expired.insert(*opid);
+                break;
+            }
         }
         Ok(resolver)
     }
@@ -848,6 +872,17 @@ pub(crate) mod tests {
         assert!(
             matches!(result, Err(Error::Network { ref details }) if details == "eth_chainId error -32601: not found")
         );
+
+        // a value that holds no part of the URL is reported
+        let client = EvmClient::new("http://node.example/v3/PATHKEY");
+        assert!(matches!(
+            client.node_quantity("7a69", "chain ID"),
+            Err(Error::Network { ref details }) if details == "invalid EVM chain ID 7a69: missing 0x prefix"
+        ));
+        assert!(matches!(
+            client.node_quantity("0xzz", "chain ID"),
+            Err(Error::Network { ref details }) if details.starts_with("invalid EVM chain ID 0xzz: ")
+        ));
     }
 
     #[test]
@@ -1131,6 +1166,28 @@ pub(crate) mod tests {
                 "{result:?}"
             );
         }
+        // an ABI result is not reported
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("POST", mockito::Matcher::Any)
+            .with_body(r#"{"jsonrpc":"2.0","id":1,"result":"PATHKEY"}"#)
+            .expect(1)
+            .create();
+        let url = format!(
+            "http://USERKEY:PASSKEY@{}/v3/PATHKEY?key=QUERYKEY",
+            server.host_with_port()
+        );
+        let result = block_on(EvmClient::new(&url).funds_in_block(
+            &EvmAddress::default(),
+            &LockId::from([1u8; 32]),
+            7,
+            None,
+        ));
+        mock.assert();
+        assert!(
+            matches!(result, Err(Error::Network { ref details }) if !details.contains("PATHKEY")),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -1175,6 +1232,12 @@ pub(crate) mod tests {
         assert!(
             matches!(result, Err(Error::InvalidEvmRpcUrl { ref details })
                 if details.contains("cannot read the state") && details.ends_with("missing trie node")),
+            "{result:?}"
+        );
+        let result = check(r#""result":null"#, no_code, 0);
+        assert!(
+            matches!(result, Err(Error::InvalidEvmRpcUrl { ref details })
+                if details.contains("the node reports no finalized block")),
             "{result:?}"
         );
         check(finalized, no_code, 1).unwrap();
@@ -1419,6 +1482,8 @@ pub(crate) mod tests {
             claim(8, 0x30),
             claim_in(other_witness_id, 7, 0x30),
             claim(7, 0x11),
+            // after the expired lock: not fetched
+            claim(9, 0x30),
         ];
         // the lock of 7 recorded in block 0x11, read as of the finalized block 0x20
         let mut server = mockito::Server::new();
@@ -1467,7 +1532,7 @@ pub(crate) mod tests {
         other_tx_no_record.assert();
         // a claim not fetched is an issue
         assert!(matches!(
-            resolver.is_confirmed(&location, &claim(9, 0x30)),
+            resolver.is_confirmed(&location, &claims[4]),
             Err(ClaimResolverError::ResolverIssue(_))
         ));
 

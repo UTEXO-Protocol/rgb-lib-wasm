@@ -989,7 +989,7 @@ impl InMemoryDb {
         outpoints: Vec<Outpoint>,
         reserved_for_vanilla: Option<i32>,
         reserved_for_colored: Option<i32>,
-    ) -> Result<(), InternalError> {
+    ) -> Result<(), Error> {
         let mut reserved_txos = self.reserved_txos.borrow_mut();
         let len = reserved_txos.len();
         for Outpoint { txid, vout } in outpoints {
@@ -998,7 +998,9 @@ impl InMemoryDb {
                 .any(|r| r.txid == txid && r.vout == vout)
             {
                 reserved_txos.truncate(len);
-                return Err(InternalError::ReservedTxoExists);
+                return Err(Error::Database {
+                    details: format!("TXO {txid}:{vout} already reserved"),
+                });
             }
             reserved_txos.push(DbReservedTxo {
                 txid,
@@ -2766,11 +2768,11 @@ mod tests {
         // a TXO has one reservation only
         assert!(matches!(
             db.set_reserved_txos(vec![input(2), input(1)], None, Some(1)),
-            Err(InternalError::ReservedTxoExists)
+            Err(Error::Database { .. })
         ));
         assert!(matches!(
             db.set_reserved_txos(vec![input(2), input(2)], None, Some(1)),
-            Err(InternalError::ReservedTxoExists)
+            Err(Error::Database { .. })
         ));
         assert_eq!(db.iter_reserved_txos().unwrap(), reserved);
         let (row, rows) = db
