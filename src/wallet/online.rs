@@ -8,8 +8,6 @@ const SCHEMAS_SUPPORTING_INFLATION: [database::enums::AssetSchema; 1] = [AssetSc
 const SCHEMAS_SUPPORTING_BURN: [database::enums::AssetSchema; 2] =
     [AssetSchema::Ifa, AssetSchema::Bfa];
 
-const TRANSFER_DATA_FILE: &str = "transfer_data.txt";
-
 pub(crate) const UTXO_SIZE: u32 = 1000;
 pub(crate) const UTXO_NUM: u8 = 5;
 
@@ -17,8 +15,6 @@ pub(crate) const MIN_FEE_RATE: u64 = 1;
 
 pub(crate) const MIN_BLOCK_ESTIMATION: u16 = 1;
 pub(crate) const MAX_BLOCK_ESTIMATION: u16 = 1008;
-
-const FASCIA_MAX_LEN: usize = amplify::confinement::U32;
 
 #[cfg(test)]
 thread_local! {
@@ -112,30 +108,6 @@ enum PrepareTransferPsbtResult {
     Success(BeginOperationData),
 }
 
-type TransferEndData = (
-    Psbt,
-    String,
-    PathBuf,
-    InfoBatchTransfer,
-    BTreeMap<String, InfoAssetTransfer>,
-);
-
-/// Collection of different RGB assignments.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
-pub struct AssignmentsCollection {
-    /// Fungible assignments
-    pub fungible: u64,
-    /// Non-fungible assignments
-    pub non_fungible: bool,
-    /// Inflation assignments
-    pub inflation: u64,
-    /// Link right assignment
-    pub link: bool,
-    /// Mint rights
-    pub mint: u64,
-}
-
 impl AssignmentsCollection {
     fn add_fungible(&mut self, amt: u64) {
         self.fungible += amt;
@@ -213,13 +185,6 @@ impl AssignmentsCollection {
         }
         true
     }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-struct AssetSpend {
-    input_outpoints: Vec<Outpoint>,
-    assignments_collected: AssignmentsCollection,
-    input_btc_amt: u64,
 }
 
 /// The UTXOs selected as inputs of an operation, with the number and the total amount of the
@@ -560,293 +525,8 @@ pub struct SendDetails {
     pub is_donation: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct BtcChange {
-    vout: u32,
-    amount: u64,
-}
-
-// map spent outpoint to assignments
-type TxoAssignments = HashMap<BdkOutPoint, Vec<Assignment>>;
-
-#[derive(Clone, Deserialize, Serialize)]
-pub(crate) struct InfoBatchTransfer {
-    btc_change: Option<BtcChange>,
-    /// Allocations moved along by spending their UTXO, by asset ID and spent outpoint, each with
-    /// where it goes
-    extra_allocations: ExtraAllocations,
-    donation: bool,
-    min_confirmations: u8,
-    expiration_timestamp: Option<i64>,
-    /// the time of the begin step
-    created_at: i64,
-    entropy: u64,
-    /// the key of the operation, one per operation and shared across all recipients
-    operation_secret_key: Option<Vec<u8>>,
-    /// the sender's own proxy endpoint, where the recipients post their ACK
-    sender_transport_endpoint: Option<String>,
-    /// BIP-174 bytes of the unsigned PSBT the _begin step returns
-    unsigned_psbt: Option<Vec<u8>>,
-}
-
-impl std::fmt::Debug for InfoBatchTransfer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InfoBatchTransfer")
-            .field("btc_change", &self.btc_change)
-            .field("extra_allocations", &self.extra_allocations)
-            .field("donation", &self.donation)
-            .field("min_confirmations", &self.min_confirmations)
-            .field("expiration_timestamp", &self.expiration_timestamp)
-            .field("created_at", &self.created_at)
-            .field("entropy", &self.entropy)
-            .field(
-                "operation_secret_key",
-                &self.operation_secret_key.as_ref().map(|_| crate::REDACTED),
-            )
-            .field("sender_transport_endpoint", &self.sender_transport_endpoint)
-            .finish()
-    }
-}
-
-/// The reject and allow opouts of a reject list.
-pub(crate) type RejectList = (HashSet<Opout>, HashSet<Opout>);
-
 /// The reject and allow opouts of each reject list fetched by an operation.
 type RejectLists = HashMap<RejectListSource, RejectList>;
-
-/// Parse a URL list: one opout per line, `!` marks an allow, the last line for an opout wins.
-/// Trim lines, skip empty ones, and count invalid ones.
-pub(crate) fn parse_reject_list(list: &str) -> (RejectList, usize) {
-    let mut opout_map = HashMap::new();
-    let mut invalid = 0;
-    for line in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let (is_allow, opout_str) = line.strip_prefix("!").map_or((false, line), |s| (true, s));
-        match Opout::from_str(opout_str) {
-            Ok(opout) => {
-                opout_map.insert(opout, is_allow);
-            }
-            Err(_) => invalid += 1,
-        }
-    }
-    let (mut reject, mut allow) = (HashSet::new(), HashSet::new());
-    for (opout, allowed) in opout_map {
-        if allowed {
-            allow.insert(opout);
-        } else {
-            reject.insert(opout);
-        }
-    }
-    ((reject, allow), invalid)
-}
-
-/// The latest finalized entry for an opout decides it.
-/// A pending reject also rejects it.
-/// A pending allow does not count until final, as a reorg can drop or reorder it.
-pub(crate) fn reject_list_from_evm(list: &EvmRejectList) -> Result<RejectList, Error> {
-    if list.finalized > list.entries.len() {
-        return Err(Error::InvalidRejectList {
-            details: format!(
-                "{} finalized entries reported out of {}",
-                list.finalized,
-                list.entries.len()
-            ),
-        });
-    }
-    let entries = list
-        .entries
-        .iter()
-        .map(|e| {
-            Opout::from_str(&e.opout)
-                .map(|opout| (opout, e.reject))
-                .map_err(|_| Error::InvalidRejectList {
-                    details: format!("invalid opout {}", e.opout),
-                })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let (finalized, pending) = entries.split_at(list.finalized);
-    let finalized = finalized.iter().copied().collect::<HashMap<_, _>>();
-    let mut reject = pending
-        .iter()
-        .filter(|(_, reject)| *reject)
-        .map(|(opout, _)| *opout)
-        .collect::<HashSet<_>>();
-    let mut allow = HashSet::new();
-    for (opout, rejected) in finalized {
-        if rejected {
-            reject.insert(opout);
-        } else if !reject.contains(&opout) {
-            allow.insert(opout);
-        }
-    }
-    Ok((reject, allow))
-}
-
-/// Return where the reject list of the asset is published, if any.
-/// The genesis is already validated, so an invalid global is an internal error.
-pub(crate) fn genesis_reject_list_source_validated(
-    asset_schema: AssetSchema,
-    genesis: &Genesis,
-) -> Result<Option<RejectListSource>, Error> {
-    let global = |global_type: GlobalStateType| {
-        genesis
-            .globals
-            .get(&global_type)
-            .and_then(|values| values.first())
-            .map(|value| value.to_inner())
-    };
-    let source = match asset_schema {
-        AssetSchema::Bfa => global(GS_REJECT_LIST)
-            .map(RejectListLocation::from_strict_serialized)
-            .transpose()
-            .map(|location| location.map(RejectListSource::from)),
-        AssetSchema::Ifa => global(GS_REJECT_LIST_URL)
-            .map(RejectListUrl::from_strict_serialized)
-            .transpose()
-            .map(|url| url.map(|url| RejectListSource::Url(url.to_string()))),
-        AssetSchema::Nia => Ok(None),
-    };
-    source.map_err(|e| Error::Internal {
-        details: format!("invalid reject list in a validated genesis: {e}"),
-    })
-}
-
-/// The opouts among `check_opouts` with a rejected opout on an unshielded path.
-pub(crate) fn rejected_opouts(
-    ops_dag: &OpsDag,
-    reject_opouts: &HashSet<Opout>,
-    allow_opouts: &HashSet<Opout>,
-    check_opouts: &HashSet<Opout>,
-) -> Result<HashSet<Opout>, Error> {
-    let mut to_reject = HashSet::new();
-    // Shared by the walks: a common history is walked once.
-    let mut rejected = HashMap::new();
-
-    // for each opout we are checking, traverse its ancestor chain
-    for check_opout in check_opouts {
-        // allow shields this path upward: do not traverse this branch further
-        if allow_opouts.contains(check_opout) {
-            continue;
-        }
-        // encountering a reject opout on an unshielded path: reject
-        if reject_opouts.contains(check_opout) {
-            to_reject.insert(*check_opout);
-            continue;
-        }
-        let op_node = ops_dag.op_node(&check_opout.op).ok_or(Error::Internal {
-            details: s!("opout not found in DAG"),
-        })?;
-
-        if history_rejected(ops_dag, reject_opouts, allow_opouts, op_node, &mut rejected) {
-            to_reject.insert(*check_opout);
-        }
-    }
-    Ok(to_reject)
-}
-
-/// Whether an opout the reject list rejects is on an unshielded path, caching each operation.
-fn history_rejected(
-    ops_dag: &OpsDag,
-    reject_opouts: &HashSet<Opout>,
-    allow_opouts: &HashSet<Opout>,
-    start: NodeIndex,
-    rejected: &mut HashMap<NodeIndex, bool>,
-) -> bool {
-    // Depth first. An operation settles after the operations it spends from.
-    let mut stack = vec![start];
-    while let Some(&node) = stack.last() {
-        if rejected.contains_key(&node) {
-            stack.pop();
-            continue;
-        }
-        let base = stack.len();
-        let mut node_rejected = false;
-        for (spent_opout, parent) in ops_dag.spent_opouts(node) {
-            // An allow opout shields this branch.
-            if allow_opouts.contains(&spent_opout) {
-                continue;
-            }
-            if reject_opouts.contains(&spent_opout) || rejected.get(&parent) == Some(&true) {
-                node_rejected = true;
-                break;
-            }
-            if !rejected.contains_key(&parent) {
-                stack.push(parent);
-            }
-        }
-        if node_rejected {
-            stack.truncate(base);
-        } else if stack.len() > base {
-            // Settle the parents first, then come back.
-            continue;
-        }
-        rejected.insert(node, node_rejected);
-        stack.pop();
-    }
-    rejected[&start]
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-struct AssetInfo {
-    contract_id: ContractId,
-    schema: AssetSchema,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub(crate) struct InfoAssetTransfer {
-    asset_info: AssetInfo,
-    recipients: Vec<LocalRecipient>,
-    asset_spend: AssetSpend,
-    original_assignments_needed: AssignmentsCollection,
-    assignments_needed: AssignmentsCollection,
-    assignments_spent: TxoAssignments,
-    main_transition: TypeOfTransition,
-    burn_reason: Option<BurnReason>,
-    /// External chain block the lock of a mint has to be included before
-    before_block: Option<u64>,
-    /// Contract a link links the asset to
-    linked_to_contract: Option<ContractId>,
-    beneficiaries_witness: Vec<ExplicitSeal<RgbTxid>>,
-    beneficiaries_blinded: Vec<SecretSeal>,
-    /// Where each allocation of the change of the asset goes
-    change_destinations: Vec<(Assignment, ChangeDestination)>,
-}
-
-/// Where an allocation moved to the RGB change of an operation goes.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
-pub(crate) enum ChangeDestination {
-    /// The new Bitcoin output created by the operation to hold RGB change
-    BtcChange,
-    /// A pre-existing UTXO
-    Utxo(Outpoint),
-}
-
-// asset ID -> spent outpoint -> moved allocations, each with where it goes
-type ExtraAllocations = HashMap<String, HashMap<BdkOutPoint, Vec<(Assignment, ChangeDestination)>>>;
-
-impl InfoAssetTransfer {
-    /// OpIds of the transitions to explicitly request when consigning from `fascia`: a burn or a
-    /// link has no beneficiary, so its transition is selected by OpId, while the others are
-    /// selected by their beneficiaries
-    fn requested_opids(&self, fascia: &Fascia) -> Vec<OpId> {
-        let transition_type = match self.main_transition {
-            TypeOfTransition::Burn => TS_BURN,
-            TypeOfTransition::Link => TS_LINK,
-            _ => return vec![],
-        };
-        fascia
-            .bundles()
-            .get(&self.asset_info.contract_id)
-            .map(|bundle| {
-                bundle
-                    .known_transitions
-                    .iter()
-                    .filter(|kt| kt.transition.transition_type == transition_type)
-                    .map(|kt| kt.opid)
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-}
 
 /// The outcome of [`Wallet::_resolve_claims`].
 enum ClaimsResolution {
@@ -863,24 +543,7 @@ enum ClaimsResolution {
     },
 }
 
-/// In-memory storage for transfer artifacts (replaces filesystem directories).
-#[derive(Clone, Default, Deserialize, Serialize)]
-pub(crate) struct TransferArtifacts {
-    pub(crate) batch_info: Option<InfoBatchTransfer>,
-    pub(crate) asset_infos: BTreeMap<String, InfoAssetTransfer>,
-    pub(crate) consignment_bytes: std::cell::RefCell<HashMap<String, Vec<u8>>>,
-    /// Signed TX of an outgoing transfer (consensus-encoded), saved to broadcast it once the transfer is accepted
-    pub(crate) signed_tx: Option<Vec<u8>>,
-    pub(crate) fascia: Option<Vec<u8>>,
-}
-
 impl TransferArtifacts {
-    fn fascia(&self) -> Result<Fascia, Error> {
-        fascia_from_bytes(self.fascia.clone().ok_or(Error::Internal {
-            details: s!("missing fascia in transfer artifacts"),
-        })?)
-    }
-
     /// Whether the main transition of every asset transfer of these artifacts is accepted.
     fn is_operation(&self, is_main_transition: impl Fn(&TypeOfTransition) -> bool) -> bool {
         !self.asset_infos.is_empty()
@@ -908,17 +571,6 @@ async fn get_ack_signed(
 
 pub(crate) fn tx_inputs(tx: &BdkTransaction) -> Vec<Outpoint> {
     tx.input.iter().map(|i| i.previous_output.into()).collect()
-}
-
-fn fascia_from_bytes(fascia_bytes: Vec<u8>) -> Result<Fascia, Error> {
-    Fascia::from_strict_serialized::<FASCIA_MAX_LEN>(Confined::try_from(fascia_bytes).map_err(
-        |e| Error::Internal {
-            details: e.to_string(),
-        },
-    )?)
-    .map_err(|e| Error::Internal {
-        details: e.to_string(),
-    })
 }
 
 fn decode_signed_tx(tx_bytes: &[u8]) -> Result<BdkTransaction, Error> {
@@ -954,63 +606,6 @@ pub(crate) fn paying_mint_opid(
         .iter()
         .find(|kt| kt.transition.transition_type == TS_MINT && receiving_ops.contains(&kt.opid))
         .map(|kt| kt.opid)
-}
-
-/// The claims (mint locks) of a consignment left to confirm.
-pub(crate) struct PendingClaims {
-    pub(crate) bridge_location: BridgeLocation,
-    pub(crate) claims: Vec<Claim>,
-}
-
-/// The claims of a pending consignment. A schema without mints gives
-/// [`Error::ConsignmentValidationFailed`].
-pub(crate) fn pending_claims<const TRANSFER: bool>(
-    pending: &mut PendingConsignment<TRANSFER>,
-    asset_schema: AssetSchema,
-) -> Result<Option<PendingClaims>, Error> {
-    let claims: Vec<Claim> = pending.pending().unresolved_claims().cloned().collect();
-    if claims.is_empty() {
-        return Ok(None);
-    }
-    if !asset_schema.supports_mint() {
-        return Err(Error::ConsignmentValidationFailed {
-            details: format!("{asset_schema} schema does not support claims"),
-        });
-    }
-    let bridge_location = BridgedFungibleAsset::bridge_location(&pending.consignment().genesis)
-        .map_err(|e| Error::Internal {
-            details: format!("unexpected bridge location error: {e}"),
-        })?;
-    Ok(Some(PendingClaims {
-        bridge_location,
-        claims,
-    }))
-}
-
-/// Confirm the claims. Return the ones not confirmed yet. An expired mint gives
-/// [`Error::MintLockExpired`].
-pub(crate) fn resolve_claims<const TRANSFER: bool, R: ResolveClaim>(
-    pending: &mut PendingConsignment<TRANSFER>,
-    checked: &CheckedClaimResolver<R>,
-    claims: &[Claim],
-    is_expired: impl Fn(&OpId) -> bool,
-) -> Result<Vec<OpId>, Error> {
-    let mut unconfirmed = vec![];
-    for claim in claims {
-        match pending.resolve_claim(checked, claim) {
-            Ok(()) => {}
-            Err(ClaimResolverError::Unconfirmed(opid)) if is_expired(&opid) => {
-                let Claim::Lock { before_block, .. } = claim;
-                return Err(Error::MintLockExpired {
-                    opid: opid.to_string(),
-                    before_block: *before_block,
-                });
-            }
-            Err(ClaimResolverError::Unconfirmed(opid)) => unconfirmed.push(opid),
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(unconfirmed)
 }
 
 /// Prefetch the SPV proof headers. Prefetch the status of each witness without a valid proof,
@@ -1095,43 +690,6 @@ async fn witness_status(
         },
     };
     Ok(Ok(WitnessStatus::Resolved(tx, ord)))
-}
-
-/// Check the inputs and outputs of the terminal operations against the reject list.
-pub(crate) fn check_terminal_opouts<const TRANSFER: bool>(
-    consignment: &ValidConsignment<TRANSFER>,
-    reject_opouts: &HashSet<Opout>,
-    allow_opouts: &HashSet<Opout>,
-) -> Result<(), Error> {
-    let terminal_ops = consignment.terminal_ops();
-    let mut origins = HashSet::new();
-    for KnownTransition { opid, transition } in consignment
-        .bundles
-        .iter()
-        .flat_map(|wb| wb.bundle.known_transitions.iter())
-        .filter(|kt| terminal_ops.contains(&kt.opid))
-    {
-        origins.extend(transition.inputs.iter().copied());
-        for (ass_type, typed) in transition.assignments.iter() {
-            for no in 0..typed.len_u16() {
-                origins.insert(Opout::new(*opid, *ass_type, no));
-            }
-        }
-    }
-    let ops_dag = consignment
-        .validation_status()
-        .ops_dag
-        .as_ref()
-        .ok_or_else(|| Error::Internal {
-            details: s!("no operations DAG to check against the reject list"),
-        })?;
-    let rejected = rejected_opouts(ops_dag, reject_opouts, allow_opouts, &origins)?;
-    if rejected.is_empty() {
-        return Ok(());
-    }
-    let mut opouts: Vec<String> = rejected.iter().map(|o| o.to_string()).collect();
-    opouts.sort();
-    Err(Error::ConsignmentRejected { opouts })
 }
 
 /// Whether a received mint pays what the invoice requests. A mint pays only a fungible amount.
@@ -2418,31 +1976,6 @@ impl Wallet {
             .update_batch_transfer(&mut updated_batch_transfer)?)
     }
 
-    pub(crate) fn extract_received_assignments(
-        &self,
-        consignment: &RgbTransfer,
-        witness_id: RgbTxid,
-        vout: Option<u32>,
-        known_concealed: Option<SecretSeal>,
-    ) -> HashMap<Opout, Assignment> {
-        consignment
-            .bundles
-            .iter()
-            .find(|bundle| bundle.witness_id() == witness_id)
-            .map(|bundle| self.assignments_for_bundle(bundle, vout, known_concealed))
-            .unwrap_or_default()
-    }
-
-    /// Return the TX when every input is signed.
-    fn donation_signed_tx(tx: &BdkTransaction) -> Option<BdkTransaction> {
-        (!tx.input.is_empty()
-            && tx
-                .input
-                .iter()
-                .all(|i| !i.witness.is_empty() || !i.script_sig.is_empty()))
-        .then(|| tx.clone())
-    }
-
     /// The outputs spent within the consignment by its known transitions. The validation checks
     /// the inputs of a known transition, and the witness TX must close their seals, so only this
     /// wallet can spend an output paying it.
@@ -3096,7 +2629,6 @@ impl Wallet {
                         asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                         r#type: ActiveValue::Set(ColoringType::Input),
                         assignment: ActiveValue::Set(assignment.clone()),
-                        ..Default::default()
                     };
                     self.database.set_coloring(db_coloring)?;
                 }
@@ -3107,7 +2639,6 @@ impl Wallet {
                     asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                     r#type: ActiveValue::Set(ColoringType::Change),
                     assignment: ActiveValue::Set(assignment.clone()),
-                    ..Default::default()
                 };
                 self.database.set_coloring(db_coloring)?;
             }
@@ -3190,7 +2721,6 @@ impl Wallet {
                         asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                         r#type: ActiveValue::Set(ColoringType::Issue),
                         assignment: ActiveValue::Set(recipient.assignment.clone()),
-                        ..Default::default()
                     };
                     self.database.set_coloring(db_coloring)?;
                     Some(RecipientTypeFull::Witness { vout: Some(vout) })
@@ -3242,7 +2772,6 @@ impl Wallet {
                         asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                         r#type: ActiveValue::Set(ColoringType::Input),
                         assignment: ActiveValue::Set(assignment.clone()),
-                        ..Default::default()
                     };
                     self.database.set_coloring(db_coloring)?;
                     let db_coloring = DbColoringActMod {
@@ -3250,7 +2779,6 @@ impl Wallet {
                         asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                         r#type: ActiveValue::Set(ColoringType::Change),
                         assignment: ActiveValue::Set(assignment),
-                        ..Default::default()
                     };
                     self.database.set_coloring(db_coloring)?;
                 }
@@ -3829,7 +3357,7 @@ impl Wallet {
     }
 
     /// Sync all revealed scripts of both keychains.
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "wasm32"))]
     pub(crate) async fn full_sync(&mut self, online: Online) -> Result<(), Error> {
         self.sync(
             online.clone(),
@@ -3942,7 +3470,6 @@ impl Wallet {
             .set_wallet_transaction(DbWalletTransactionActMod {
                 txid: ActiveValue::Set(psbt.unsigned_tx.compute_txid().to_string()),
                 r#type: ActiveValue::Set(r#type),
-                ..Default::default()
             })?;
         self.database
             .set_reserved_txos(tx_inputs(&psbt.unsigned_tx), Some(idx), None)?;
@@ -3983,7 +3510,6 @@ impl Wallet {
                     .set_wallet_transaction(DbWalletTransactionActMod {
                         txid: ActiveValue::Set(txid),
                         r#type: ActiveValue::Set(r#type),
-                        ..Default::default()
                     })?;
             }
         }
@@ -5834,20 +5360,6 @@ impl Wallet {
         Ok(true)
     }
 
-    pub(crate) fn validation_error(e: ValidationError) -> Error {
-        match e {
-            ValidationError::InvalidConsignment(e) => Error::ConsignmentValidationFailed {
-                details: e.to_string(),
-            },
-            ValidationError::ResolverError(e) => Error::Network {
-                details: e.to_string(),
-            },
-            e => Error::Internal {
-                details: format!("unexpected consignment validation error: {e}"),
-            },
-        }
-    }
-
     /// Validate a consignment: the deterministic checks, the claims, then the witnesses.
     async fn _validate_consignment(
         &self,
@@ -7446,7 +6958,6 @@ impl Wallet {
                 asset_transfer_idx: ActiveValue::Set(asset_transfer.idx),
                 r#type: ActiveValue::Set(ColoringType::Receive),
                 assignment: ActiveValue::Set(assignment),
-                ..Default::default()
             };
             self.database.set_coloring(db_coloring)?;
         }
@@ -7482,80 +6993,6 @@ impl Wallet {
             is_mint,
         )
         .await
-    }
-
-    /// Build the consignment of each asset of an operation from its fascia.
-    async fn _consignments_from_fascia(
-        &self,
-        runtime: &mut RgbRuntime,
-        fascia: &Fascia,
-        asset_infos: &BTreeMap<String, InfoAssetTransfer>,
-    ) -> Result<HashMap<String, Vec<u8>>, Error> {
-        let mut consignments = HashMap::new();
-        for (asset_id, ti) in asset_infos {
-            let mut consignment = runtime.transfer_from_fascia(
-                ti.asset_info.contract_id,
-                ti.beneficiaries_witness.clone(),
-                ti.beneficiaries_blinded.clone(),
-                ti.requested_opids(fascia),
-                fascia,
-            )?;
-            self.attach_spv_proofs(runtime, &mut consignment, fascia.witness_id())
-                .await?;
-            let mut bytes = Vec::new();
-            consignment.save(&mut bytes)?;
-            consignments.insert(asset_id.clone(), bytes);
-        }
-        Ok(consignments)
-    }
-
-    /// Build and store the consignments of a pending send, and return them with its fascia. Reuse
-    /// the stored ones only at a send end (`signed_tx`), and for a donation only with a signed TX.
-    pub(crate) async fn _build_send_consignments(
-        &self,
-        txid: &str,
-        signed_tx: Option<&BdkTransaction>,
-    ) -> Result<(Fascia, HashMap<String, Vec<u8>>), Error> {
-        let artifacts = self
-            .transfer_artifacts
-            .get(txid)
-            .ok_or(Error::UnknownTransfer {
-                txid: txid.to_string(),
-            })?;
-        let mut fascia = artifacts.fascia()?;
-        let donation = artifacts.batch_info.as_ref().is_some_and(|b| b.donation);
-        if donation && let Some(tx) = signed_tx {
-            fascia.update_witness_tx(tx.clone());
-        }
-        let witness_id = fascia.witness_id();
-        let reusable = |bytes: &Vec<u8>| {
-            signed_tx.is_some()
-                && (!donation
-                    || RgbTransfer::load(&bytes[..]).is_ok_and(|c| {
-                        c.bundles.iter().any(|b| {
-                            b.witness_id() == witness_id
-                                && Self::donation_signed_tx(&b.tx).is_some()
-                        })
-                    }))
-        };
-        let mut consignment_bytes = artifacts.consignment_bytes.borrow().clone();
-        let missing: BTreeMap<String, InfoAssetTransfer> = artifacts
-            .asset_infos
-            .iter()
-            .filter(|(asset_id, _)| !consignment_bytes.get(*asset_id).is_some_and(reusable))
-            .map(|(asset_id, ti)| (asset_id.clone(), ti.clone()))
-            .collect();
-        if missing.is_empty() {
-            return Ok((fascia, consignment_bytes));
-        }
-        let mut runtime = self.rgb_runtime()?;
-        let built = self
-            ._consignments_from_fascia(&mut runtime, &fascia, &missing)
-            .await?;
-        drop(runtime);
-        consignment_bytes.extend(built);
-        *artifacts.consignment_bytes.borrow_mut() = consignment_bytes.clone();
-        Ok((fascia, consignment_bytes))
     }
 
     async fn _wait_ack_async(
@@ -11806,7 +11243,7 @@ impl Wallet {
     /// Begin a BFA mint of `amount` on one new UTXO, with one mint right as input, for tests only.
     ///
     /// Return the unsigned PSBT and the mint opid. Complete it with `inflate_end`.
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "wasm32"))]
     pub(crate) async fn test_mint_begin(
         &mut self,
         online: Online,
@@ -20312,7 +19749,6 @@ mod bfa_tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn reject_list_from_evm() {
-        use crate::api::evm::EvmRejectListEntry;
         use crate::api::evm::tests::{test_entry, test_opout};
 
         let reject_list = |entries: &[(u8, bool)], finalized: usize| {
@@ -20924,7 +20360,7 @@ mod bfa_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod save_new_asset_tests {
     use super::*;
     use crate::block_on;
@@ -21363,7 +20799,7 @@ mod sync_options_tests {
 }
 
 /// Abort `call` at `point`, after its work. Check that the call restores all the state.
-#[cfg(test)]
+#[cfg(all(test, target_arch = "wasm32"))]
 pub(crate) async fn assert_aborted_restores<T>(
     wallet: &mut Wallet,
     point: &'static str,
@@ -21385,7 +20821,7 @@ pub(crate) async fn assert_aborted_restores<T>(
 
 /// Abort `call` as [`assert_aborted_restores`] does, then run it again without a signal and
 /// return its result.
-#[cfg(test)]
+#[cfg(all(test, target_arch = "wasm32"))]
 pub(crate) async fn assert_abort_restores<T>(
     wallet: &mut Wallet,
     point: &'static str,
@@ -21398,7 +20834,7 @@ pub(crate) async fn assert_abort_restores<T>(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod abort_tests {
     use super::go_online_tests::options;
-    use super::send_end_tests::{dummy_psbt, fund_vanilla, seed_vanilla, setup_at};
+    use super::send_end_tests::{dummy_psbt, fund_vanilla, setup_at};
     use super::*;
     use crate::AbortController;
     use crate::wallet::offline::test_wallet::{make_test_wallet, state};

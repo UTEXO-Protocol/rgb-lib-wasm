@@ -4,13 +4,6 @@
 
 use super::*;
 
-const TIMESTAMP_FORMAT: &[time::format_description::BorrowedFormatItem] = time::macros::format_description!(
-    "[year]-[month]-[day]T[hour repr:24]:[minute]:[second].[subsecond digits:3]+00"
-);
-
-pub(crate) const RGB_RUNTIME_DIR: &str = "rgb";
-pub(crate) const LOG_FILE: &str = "log";
-
 pub(crate) const COIN_RGB_MAINNET: u32 = 827166;
 pub(crate) const COIN_RGB_TESTNET: u32 = 827167;
 pub(crate) const ACCOUNT: u8 = 0;
@@ -19,7 +12,6 @@ pub(crate) const KEYCHAIN_BTC: u8 = 0;
 
 #[cfg(feature = "esplora")]
 pub(crate) const INDEXER_STOP_GAP: usize = 20;
-#[cfg(feature = "esplora")]
 pub(crate) const INDEXER_TIMEOUT: u8 = 10;
 #[cfg(feature = "esplora")]
 pub(crate) const INDEXER_RETRIES: u8 = 3;
@@ -108,10 +100,6 @@ impl esplora_client::Sleeper for WasmSleeper {
 
 #[cfg(feature = "esplora")]
 const PROXY_V1_PROTOCOL_VERSION: &str = "1.0";
-
-pub(crate) fn adjust_canonicalization<P: AsRef<Path>>(p: P) -> String {
-    p.as_ref().display().to_string()
-}
 
 fn deserialize_str_or_number<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
@@ -599,20 +587,6 @@ pub(crate) fn check_indexer_network(
     Ok(())
 }
 
-fn convert_time_fmt_error(cause: time::error::Format) -> io::Error {
-    io::Error::other(cause)
-}
-
-fn log_timestamp(io: &mut dyn io::Write) -> io::Result<()> {
-    let now: time::OffsetDateTime = now();
-    write!(
-        io,
-        "{}",
-        now.format(TIMESTAMP_FORMAT)
-            .map_err(convert_time_fmt_error)?
-    )
-}
-
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn now() -> OffsetDateTime {
     let ms = js_sys::Date::now();
@@ -868,7 +842,6 @@ impl RgbRuntime {
             .map_err(Error::from)
     }
 
-    #[cfg(feature = "esplora")]
     pub(crate) fn transfer_from_fascia(
         &self,
         contract_id: ContractId,
@@ -1043,7 +1016,6 @@ pub(crate) fn spv_proof_from_esplora(proof: esplora_client::MerkleProof) -> Opti
 ///
 /// Checks the consignment first for the specific witness ID, then falls back to the fallback
 /// resolver.
-#[cfg(feature = "esplora")]
 pub(crate) struct OffchainResolverWasm<'a, 'cons, R: ResolveWitness + ?Sized, const TRANSFER: bool>
 {
     pub(crate) witness_id: Option<RgbTxid>,
@@ -1051,7 +1023,6 @@ pub(crate) struct OffchainResolverWasm<'a, 'cons, R: ResolveWitness + ?Sized, co
     pub(crate) fallback: &'a R,
 }
 
-#[cfg(feature = "esplora")]
 impl<R: ResolveWitness + ?Sized, const TRANSFER: bool> ResolveWitness
     for OffchainResolverWasm<'_, '_, R, TRANSFER>
 {
@@ -1535,12 +1506,6 @@ mod tests {
         let json = r#"{"value": null}"#;
         let parsed: OptionalField = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.value, None);
-    }
-
-    #[test]
-    fn adjust_canonicalization_preserves_path() {
-        let p = PathBuf::from("/tmp/foo/bar");
-        assert_eq!(adjust_canonicalization(&p), "/tmp/foo/bar");
     }
 
     #[test]

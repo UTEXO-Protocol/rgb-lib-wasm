@@ -3,21 +3,12 @@
 mod persistence {
     use crate::wallet::test_bfa::utils;
     use std::collections::HashMap;
-    use std::str::FromStr;
     use wasm_bindgen_test::*;
 
-    use AssetSchema::{Ifa, Nia};
-    use BitcoinNetwork::{Regtest, Signet};
-    use rgb_lib_wasm::bitcoin::psbt::Psbt;
     use rgb_lib_wasm::keys::{WitnessVersion, generate_keys, restore_keys};
     use rgb_lib_wasm::wallet::idb_store::{load_snapshot, save_snapshot};
-    use rgb_lib_wasm::wallet::{
-        AssetFilter, DatabaseType, Online, Recipient, SinglesigKeys, SyncKeychain, SyncOptions,
-        SyncStrategy, TransferScope, Wallet, WalletData, WitnessData,
-    };
-    use rgb_lib_wasm::{
-        AssetSchema, Assignment, BitcoinNetwork, Encryption, Error, TransferStatus,
-    };
+    use rgb_lib_wasm::wallet::{SinglesigKeys, Wallet, WalletData};
+    use rgb_lib_wasm::{AssetSchema, Assignment, BitcoinNetwork, Error, TransferStatus};
     use utils::*;
 
     /// Test: a save at or below the stored sequence fails and keeps the snapshot.
@@ -271,8 +262,7 @@ mod backup_store {
     use crate::wallet::test_bfa::utils;
     use wasm_bindgen_test::*;
 
-    use AssetSchema::{Ifa, Nia};
-    use BitcoinNetwork::{Regtest, Signet};
+    use BitcoinNetwork::Regtest;
     use bdk_wallet::bitcoin::secp256k1::{Secp256k1, SecretKey, rand::rngs::OsRng};
     use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
     use rgb_lib_wasm::wallet::backup_store::{
@@ -280,14 +270,11 @@ mod backup_store {
     };
     use rgb_lib_wasm::wallet::idb_store::{load_snapshot, save_snapshot};
     use rgb_lib_wasm::wallet::vss::{VssBackupConfig, VssStore};
-    use rgb_lib_wasm::wallet::{
-        AssetFilter, DatabaseType, IndexerConfig, Invoice, OnlineOptions, SinglesigKeys,
-        TransferScope, Wallet, WalletData, restore_backup,
-    };
-    use rgb_lib_wasm::{AssetSchema, Assignment, BitcoinNetwork, Error, TransferStatus};
+    use rgb_lib_wasm::wallet::{AssetFilter, SinglesigKeys, TransferScope, Wallet};
+    use rgb_lib_wasm::{Assignment, BitcoinNetwork, Error};
     use utils::{
         PROXY_URL, VSS_SERVER_URL, config_data, default_rcv_expiration, go_online_options,
-        put_raw_value, raw_value, restore_and_load, run_js, transport_endpoint, within,
+        transport_endpoint,
     };
 
     struct VssFixture {

@@ -30,7 +30,7 @@ pub(crate) struct WalletSnapshot {
     /// The BDK wallet changeset.
     pub bdk_changeset: Option<ChangeSet>,
     /// Artifacts of RGB operations, and the consignments of ended ones, keyed by TXID.
-    pub(crate) transfer_artifacts: HashMap<String, super::online::TransferArtifacts>,
+    pub(crate) transfer_artifacts: HashMap<String, crate::wallet::TransferArtifacts>,
     /// Received consignment bytes keyed by receive dir of the transfer.
     #[serde(default)]
     pub received_consignments: HashMap<String, Vec<u8>>,
@@ -374,7 +374,7 @@ mod tests {
         // Serialize → JSON round-trip (simulates IndexedDB save/load)
         let s = serialize_stock(&stock).expect("serialize stock with contract");
 
-        let mut transfer_artifact = crate::wallet::online::TransferArtifacts::default();
+        let mut transfer_artifact = crate::wallet::TransferArtifacts::default();
         transfer_artifact
             .consignment_bytes
             .get_mut()

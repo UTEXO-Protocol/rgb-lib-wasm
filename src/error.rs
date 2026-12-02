@@ -1110,6 +1110,7 @@ impl From<IndexerError> for Error {
     fn from(e: IndexerError) -> Self {
         match e {
             IndexerError::Aborted => Error::Aborted,
+            #[cfg(feature = "esplora")]
             e => Error::Indexer {
                 details: e.to_string(),
             },

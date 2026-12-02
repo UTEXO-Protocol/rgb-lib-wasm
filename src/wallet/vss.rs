@@ -6,7 +6,6 @@
 
 #![allow(missing_docs)]
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write;
 
@@ -121,7 +120,7 @@ pub(crate) enum ErrorCode {
 
 #[derive(Debug)]
 pub(crate) enum VssError {
-    NoSuchKey(String),
+    NoSuchKey,
     InvalidRequest(String),
     Conflict(String),
     Auth(String),
@@ -133,7 +132,7 @@ impl VssError {
     pub(crate) fn from_http(status: u16, body: &[u8]) -> Self {
         match ErrorResponse::decode(body) {
             Ok(err_resp) => match ErrorCode::from_i32(err_resp.error_code) {
-                Some(ErrorCode::NoSuchKeyException) => Self::NoSuchKey(err_resp.message),
+                Some(ErrorCode::NoSuchKeyException) => Self::NoSuchKey,
                 Some(ErrorCode::ConflictException) => Self::Conflict(err_resp.message),
                 Some(ErrorCode::AuthException) => Self::Auth(err_resp.message),
                 Some(ErrorCode::InvalidRequestException) => Self::InvalidRequest(err_resp.message),
@@ -151,7 +150,7 @@ impl VssError {
 impl From<VssError> for Error {
     fn from(e: VssError) -> Self {
         match e {
-            VssError::NoSuchKey(_) => Error::BackupNotFound,
+            VssError::NoSuchKey => Error::BackupNotFound,
             VssError::Conflict(msg) => Error::BackupStoreVersionConflict { details: msg },
             VssError::Auth(msg) => Error::VssAuth { details: msg },
             VssError::InvalidRequest(msg) => Error::BackupStoreError {
@@ -475,7 +474,7 @@ impl KvStore for VssStore {
             };
             let kv = match self.client.get_object(&request).await {
                 Ok(GetObjectResponse { value: Some(kv) }) => kv,
-                Ok(GetObjectResponse { value: None }) | Err(VssError::NoSuchKey(_)) => {
+                Ok(GetObjectResponse { value: None }) | Err(VssError::NoSuchKey) => {
                     return Ok(None);
                 }
                 Err(e) => return Err(e.into()),

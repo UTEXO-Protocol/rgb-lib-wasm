@@ -3,13 +3,14 @@ pub(crate) mod rgb_store;
 
 use super::*;
 
+#[cfg(all(test, target_arch = "wasm32"))]
+pub(crate) use crate::database::memory_db::DbWalletTransaction;
 pub(crate) use crate::database::memory_db::{
     ActiveValue, DbAsset, DbAssetActMod, DbAssetTransfer, DbAssetTransferActMod, DbBackupInfo,
-    DbBackupInfoActMod, DbBatchTransfer, DbBatchTransferActMod, DbColoring, DbColoringActMod,
-    DbInvoice, DbInvoiceActMod, DbMedia, DbMediaActMod, DbPendingWitnessScript,
-    DbPendingWitnessScriptActMod, DbReservedTxo, DbTransfer, DbTransferActMod,
-    DbTransferTransportEndpoint, DbTransferTransportEndpointActMod, DbTransportEndpoint,
-    DbTransportEndpointActMod, DbTxo, DbTxoActMod, DbWalletTransaction, DbWalletTransactionActMod,
+    DbBatchTransfer, DbBatchTransferActMod, DbColoring, DbColoringActMod, DbInvoice,
+    DbInvoiceActMod, DbMedia, DbMediaActMod, DbPendingWitnessScriptActMod, DbReservedTxo,
+    DbTransfer, DbTransferActMod, DbTransferTransportEndpoint, DbTransferTransportEndpointActMod,
+    DbTransportEndpoint, DbTransportEndpointActMod, DbTxo, DbTxoActMod, DbWalletTransactionActMod,
 };
 
 #[derive(Clone, Debug)]
@@ -221,17 +222,6 @@ pub(crate) enum LocalRecipientData {
     Witness(LocalWitnessData),
 }
 
-impl LocalRecipientData {
-    #[cfg_attr(not(feature = "esplora"), allow(dead_code))]
-    pub(crate) fn vout(&self) -> Option<u32> {
-        match &self {
-            LocalRecipientData::Blind(_) => None,
-            LocalRecipientData::Witness(d) => Some(d.vout),
-        }
-    }
-}
-
-#[cfg(feature = "esplora")]
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct LocalRecipient {
     pub recipient_id: String,

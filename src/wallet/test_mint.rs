@@ -8,6 +8,7 @@ use super::test_send::{
 };
 use crate::api::evm::CIRCULATING_SUPPLY_SELECTOR;
 use crate::database::memory_db::{ActiveValue, DbTransferActMod};
+use crate::no_wallet::validation::pending_claims;
 use crate::no_wallet::{
     BundleFilter, Invoice, RgbBridgeLocationInfo, RgbEvmContractInfo, TransitionGlobal,
     TransitionMetadata, inspect_consignment,
@@ -19,9 +20,7 @@ use crate::wallet::idb_store::load_snapshot;
 use crate::wallet::offline::MOCK_ISSUE_MEDIA;
 use crate::wallet::offline::test_wallet::{assert_no_partial_change, state_but_bdk};
 use crate::wallet::online::assert_aborted_restores;
-use crate::wallet::online::{
-    MOCK_MINT_KEPT_AMOUNT, RECEIVED_CONSIGNMENT_VALIDATIONS, paying_mint_opid, pending_claims,
-};
+use crate::wallet::online::{MOCK_MINT_KEPT_AMOUNT, paying_mint_opid};
 use crate::wallet::{
     AssetFilter, Balance, MintBeginResult, Online, OnlineOptions, OperationResult, ReceiveData,
     ReceivedMint, Recipient, TransferScope, Wallet,

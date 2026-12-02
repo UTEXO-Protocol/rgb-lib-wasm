@@ -11,8 +11,7 @@ use std::num::NonZeroU32;
 
 use rgbstd::{
     AssignmentType, BundleId, ContractId, Genesis, GlobalStateType, GraphSeal, OpId,
-    Operation as _, Opout, RevealedData, Schema, SchemaId, SecretSeal, TransitionBundle,
-    TransitionType, Vout,
+    Operation as _, Opout, RevealedData, Schema, SchemaId, SecretSeal, TransitionBundle, Vout,
     containers::{SealWitness, SpvProof},
     persistence::{
         AllocKind, AllocSeal, AllocationFilter, AllocationRow, AllocationWrite, GlobalStateRow,

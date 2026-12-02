@@ -44,7 +44,9 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --target wasm32-unknown-unknown
+      - run: cargo check --no-default-features --target wasm32-unknown-unknown
+      - run: RUSTFLAGS="-D warnings" cargo check --all-targets
+      - run: RUSTFLAGS="-D warnings" cargo check --all-targets --target wasm32-unknown-unknown
 
   doc:
     name: Documentation
@@ -67,6 +69,9 @@ jobs:
       - run: cargo test --lib
       - run: cargo test --lib --features camel_case js_shape_
       - run: cargo test --test rgb_lib_paths
+      - run: cargo test --test docs
+      - run: cargo test --no-default-features --lib
+      - run: cargo test --no-default-features --test rgb_lib_paths
 
   wasm-tests:
     name: WASM tests (Firefox)

@@ -27,7 +27,6 @@ use crate::{
     Error, MediaType, RgbTransfer, SpvProof, TransferKind, TransferStatus, TypeOfTransition,
     WitnessBundle, sha256_digest,
 };
-use amplify::ByteArray;
 use amplify::confinement::Confined;
 use bdk_wallet::bitcoin::absolute::LockTime;
 use bdk_wallet::bitcoin::psbt::Psbt;
