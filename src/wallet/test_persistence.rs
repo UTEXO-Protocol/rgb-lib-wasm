@@ -401,7 +401,7 @@ mod backup_store {
         store.put(&wallet.get_keys().master_fingerprint, blob).await;
         let err = wallet.restore_from_store().await.unwrap_err();
         assert!(
-            matches!(err, Error::VssError { .. } | Error::InvalidBackup),
+            matches!(err, Error::BackupStoreError { .. } | Error::InvalidBackup),
             "{err:?}"
         );
     }

@@ -65,6 +65,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --lib
+      - run: cargo test --lib --features camel_case js_shape_
       - run: cargo test --test rgb_lib_paths
 
   wasm-tests:
@@ -82,7 +83,21 @@ jobs:
         working-directory: bindings/wasm
         run: |
           wasm-pack build --dev --target web --out-dir pkg
-          ! awk '/^export interface InitOutput/,/^}/ {next} {print}' pkg/rgb_lib_wasm_bindings.d.ts | grep -vE '^\s*(/\*\*|\*)' | grep -nwE 'any'
+          D=pkg/rgb_lib_wasm_bindings.d.ts
+          API=$(awk '/^export interface InitOutput/,/^}/ {next} {print}' "$D" | grep -vE '^\s*(/\*\*|\*)')
+          SIGS=$(printf '%s\n' "$API" | grep -E '^(export function |    (static )?[a-zA-Z_][a-zA-Z0-9_]*\(|    constructor\()')
+          fail=0
+          if printf '%s\n' "$API" | grep -nwE 'any'; then echo "::error::any in the generated types"; fail=1; fi
+          if printf '%s\n' "$SIGS" | grep -nE '[(,] *[a-z][a-z0-9]*(_[a-z0-9]+)+\??:'; then echo "::error::snake_case parameter"; fail=1; fi
+          if printf '%s\n' "$SIGS" | grep -nE '[(,] *(network|bitcoinNetwork|witnessVersion|encryption)\??: string\b'; then echo "::error::enum parameter typed string"; fail=1; fi
+          for check in 'WalletDataInput|maxAllocationsPerUtxo: number | bigint;' 'WalletData|maxAllocationsPerUtxo: number;' \
+              'SinglesigKeysInput|vanillaKeychain: number | bigint | null;' 'SinglesigKeys|vanillaKeychain: number | null;'; do
+            name=${check%%|*}; field=${check#*|}
+            if ! awk -v h="export interface $name {" '$0 == h {p=1} p {print} p && /^}/ {exit}' "$D" | grep -qxF "    $field"; then
+              echo "::error::$name lacks $field"; fail=1
+            fi
+          done
+          exit $fail
       - name: Run key tests
         run: wasm-pack test --headless --firefox --release -- --test keys_wasm
       - name: Run proof of work tests

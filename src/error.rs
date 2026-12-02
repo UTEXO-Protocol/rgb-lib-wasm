@@ -7,7 +7,6 @@ use super::*;
 
 /// The error variants returned by functions.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Deserialize, Serialize)]
-#[cfg_attr(feature = "camel_case", serde(rename_all_fields = "camelCase"))]
 pub enum Error {
     /// The call stopped because its abort signal fired
     #[error("Aborted")]
@@ -16,6 +15,24 @@ pub enum Error {
     /// No need to create more allocations
     #[error("Allocations already available")]
     AllocationsAlreadyAvailable,
+
+    /// The backup store holds no backup of the wallet
+    #[error("Backup not found in the backup store")]
+    BackupNotFound,
+
+    /// The backup store failed or returned an invalid answer
+    #[error("Backup store error: {details}")]
+    BackupStoreError {
+        /// Error details
+        details: String,
+    },
+
+    /// The stored backup changed since the wallet last read it
+    #[error("Backup store version conflict: {details}")]
+    BackupStoreVersionConflict {
+        /// Error details
+        details: String,
+    },
 
     /// The asset is already known to the wallet
     #[error("Asset with id {asset_id} is already known")]
@@ -754,13 +771,12 @@ pub enum Error {
     },
 
     /// A receive lookup got a JSON-RPC error from a proxy
-    #[error("Proxy {endpoint} answered with JSON-RPC error {code}: {details}")]
+    #[error("Proxy {endpoint} answered with JSON-RPC error {json_rpc_code}: {details}")]
     ProxyJsonRpcError {
         /// Proxy URL
         endpoint: String,
         /// JSON-RPC error code
-        #[cfg_attr(feature = "camel_case", serde(rename = "jsonRpcCode"))]
-        code: i32,
+        json_rpc_code: i32,
         /// Error details
         details: String,
     },
@@ -942,24 +958,6 @@ pub enum Error {
     /// VSS authentication failed
     #[error("VSS authentication failed: {details}")]
     VssAuth {
-        /// Error details
-        details: String,
-    },
-
-    /// VSS backup not found on server
-    #[error("VSS backup not found")]
-    VssBackupNotFound,
-
-    /// VSS server communication error
-    #[error("VSS error: {details}")]
-    VssError {
-        /// Error details
-        details: String,
-    },
-
-    /// VSS version conflict (concurrent modification)
-    #[error("VSS version conflict: {details}")]
-    VssVersionConflict {
         /// Error details
         details: String,
     },
@@ -1252,6 +1250,25 @@ impl From<rgbstd::contract::BuilderError> for Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn js_shape_error_fields_not_renamed() {
+        assert_eq!(
+            serde_json::to_value(Error::AssetAlreadyKnown { asset_id: s!("a") }).unwrap(),
+            serde_json::json!({ "AssetAlreadyKnown": { "asset_id": "a" } })
+        );
+        assert_eq!(
+            serde_json::to_value(Error::ProxyJsonRpcError {
+                endpoint: s!("e"),
+                json_rpc_code: -1,
+                details: s!("d")
+            })
+            .unwrap(),
+            serde_json::json!({
+                "ProxyJsonRpcError": { "endpoint": "e", "json_rpc_code": -1, "details": "d" }
+            })
+        );
+    }
 
     #[test]
     fn stock_errors_map_to_rgb_lib_errors() {

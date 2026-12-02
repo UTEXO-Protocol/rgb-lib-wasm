@@ -517,7 +517,7 @@ async fn test_stalled_indexer_and_vss_time_out() {
         "go_online after {online_ms} ms: {online:?}"
     );
     assert!(
-        matches!(backup, Some(Err(Error::VssError { .. }))),
+        matches!(backup, Some(Err(Error::BackupStoreError { .. }))),
         "backup_to_store after {backup_ms} ms: {backup:?}"
     );
     assert!(online_ms >= 9_000.0, "go_online after {online_ms} ms");

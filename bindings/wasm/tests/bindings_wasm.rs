@@ -96,6 +96,44 @@ fn err(e: JsValue) -> String {
     String::from(e.unchecked_into::<js_sys::Error>().message())
 }
 
+const TYPES: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/types.d.ts"));
+
+/// Return the declaration of `name` in `types.d.ts`.
+fn ts_decl(name: &str) -> &'static str {
+    TYPES
+        .split("export ")
+        .find(|d| d.split_whitespace().nth(1) == Some(name))
+        .unwrap_or_else(|| panic!("{name} is not declared"))
+}
+
+/// Check that `decl` declares the string `v`, or the keys of the object `v` and its objects.
+fn assert_declared(decl: &str, v: &JsValue) {
+    if let Some(s) = v.as_string() {
+        assert!(decl.contains(&format!("\"{s}\"")), "{s} not in {decl}");
+        return;
+    }
+    let is_object = |v: &JsValue| {
+        v.is_object() && js_sys::Object::get_prototype_of(v).constructor().name() == "Object"
+    };
+    if !is_object(v) {
+        return;
+    }
+    for key in js_sys::Object::keys(v.unchecked_ref::<js_sys::Object>()) {
+        let key = key.as_string().unwrap();
+        let declared = decl.match_indices(&key).any(|(i, _)| {
+            let before = decl[..i].chars().next_back();
+            let after = &decl[i + key.len()..];
+            !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                && (after.starts_with(':') || after.starts_with("?:"))
+        });
+        assert!(declared, "{key} not in {decl}");
+        let value = prop(v, &key);
+        if is_object(&value) {
+            assert_declared(decl, &value);
+        }
+    }
+}
+
 fn code(e: &JsValue) -> String {
     js_sys::Reflect::get(e, &"code".into())
         .unwrap()
@@ -478,6 +516,40 @@ async fn get_keys_returns_mnemonic() {
     let wallet = WasmWallet::create(js(&wd), js(&keys)).await.unwrap();
     let got = wallet.get_keys().unwrap();
     assert_eq!(String::from(js_sys::JSON::stringify(&got).unwrap()), keys);
+    assert_declared(ts_decl("SinglesigKeys"), &got);
+    assert_declared(ts_decl("WalletData"), &wallet.get_wallet_data().unwrap());
+}
+
+#[wasm_bindgen_test]
+fn validation_values_are_declared() {
+    use rgb_lib_wasm::no_wallet::{ValidationWarning, WitnessValidationStatus};
+    let status = ts_decl("WitnessValidationStatus");
+    for v in [
+        WitnessValidationStatus::Mined {
+            height: 1,
+            timestamp: 2,
+        },
+        WitnessValidationStatus::Tentative,
+        WitnessValidationStatus::Ignored,
+        WitnessValidationStatus::Archived,
+    ] {
+        assert_declared(status, &serde_wasm_bindgen::to_value(&v).unwrap());
+    }
+    let warning = ts_decl("ValidationWarning");
+    for v in [
+        ValidationWarning::UnsafeHistory {
+            txids: vec!["t".to_string()],
+        },
+        ValidationWarning::InvalidSpvProof {
+            bundle_id: "b".to_string(),
+            txid: "t".to_string(),
+        },
+        ValidationWarning::Other {
+            details: "d".to_string(),
+        },
+    ] {
+        assert_declared(warning, &serde_wasm_bindgen::to_value(&v).unwrap());
+    }
 }
 
 #[wasm_bindgen_test]
@@ -823,6 +895,8 @@ fn inspect_consignment_js() {
     assert_eq!(get(&inspection, "assetSchema"), JsValue::from_str("Nia"));
     let witnesses: js_sys::Array = get(&inspection, "witnesses").dyn_into().unwrap();
     assert_eq!(witnesses.length(), 1);
+    let close_method = get(&witnesses.get(0), "closeMethod");
+    assert_eq!(close_method, "OpretFirst");
 
     let filter = js_sys::Object::new();
     js_sys::Reflect::set(&filter, &"Witness".into(), &"invalid".into()).unwrap();
@@ -868,6 +942,9 @@ async fn inspect_fascia_js() {
     );
     let operations: js_sys::Array = get(&inspection, "operations").dyn_into().unwrap();
     assert_eq!(operations.length(), 1);
+    let close_method = get(&inspection, "closeMethod");
+    assert_eq!(close_method, "OpretFirst");
+    assert_declared(ts_decl("CloseMethod"), &close_method);
 
     let error = |result: Result<JsValue, JsValue>| err(result.unwrap_err());
     let size = JsValue::from_f64(u32::MAX as f64);
@@ -1219,6 +1296,20 @@ async fn inflate_begin_returns_result_object() {
     let fascia: js_sys::Uint8Array = prop(&details, "fascia").dyn_into().unwrap();
     assert!(fascia.length() > 0);
     assert!(prop(&details, "entropy").is_bigint());
+
+    let inspection = wallet
+        .inspect_fascia(
+            &prop(&res, "psbt").as_string().unwrap(),
+            &fascia.to_vec(),
+            prop(&details, "entropy"),
+            n(u64::MAX),
+            JsValue::from(u32::MAX),
+        )
+        .unwrap();
+    assert_eq!(
+        prop(&inspection, "closeMethod").as_string().unwrap(),
+        "OpretFirst"
+    );
 
     let res = wallet
         .inflate_begin(
@@ -1812,7 +1903,7 @@ async fn validate_consignment_reads_arguments() {
     assert_eq!(prop(&valid, "assetSchema"), JsValue::from_str("Nia"));
     let witnesses: js_sys::Array = prop(&valid, "witnesses").dyn_into().unwrap();
     assert_eq!(witnesses.length(), 2);
-    let mined = prop(&prop(&witnesses.get(0), "status"), "Mined");
+    let mined = prop(&prop(&witnesses.get(0), "status"), "mined");
     assert!(prop(&mined, "timestamp").is_bigint());
 }
 
@@ -2679,7 +2770,10 @@ async fn kv_contract(store: &dyn KvStore) {
     let ns = "contract";
     let conflict = |r: Result<i64, rgb_lib_wasm::Error>| {
         assert!(
-            matches!(r, Err(rgb_lib_wasm::Error::VssVersionConflict { .. })),
+            matches!(
+                r,
+                Err(rgb_lib_wasm::Error::BackupStoreVersionConflict { .. })
+            ),
             "{r:?}"
         )
     };
@@ -2689,7 +2783,7 @@ async fn kv_contract(store: &dyn KvStore) {
     conflict(store.write(ns, "a", vec![1], Some(1)).await);
     assert!(matches!(
         store.remove(ns, "a", Some(1)).await,
-        Err(rgb_lib_wasm::Error::VssVersionConflict { .. })
+        Err(rgb_lib_wasm::Error::BackupStoreVersionConflict { .. })
     ));
     assert_eq!(read("a").await, None);
     let v1 = store.write(ns, "a", vec![1], None).await.unwrap();
@@ -2721,7 +2815,7 @@ async fn kv_contract(store: &dyn KvStore) {
     assert!(store.list("other").await.unwrap().is_empty());
     assert!(matches!(
         store.remove(ns, "a", Some(v1)).await,
-        Err(rgb_lib_wasm::Error::VssVersionConflict { .. })
+        Err(rgb_lib_wasm::Error::BackupStoreVersionConflict { .. })
     ));
     assert!(read("a").await.is_some());
     store.remove(ns, "a", Some(v2)).await.unwrap();
@@ -2813,15 +2907,21 @@ async fn backup_store_conflict_overwrites_nothing() {
         let v1 = version(a.backup_to_store(None).await.unwrap());
         let s1 = dest.stored(&keys.master_fingerprint).await;
         let e = err(b.backup_to_store(None).await.unwrap_err());
-        assert!(e.starts_with("VSS version conflict"), "{e}");
+        assert!(e.starts_with("Backup store version conflict"), "{e}");
         assert_eq!(dest.stored(&keys.master_fingerprint).await, s1);
+        let info = b.backup_store_info(None).await.unwrap();
+        let last = prop(&info, "lastBackupError");
+        assert_eq!(code(&last), "BackupStoreVersionConflict");
+        assert_eq!(err(last), e);
+        assert!(ts_decl("RgbLibErrorVariant").contains("\"BackupStoreVersionConflict\""));
+        assert!(ts_decl("BackupStoreInfo").contains("lastBackupError: RgbLibError | null;"));
 
         b.restore_from_store(None).await.unwrap();
         let v2 = version(b.backup_to_store(None).await.unwrap());
         assert!(v2 > v1);
         let s2 = dest.stored(&keys.master_fingerprint).await;
         let e = err(a.backup_to_store(None).await.unwrap_err());
-        assert!(e.starts_with("VSS version conflict"), "{e}");
+        assert!(e.starts_with("Backup store version conflict"), "{e}");
         assert_eq!(dest.stored(&keys.master_fingerprint).await, s2);
     }
 }
@@ -2872,7 +2972,7 @@ async fn backup_store_version_survives_reload() {
         .configure_backup_store(store.unchecked_into(), "other", &dest.key.secret_bytes())
         .unwrap();
     let e = err(wallet.backup_to_store(None).await.unwrap_err());
-    assert!(e.starts_with("VSS version conflict"), "{e}");
+    assert!(e.starts_with("Backup store version conflict"), "{e}");
 }
 
 #[wasm_bindgen_test]
@@ -2989,7 +3089,7 @@ async fn signal_stops_a_backup_store_read_not_an_upload() {
         .backup_to_store(signal_at(&store, "write", conflict))
         .await
         .unwrap_err());
-    assert!(e.starts_with("VSS version conflict"), "{e}");
+    assert!(e.starts_with("Backup store version conflict"), "{e}");
 }
 
 #[wasm_bindgen_test]

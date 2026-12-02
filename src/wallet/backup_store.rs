@@ -26,7 +26,7 @@ pub struct BackupStoreInfo {
     /// Whether the wallet has changes not yet backed up
     pub backup_required: bool,
     /// Error of the most recent failed backup upload, cleared on success
-    pub last_backup_error: Option<String>,
+    pub last_backup_error: Option<Error>,
 }
 
 /// Namespace of the wallet backup.
@@ -65,12 +65,12 @@ pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + 'a
 /// - A version is a safe integer of 1 or more.
 /// - `read` returns `None` when the key is absent.
 /// - `write` without an expected version creates the key. It fails with
-///   [`Error::VssVersionConflict`] when the key exists.
+///   [`Error::BackupStoreVersionConflict`] when the key exists.
 /// - `write` with an expected version writes only when the stored version is equal to it.
-///   Otherwise it fails with [`Error::VssVersionConflict`], also when the key is absent.
+///   Otherwise it fails with [`Error::BackupStoreVersionConflict`], also when the key is absent.
 /// - `write` returns the new version: greater than the expected one, or 1 or more for a create.
 /// - `remove` with a version removes only that version. It fails with
-///   [`Error::VssVersionConflict`] on another version or an absent key.
+///   [`Error::BackupStoreVersionConflict`] on another version or an absent key.
 /// - `remove` without a version removes the key. An absent key is not an error.
 /// - `list` returns the keys of the namespace.
 pub trait KvStore {
@@ -114,7 +114,7 @@ pub(crate) fn check_new_version(new: i64, expected: Option<i64>) -> Result<i64, 
     if new > expected.unwrap_or(0) {
         Ok(new)
     } else {
-        Err(Error::VssError {
+        Err(Error::BackupStoreError {
             details: "backup store returned no new version: versioned writes are required"
                 .to_string(),
         })
@@ -161,7 +161,7 @@ pub(crate) fn encode_backup_blob(
         &encryption_metadata(&salt, &nonce),
     )?);
     if blob.len() > MAX_BACKUP_LEN {
-        return Err(Error::VssError {
+        return Err(Error::BackupStoreError {
             details: format!("backup is larger than {MAX_BACKUP_LEN} bytes"),
         });
     }
@@ -221,9 +221,9 @@ fn js_store_error(e: JsValue) -> Error {
         .map(|m| String::from(m.slice(0, 200)))
         .unwrap_or_else(|| "backup store error".to_string());
     if field("code").is_some_and(|c| c == "CONFLICT") {
-        Error::VssVersionConflict { details }
+        Error::BackupStoreVersionConflict { details }
     } else {
-        Error::VssError { details }
+        Error::BackupStoreError { details }
     }
 }
 
@@ -246,7 +246,7 @@ impl JsKvStore {
     /// Wrap a JS object. Refuse a value that is not an object or that misses a method.
     pub fn new(store: JsValue) -> Result<Self, Error> {
         if !store.is_object() {
-            return Err(Error::VssError {
+            return Err(Error::BackupStoreError {
                 details: "backup store is not an object".to_string(),
             });
         }
@@ -254,7 +254,7 @@ impl JsKvStore {
             Reflect::get(&store, &JsValue::from_str(name))
                 .ok()
                 .and_then(|f| f.dyn_into::<Function>().ok())
-                .ok_or_else(|| Error::VssError {
+                .ok_or_else(|| Error::BackupStoreError {
                     details: format!("backup store has no {name} method"),
                 })
         };
@@ -295,7 +295,7 @@ impl KvStore for JsKvStore {
             if ret.is_null() || ret.is_undefined() {
                 return Ok(None);
             }
-            let invalid = || Error::VssError {
+            let invalid = || Error::BackupStoreError {
                 details: "backup store returned an invalid read result".to_string(),
             };
             if !ret.is_object() {
@@ -332,7 +332,7 @@ impl KvStore for JsKvStore {
                 js_opt_version(expected_version),
             ];
             let ret = self.call(&self.write, &args).await?;
-            js_version(&ret).ok_or_else(|| Error::VssError {
+            js_version(&ret).ok_or_else(|| Error::BackupStoreError {
                 details:
                     "backup store does not support versioned writes: write returned no version"
                         .to_string(),
@@ -355,7 +355,7 @@ impl KvStore for JsKvStore {
     fn list<'a>(&'a self, namespace: &'a str) -> StoreFuture<'a, Vec<String>> {
         Box::pin(async move {
             let ret = self.call(&self.list, &[namespace.into()]).await?;
-            let invalid = || Error::VssError {
+            let invalid = || Error::BackupStoreError {
                 details: "backup store returned an invalid list result".to_string(),
             };
             if !Array::is_array(&ret) {
@@ -424,7 +424,10 @@ mod tests {
         let res = decode_backup_blob(&blob[..BLOB_HEADER_LEN + BACKUP_BUFFER_LEN_DECRYPT], FP, &k);
         assert!(matches!(res, Err(Error::InvalidBackup)), "{res:?}");
         let res = decode_backup_blob(&blob[..blob.len() - 1], FP, &k);
-        assert!(matches!(res, Err(Error::VssError { .. })), "{res:?}");
+        assert!(
+            matches!(res, Err(Error::BackupStoreError { .. })),
+            "{res:?}"
+        );
     }
 
     #[test]

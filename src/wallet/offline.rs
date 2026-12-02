@@ -684,16 +684,10 @@ pub(crate) struct PendingMintLocks {
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct WitnessData {
     /// The Bitcoin amount (in sats) to send to the recipient
-    #[cfg_attr(
-        not(feature = "camel_case"),
-        serde(deserialize_with = "from_str_or_number_mandatory")
-    )]
+    #[serde(deserialize_with = "from_str_or_number_mandatory")]
     pub amount_sat: u64,
     /// An optional blinding
-    #[cfg_attr(
-        not(feature = "camel_case"),
-        serde(deserialize_with = "from_str_or_number_optional")
-    )]
+    #[serde(deserialize_with = "from_str_or_number_optional")]
     pub blinding: Option<u64>,
 }
 
@@ -1109,11 +1103,11 @@ pub struct SinglesigKeys {
     pub vanilla_keychain: Option<u8>,
     /// Wallet master fingerprint
     pub master_fingerprint: String,
+    /// Wallet mnemonic phrase
+    pub mnemonic: Option<Zeroizing<String>>,
     /// Witness version these keys were derived with
     #[serde(default)]
     pub witness_version: WitnessVersion,
-    /// Wallet mnemonic phrase
-    pub mnemonic: Option<Zeroizing<String>>,
 }
 
 impl std::fmt::Debug for SinglesigKeys {
@@ -1401,7 +1395,7 @@ pub struct Wallet {
     pub(crate) rgb_stock: std::rc::Rc<std::cell::RefCell<Option<crate::utils::MemStock>>>,
     pub(crate) backup_store: Option<std::rc::Rc<super::backup_store::BackupTarget>>,
     pub(crate) backup_versions: std::cell::RefCell<HashMap<String, i64>>,
-    pub(crate) last_vss_backup_error: std::cell::RefCell<Option<String>>,
+    pub(crate) last_vss_backup_error: std::cell::RefCell<Option<Error>>,
 }
 
 impl Wallet {
@@ -5720,9 +5714,19 @@ mod keys_and_settings_tests {
         assert_eq!(keys_read.witness_version, WitnessVersion::Taproot);
 
         let mut v = serde_json::to_value(SinglesigKeys::from_keys(&keys, None)).unwrap();
+        let tail: Vec<_> = v.as_object().unwrap().keys().rev().take(2).collect();
+        assert_eq!(tail, [field, "mnemonic"], "rgb-lib field order");
         v.as_object_mut().unwrap().remove(field).unwrap();
         let singlesig = serde_json::from_value::<SinglesigKeys>(v).unwrap();
         assert_eq!(singlesig.witness_version, WitnessVersion::Taproot);
+    }
+
+    #[cfg(feature = "camel_case")]
+    #[test]
+    fn js_shape_witness_data_str_or_number() {
+        let wd: WitnessData =
+            serde_json::from_str(r#"{"amountSat":"1000","blinding":"7"}"#).unwrap();
+        assert_eq!((wd.amount_sat, wd.blinding), (1000, Some(7)));
     }
 
     #[test]

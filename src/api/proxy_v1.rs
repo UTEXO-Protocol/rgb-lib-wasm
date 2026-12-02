@@ -473,7 +473,7 @@ pub(crate) fn lookup_answer<R>(
         (Some(err), _) => match i32::try_from(err.code) {
             Ok(code) => Err(Error::ProxyJsonRpcError {
                 endpoint,
-                code,
+                json_rpc_code: code,
                 details: err.details(),
             }),
             Err(_) => Err(Error::ProxyInvalidResponse {
@@ -959,7 +959,10 @@ mod tests {
         assert!(matches!(read(res(Some(-400), None)), Ok(None)));
         assert!(matches!(
             read(res(Some(-32603), None)),
-            Err(Error::ProxyJsonRpcError { code: -32603, .. })
+            Err(Error::ProxyJsonRpcError {
+                json_rpc_code: -32603,
+                ..
+            })
         ));
         assert!(matches!(
             read(res(Some(i64::from(i32::MAX) + 1), None)),
