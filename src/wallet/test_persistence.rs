@@ -445,7 +445,7 @@ mod backup_store {
             .await
             .unwrap();
         let key_2 = format!("{}/{}", wd.data_dir, keys_2.master_fingerprint);
-        let snapshot = load_snapshot(&wallet_1.idb_key()).await.unwrap().unwrap();
+        let mut snapshot = load_snapshot(&wallet_1.idb_key()).await.unwrap().unwrap();
         save_snapshot(&key_2, &snapshot, None).await.unwrap();
 
         let err = Wallet::load(&wd.data_dir, &keys_2.master_fingerprint, None)
@@ -453,5 +453,18 @@ mod backup_store {
             .err()
             .unwrap();
         assert!(matches!(err, Error::FingerprintMismatch), "{err:?}");
+
+        // the version check comes first
+        snapshot.manifest.version = 2;
+        snapshot.sequence += 1;
+        save_snapshot(&key_2, &snapshot, None).await.unwrap();
+        let err = Wallet::load(&wd.data_dir, &keys_2.master_fingerprint, None)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, Error::UnsupportedWalletManifestVersion { ref version } if version == "2"),
+            "{err:?}"
+        );
     }
 }
