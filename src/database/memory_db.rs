@@ -904,7 +904,7 @@ impl InMemoryDb {
             invoice_string: av(t.invoice_string),
             recipient_pubkey: av(t.recipient_pubkey),
             consignment_hash: av(t.consignment_hash),
-            recipient_encryption: av_or(t.recipient_encryption, Encryption::Required),
+            recipient_encryption: av_or(t.recipient_encryption, Encryption::Unsupported),
             ack_signature: av(t.ack_signature),
             proxy_transfer_id: av(t.proxy_transfer_id),
             invoice_expiration: av(t.invoice_expiration),
@@ -1836,27 +1836,23 @@ impl InMemoryDb {
     fn _get_utxo_allocations(
         &self,
         utxo: &DbTxo,
-        colorings: Vec<DbColoring>,
-        asset_transfers: Vec<DbAssetTransfer>,
-        batch_transfers: Vec<DbBatchTransfer>,
+        colorings: &[DbColoring],
+        asset_transfers: &[DbAssetTransfer],
+        batch_transfers: &[DbBatchTransfer],
     ) -> Result<Vec<LocalRgbAllocation>, Error> {
         let utxo_colorings: Vec<&DbColoring> =
             colorings.iter().filter(|c| c.txo_idx == utxo.idx).collect();
 
         let mut allocations = Vec::new();
         for c in utxo_colorings {
-            let Some(asset_transfer) = asset_transfers
+            let asset_transfer = asset_transfers
                 .iter()
                 .find(|t| t.idx == c.asset_transfer_idx)
-            else {
-                continue;
-            };
-            let Some(batch_transfer) = batch_transfers
+                .expect("coloring should be connected to an asset transfer");
+            let batch_transfer = batch_transfers
                 .iter()
                 .find(|t| asset_transfer.batch_transfer_idx == t.idx)
-            else {
-                continue;
-            };
+                .expect("asset transfer should be connected to a batch transfer");
 
             allocations.push(LocalRgbAllocation {
                 asset_id: asset_transfer.asset_id.clone(),
@@ -1877,12 +1873,10 @@ impl InMemoryDb {
         asset_transfers: Option<Vec<DbAssetTransfer>>,
         transfers: Option<Vec<DbTransfer>>,
     ) -> Result<Vec<LocalUnspent>, Error> {
-        let batch_transfers =
-            batch_transfers.unwrap_or_else(|| self.iter_batch_transfers().unwrap_or_default());
-        let asset_transfers =
-            asset_transfers.unwrap_or_else(|| self.iter_asset_transfers().unwrap_or_default());
-        let colorings = colorings.unwrap_or_else(|| self.iter_colorings().unwrap_or_default());
-        let transfers = transfers.unwrap_or_else(|| self.iter_transfers().unwrap_or_default());
+        let batch_transfers = batch_transfers.map_or_else(|| self.iter_batch_transfers(), Ok)?;
+        let asset_transfers = asset_transfers.map_or_else(|| self.iter_asset_transfers(), Ok)?;
+        let colorings = colorings.map_or_else(|| self.iter_colorings(), Ok)?;
+        let transfers = transfers.map_or_else(|| self.iter_transfers(), Ok)?;
 
         let mut pending_blinded_utxos =
             unpaid_invoices(&transfers, &asset_transfers, &batch_transfers, &colorings)
@@ -1926,9 +1920,9 @@ impl InMemoryDb {
                     utxo: t.clone(),
                     rgb_allocations: self._get_utxo_allocations(
                         t,
-                        colorings.clone(),
-                        asset_transfers.clone(),
-                        batch_transfers.clone(),
+                        &colorings,
+                        &asset_transfers,
+                        &batch_transfers,
                     )?,
                     pending_blinded: *pending_blinded_utxos.get(&t.outpoint()).unwrap_or(&0),
                 })
@@ -2911,6 +2905,10 @@ mod tests {
         crate::utils::FAULT.with(|f| f.set(Some("iter_transfers")));
         let res = db.get_asset_balance("a1".to_string(), None, None, None, None, None);
         assert!(res.is_err());
+        let utxos = db.iter_txos().unwrap();
+        crate::utils::FAULT.with(|f| f.set(Some("iter_transfers")));
+        let res = db.get_rgb_allocations(utxos, None, None, None, None);
+        assert!(res.is_err());
     }
 
     #[test]
@@ -3270,28 +3268,32 @@ mod tests {
     }
 
     #[test]
-    fn test_utxo_allocations_skips_orphaned_colorings() {
+    #[should_panic(expected = "coloring should be connected to an asset transfer")]
+    fn utxo_allocations_require_coloring_link() {
         let db = make_db();
-
-        // Create a TXO
         let txo_idx = db.set_txo(make_txo_mod("tx1", 0, "50000")).unwrap();
         let txo = db.iter_txos().unwrap()[0].clone();
-
-        // Create a coloring that references a non-existent asset_transfer (idx 999)
-        db.set_coloring(DbColoringActMod {
-            txo_idx: ActiveValue::Set(txo_idx),
-            asset_transfer_idx: ActiveValue::Set(999), // orphaned FK
-            r#type: ActiveValue::Set(ColoringType::Receive),
-            assignment: ActiveValue::Set(Assignment::Fungible(100)),
-            ..Default::default()
-        })
-        .unwrap();
-
-        // Should skip the orphaned coloring, not panic
-        let allocations = db
-            .get_rgb_allocations(vec![txo], None, None, None, None)
+        db.set_coloring(make_coloring_mod(txo_idx, 999, ColoringType::Receive, 100))
             .unwrap();
-        assert_eq!(allocations.len(), 1);
-        assert!(allocations[0].rgb_allocations.is_empty());
+        let _ = db.get_rgb_allocations(vec![txo], None, None, None, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "asset transfer should be connected to a batch transfer")]
+    fn utxo_allocations_require_batch_link() {
+        let db = make_db();
+        let txo_idx = db.set_txo(make_txo_mod("tx1", 0, "50000")).unwrap();
+        let txo = db.iter_txos().unwrap()[0].clone();
+        let at_idx = db
+            .set_asset_transfer(make_asset_transfer_mod(999, Some("a1")))
+            .unwrap();
+        db.set_coloring(make_coloring_mod(
+            txo_idx,
+            at_idx,
+            ColoringType::Receive,
+            100,
+        ))
+        .unwrap();
+        let _ = db.get_rgb_allocations(vec![txo], None, None, None, None);
     }
 }
