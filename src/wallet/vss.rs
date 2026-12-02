@@ -613,36 +613,27 @@ mod tests {
     }
 
     #[test]
-    fn encrypt_decrypt_roundtrip() {
-        let data = b"Hello, VSS backup!".to_vec();
+    fn encrypt_decrypt_lengths() {
         let key = test_signing_key();
         let metadata = VssEncryptionMetadata::new().unwrap();
-        let encrypted = encrypt_data(&data, &key, &metadata).unwrap();
-        assert_ne!(encrypted, data);
-        let decrypted = decrypt_data(&encrypted, &key, &metadata).unwrap();
-        assert_eq!(decrypted, data);
-    }
-
-    #[test]
-    fn encrypt_decrypt_large_data() {
-        let data: Vec<u8> = (0..1000).map(|i| (i % 256) as u8).collect();
-        let key = test_signing_key();
-        let metadata = VssEncryptionMetadata::new().unwrap();
-        let encrypted = encrypt_data(&data, &key, &metadata).unwrap();
-        let decrypted = decrypt_data(&encrypted, &key, &metadata).unwrap();
-        assert_eq!(decrypted, data);
-    }
-
-    #[test]
-    fn encrypt_decrypt_exact_buffer_boundary() {
-        let data: Vec<u8> = (0..BACKUP_BUFFER_LEN_ENCRYPT)
-            .map(|i| (i % 256) as u8)
-            .collect();
-        let key = test_signing_key();
-        let metadata = VssEncryptionMetadata::new().unwrap();
-        let encrypted = encrypt_data(&data, &key, &metadata).unwrap();
-        let decrypted = decrypt_data(&encrypted, &key, &metadata).unwrap();
-        assert_eq!(decrypted, data);
+        for (name, data) in [
+            ("short", b"Hello, VSS backup!".to_vec()),
+            ("large", (0..1000).map(|i| (i % 256) as u8).collect()),
+            (
+                "buffer boundary",
+                (0..BACKUP_BUFFER_LEN_ENCRYPT)
+                    .map(|i| (i % 256) as u8)
+                    .collect(),
+            ),
+            ("empty", vec![]),
+        ] {
+            let encrypted = encrypt_data(&data, &key, &metadata).unwrap();
+            if !data.is_empty() {
+                assert_ne!(encrypted, data, "{name}");
+            }
+            let decrypted = decrypt_data(&encrypted, &key, &metadata).unwrap();
+            assert_eq!(decrypted, data, "{name}");
+        }
     }
 
     #[test]
@@ -660,16 +651,6 @@ mod tests {
         let (first, rest) = encrypted.split_at_mut(BACKUP_BUFFER_LEN_DECRYPT);
         first.swap_with_slice(&mut rest[..BACKUP_BUFFER_LEN_DECRYPT]);
         assert!(decrypt_data(&encrypted, &key, &metadata).is_err());
-    }
-
-    #[test]
-    fn encrypt_decrypt_empty() {
-        let data: Vec<u8> = vec![];
-        let key = test_signing_key();
-        let metadata = VssEncryptionMetadata::new().unwrap();
-        let encrypted = encrypt_data(&data, &key, &metadata).unwrap();
-        let decrypted = decrypt_data(&encrypted, &key, &metadata).unwrap();
-        assert_eq!(decrypted, data);
     }
 
     #[test]

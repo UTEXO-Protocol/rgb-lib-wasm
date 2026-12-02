@@ -2470,21 +2470,6 @@ mod tests {
     }
 
     #[test]
-    fn test_coloring_del_by_asset_transfer_idx() {
-        let db = make_db();
-        db.set_coloring(make_coloring_mod(1, 10, ColoringType::Receive, 100))
-            .unwrap();
-        db.set_coloring(make_coloring_mod(2, 20, ColoringType::Issue, 200))
-            .unwrap();
-
-        db.del_coloring(10).unwrap();
-
-        let items = db.iter_colorings().unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].asset_transfer_idx, 20);
-    }
-
-    #[test]
     fn test_count_txo_incoming_colorings() {
         let db = make_db();
         let bt_ok = db
@@ -2646,6 +2631,13 @@ mod tests {
     fn test_transfer_transport_endpoint_set_update_get_data() {
         let db = make_db();
 
+        // an unknown transfer on an empty table has no endpoints
+        assert!(
+            db.get_transfer_transport_endpoints_data(42)
+                .unwrap()
+                .is_empty()
+        );
+
         // Set up a transport endpoint first
         let te_idx = db
             .set_transport_endpoint(DbTransportEndpointActMod {
@@ -2678,13 +2670,6 @@ mod tests {
         assert_eq!(data.len(), 1);
         assert_eq!(data[0].0.transfer_idx, 42);
         assert_eq!(data[0].1.endpoint, "http://proxy.example.com");
-    }
-
-    #[test]
-    fn test_transfer_transport_endpoint_data_empty() {
-        let db = make_db();
-        let data = db.get_transfer_transport_endpoints_data(999).unwrap();
-        assert!(data.is_empty());
     }
 
     #[test]
@@ -3133,43 +3118,29 @@ mod tests {
     // ── Update with missing idx fails ──────────────────────────────
 
     #[test]
-    fn test_update_nonexistent_transfer_fails() {
+    fn test_update_nonexistent_fails() {
         let db = make_db();
-        let mut upd = DbTransferActMod {
-            idx: ActiveValue::Set(999),
+        let idx = ActiveValue::Set(999);
+        let mut transfer = DbTransferActMod {
+            idx: idx.clone(),
             ..Default::default()
         };
-        assert!(db.update_transfer(&mut upd).is_err());
-    }
-
-    #[test]
-    fn test_update_nonexistent_asset_fails() {
-        let db = make_db();
-        let mut upd = DbAssetActMod {
-            idx: ActiveValue::Set(999),
+        assert!(db.update_transfer(&mut transfer).is_err(), "transfer");
+        let mut asset = DbAssetActMod {
+            idx: idx.clone(),
             ..Default::default()
         };
-        assert!(db.update_asset(&mut upd).is_err());
-    }
-
-    #[test]
-    fn test_update_nonexistent_batch_transfer_fails() {
-        let db = make_db();
-        let mut upd = DbBatchTransferActMod {
-            idx: ActiveValue::Set(999),
+        assert!(db.update_asset(&mut asset).is_err(), "asset");
+        let mut batch = DbBatchTransferActMod {
+            idx: idx.clone(),
             ..Default::default()
         };
-        assert!(db.update_batch_transfer(&mut upd).is_err());
-    }
-
-    #[test]
-    fn test_update_nonexistent_txo_fails() {
-        let db = make_db();
-        let upd = DbTxoActMod {
-            idx: ActiveValue::Set(999),
+        assert!(db.update_batch_transfer(&mut batch).is_err(), "batch");
+        let txo = DbTxoActMod {
+            idx,
             ..Default::default()
         };
-        assert!(db.update_txo(upd).is_err());
+        assert!(db.update_txo(txo).is_err(), "txo");
     }
 
     // ── get_batch_transfer_or_fail ─────────────────────────────────

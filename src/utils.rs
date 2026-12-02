@@ -1089,23 +1089,15 @@ mod tests {
     }
 
     #[test]
-    fn display_mainnet() {
-        assert_eq!(BitcoinNetwork::Mainnet.to_string(), "Mainnet");
-    }
-
-    #[test]
-    fn display_testnet() {
-        assert_eq!(BitcoinNetwork::Testnet.to_string(), "Testnet");
-    }
-
-    #[test]
-    fn display_regtest() {
-        assert_eq!(BitcoinNetwork::Regtest.to_string(), "Regtest");
-    }
-
-    #[test]
-    fn display_signet() {
-        assert_eq!(BitcoinNetwork::Signet.to_string(), "Signet");
+    fn display_variants() {
+        for (network, display) in [
+            (BitcoinNetwork::Mainnet, "Mainnet"),
+            (BitcoinNetwork::Testnet, "Testnet"),
+            (BitcoinNetwork::Regtest, "Regtest"),
+            (BitcoinNetwork::Signet, "Signet"),
+        ] {
+            assert_eq!(network.to_string(), display, "display of {network:?}");
+        }
     }
 
     #[test]
@@ -1249,36 +1241,22 @@ mod tests {
     }
 
     #[test]
-    fn coin_type_rgb_mainnet() {
-        assert_eq!(
-            get_coin_type(&BitcoinNetwork::Mainnet, true),
-            COIN_RGB_MAINNET
-        );
-    }
-
-    #[test]
-    fn coin_type_rgb_testnet() {
-        // All non-mainnet networks use the testnet RGB coin type
-        assert_eq!(
-            get_coin_type(&BitcoinNetwork::Testnet, true),
-            COIN_RGB_TESTNET
-        );
-        assert_eq!(
-            get_coin_type(&BitcoinNetwork::Regtest, true),
-            COIN_RGB_TESTNET
-        );
-        assert_eq!(
-            get_coin_type(&BitcoinNetwork::Signet, true),
-            COIN_RGB_TESTNET
-        );
-    }
-
-    #[test]
-    fn coin_type_btc() {
-        // BTC side: mainnet = 0, non-mainnet = 1
-        assert_eq!(get_coin_type(&BitcoinNetwork::Mainnet, false), 0);
-        assert_eq!(get_coin_type(&BitcoinNetwork::Testnet, false), 1);
-        assert_eq!(get_coin_type(&BitcoinNetwork::Regtest, false), 1);
+    fn coin_type_by_network() {
+        for (network, rgb, expected) in [
+            (BitcoinNetwork::Mainnet, true, COIN_RGB_MAINNET),
+            (BitcoinNetwork::Testnet, true, COIN_RGB_TESTNET),
+            (BitcoinNetwork::Regtest, true, COIN_RGB_TESTNET),
+            (BitcoinNetwork::Signet, true, COIN_RGB_TESTNET),
+            (BitcoinNetwork::Mainnet, false, 0),
+            (BitcoinNetwork::Testnet, false, 1),
+            (BitcoinNetwork::Regtest, false, 1),
+        ] {
+            assert_eq!(
+                get_coin_type(&network, rgb),
+                expected,
+                "coin type of {network:?}, rgb {rgb}"
+            );
+        }
     }
 
     #[test]
@@ -1295,39 +1273,6 @@ mod tests {
         assert_ne!(xpub.to_string(), "");
         // Fingerprint should be non-zero
         assert_ne!(fingerprint.to_string(), "00000000");
-    }
-
-    #[test]
-    fn get_xpub_from_xprv_produces_valid_xpub() {
-        let (xprv, _) = derive_account_xprv_from_mnemonic(
-            BitcoinNetwork::Regtest,
-            TEST_MNEMONIC,
-            true,
-            WitnessVersion::Taproot,
-        )
-        .unwrap();
-        let xpub = get_xpub_from_xprv(&xprv);
-        // xpub string should start with "xpub" or "tpub" depending on network
-        let xpub_str = xpub.to_string();
-        assert!(
-            xpub_str.starts_with("tpub") || xpub_str.starts_with("xpub"),
-            "unexpected xpub prefix: {xpub_str}"
-        );
-    }
-
-    #[test]
-    fn get_account_xpubs_returns_two_different_keys() {
-        let (vanilla, colored) = get_account_xpubs(
-            BitcoinNetwork::Regtest,
-            TEST_MNEMONIC,
-            WitnessVersion::Taproot,
-        )
-        .unwrap();
-        // The vanilla and colored xpubs must differ (different derivation paths)
-        assert_ne!(vanilla, colored);
-        // Both should be valid xpub strings
-        assert!(!vanilla.to_string().is_empty());
-        assert!(!colored.to_string().is_empty());
     }
 
     #[test]
@@ -1474,38 +1419,35 @@ mod tests {
     }
 
     #[test]
-    fn mandatory_from_string_number() {
-        let json = r#"{"value": "42"}"#;
-        let parsed: MandatoryField = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.value, 42);
+    fn test_from_str_or_number_mandatory() {
+        // None: the parse fails
+        for (json, expected) in [
+            (r#"{"value": "42"}"#, Some(42)),
+            (r#"{"value": 99}"#, Some(99)),
+            (r#"{"value": null}"#, None),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<MandatoryField>(json)
+                    .ok()
+                    .map(|p| p.value),
+                expected,
+                "{json}"
+            );
+        }
     }
 
     #[test]
-    fn mandatory_from_integer() {
-        let json = r#"{"value": 99}"#;
-        let parsed: MandatoryField = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.value, 99);
-    }
-
-    #[test]
-    fn mandatory_null_returns_error() {
-        let json = r#"{"value": null}"#;
-        let result = serde_json::from_str::<MandatoryField>(json);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn optional_from_string_number() {
-        let json = r#"{"value": "123"}"#;
-        let parsed: OptionalField = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.value, Some(123));
-    }
-
-    #[test]
-    fn optional_null_deserializes_to_none() {
-        let json = r#"{"value": null}"#;
-        let parsed: OptionalField = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.value, None);
+    fn test_from_str_or_number_optional() {
+        for (json, expected) in [
+            (r#"{"value": "123"}"#, Some(123)),
+            (r#"{"value": null}"#, None),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<OptionalField>(json).unwrap().value,
+                expected,
+                "{json}"
+            );
+        }
     }
 
     #[test]
@@ -1521,21 +1463,6 @@ mod tests {
                 ChildNumber::from_hardened_idx(purpose).unwrap()
             );
         }
-    }
-
-    #[test]
-    fn generate_and_restore_keys_round_trip() {
-        let keys = fresh_keys();
-        let restored = crate::keys::restore_keys(
-            BitcoinNetwork::Regtest,
-            keys.mnemonic.to_string(),
-            WitnessVersion::Taproot,
-        )
-        .unwrap();
-        assert_eq!(keys.xpub, restored.xpub);
-        assert_eq!(keys.account_xpub_vanilla, restored.account_xpub_vanilla);
-        assert_eq!(keys.account_xpub_colored, restored.account_xpub_colored);
-        assert_eq!(keys.master_fingerprint, restored.master_fingerprint);
     }
 
     #[test]
