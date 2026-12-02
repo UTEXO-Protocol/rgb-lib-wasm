@@ -1038,7 +1038,6 @@ pub(crate) async fn prefetch_proven(
     chain_net: ChainNet,
     candidates: impl IntoIterator<Item = (RgbTxid, Option<SpvProof>)>,
     skip: Option<RgbTxid>,
-    status: impl AsyncFn(RgbTxid) -> Result<Result<WitnessStatus, WitnessResolverError>, Error>,
 ) -> Result<PreFetchResolver, Error> {
     let layer1 = chain_net.layer1();
     let mut cache = HashMap::new();
@@ -1076,7 +1075,7 @@ pub(crate) async fn prefetch_proven(
         if Some(id) == skip {
             continue;
         }
-        match status(id).await? {
+        match witness_status(indexer, id).await? {
             Ok(status) => {
                 cache.insert(id, status);
             }
@@ -1088,6 +1087,32 @@ pub(crate) async fn prefetch_proven(
     Ok(PreFetchResolver::new(cache, chain_net)
         .with_headers(headers)
         .with_lookup_errors(tx_errors, header_errors))
+}
+
+/// The status of a witness, as rgb-ops' esplora resolver reports it.
+async fn witness_status(
+    indexer: &Indexer,
+    id: RgbTxid,
+) -> Result<Result<WitnessStatus, WitnessResolverError>, Error> {
+    let (tx, height, time) = match indexer.get_tx_with_status(&id).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return Ok(Ok(WitnessStatus::Unresolved)),
+        Err(Error::Aborted) => return Err(Error::Aborted),
+        Err(e) => {
+            return Ok(Err(WitnessResolverError::ResolverIssue(
+                Some(id),
+                e.to_string(),
+            )));
+        }
+    };
+    let ord = match height.zip(time) {
+        None => WitnessOrd::Tentative,
+        Some((h, t)) => match NonZeroU32::new(h).and_then(|h| WitnessPos::bitcoin(h, t as i64)) {
+            Some(pos) => WitnessOrd::Mined(pos),
+            None => return Ok(Err(WitnessResolverError::InvalidResolverData)),
+        },
+    };
+    Ok(Ok(WitnessStatus::Resolved(tx, ord)))
 }
 
 /// Check the inputs and outputs of the terminal operations against the reject list.
@@ -1146,6 +1171,24 @@ fn proxy_lookup_failed(e: &Error) -> bool {
             | Error::ProxyTimeout { .. }
             | Error::ProxyUnreachable { .. }
     )
+}
+
+/// The fee error of a broadcast that the indexer refused.
+fn broadcast_fee_error(e: &esplora_client::Error, txid: &str) -> Option<Error> {
+    let esplora_client::Error::HttpResponse { message: msg, .. } = e else {
+        return None;
+    };
+    if msg.contains("min relay fee not met") {
+        Some(Error::MinFeeNotMet {
+            txid: txid.to_string(),
+        })
+    } else if msg.contains("Fee exceeds maximum configured") {
+        Some(Error::MaxFeeExceeded {
+            txid: txid.to_string(),
+        })
+    } else {
+        None
+    }
 }
 
 /// List the transfers to an invoice on a recipient proxy (`transfer.list`), signing the request
@@ -1458,12 +1501,9 @@ impl Indexer {
         .await
     }
 
-    pub(crate) async fn broadcast(&self, tx: &BdkTransaction) -> Result<(), IndexerError> {
+    pub(crate) async fn broadcast(&self, tx: &BdkTransaction) -> Result<(), esplora_client::Error> {
         match self {
-            Indexer::EsploraAsync(client) => {
-                client.broadcast(tx).await?;
-                Ok(())
-            }
+            Indexer::EsploraAsync(client) => client.broadcast(tx).await,
         }
     }
 
@@ -2012,32 +2052,6 @@ impl Wallet {
             + 1)
     }
 
-    /// Fetch the status of each witness from the indexer.
-    pub(crate) async fn prefetch_witnesses(
-        &self,
-        witness_ids: impl IntoIterator<Item = RgbTxid>,
-    ) -> Result<PreFetchResolver, Error> {
-        let mut cache = HashMap::new();
-        for witness_id in witness_ids {
-            cache.insert(witness_id, self.fetch_witness_status(witness_id).await?);
-        }
-        Ok(PreFetchResolver::new(cache, self.chain_net()))
-    }
-
-    async fn fetch_witness_status(&self, witness_id: RgbTxid) -> Result<WitnessStatus, Error> {
-        let txid = Txid::from_str(&witness_id.to_string()).map_err(|_| Error::InvalidTxid)?;
-        Ok(match self.indexer().get_tx_with_status(&txid).await? {
-            Some((tx, block_height, block_time)) => {
-                let witness_ord = block_height
-                    .zip(block_time)
-                    .and_then(|(h, t)| WitnessPos::bitcoin(NonZeroU32::new(h)?, t as i64))
-                    .map_or(WitnessOrd::Tentative, WitnessOrd::Mined);
-                WitnessStatus::Resolved(tx, witness_ord)
-            }
-            None => WitnessStatus::Unresolved,
-        })
-    }
-
     /// Prefetch the witnesses the stock updates and the headers of their stored SPV proofs.
     /// Keep a failed lookup for its witness, so the stock reports it.
     pub(crate) async fn prefetch_witness_updates(
@@ -2061,37 +2075,7 @@ impl Wallet {
                 })
                 .collect()
         };
-        prefetch_proven(
-            self.indexer(),
-            self.chain_net(),
-            candidates,
-            None,
-            async |id| match self.fetch_witness_status(id).await {
-                Err(Error::Aborted) => Err(Error::Aborted),
-                res => {
-                    Ok(res
-                        .map_err(|e| WitnessResolverError::ResolverIssue(Some(id), e.to_string())))
-                }
-            },
-        )
-        .await
-    }
-
-    /// Return the header at `height`, fetching it once.
-    async fn memo_header(
-        &self,
-        headers: &mut HashMap<NonZeroU32, Option<BlockHeader>>,
-        height: NonZeroU32,
-    ) -> Result<Option<BlockHeader>, Error> {
-        if let Some(header) = headers.get(&height) {
-            return Ok(*header);
-        }
-        let header = match self.indexer().get_block_header(height).await {
-            Err(Error::Aborted) => return Err(Error::Aborted),
-            res => res.ok(),
-        };
-        headers.insert(height, header);
-        Ok(header)
+        prefetch_proven(self.indexer(), self.chain_net(), candidates, None).await
     }
 
     /// Add an SPV proof to each mined history witness of the consignment and store it.
@@ -2132,32 +2116,21 @@ impl Wallet {
     }
 
     /// Prefetch the headers of the SPV proofs a consignment carries and the witnesses they do
-    /// not prove.
+    /// not prove, except offchain. Keep each failed lookup for the validator to report.
     pub(crate) async fn prefetch_consignment_witnesses(
         &self,
         consignment: &RgbTransfer,
+        offchain: Option<RgbTxid>,
     ) -> Result<PreFetchResolver, Error> {
-        let layer1 = self.chain_net().layer1();
-        let mut headers = HashMap::new();
-        let mut fetch = vec![];
-        for bw in consignment.bundled_witnesses() {
-            let id = bw.witness_id();
-            let proven = match &bw.spv_proof {
-                Some(proof) => match self.memo_header(&mut headers, proof.block_height).await? {
-                    Some(header) => matches!(proof.verified_pos(id, &header, layer1), Ok(Some(_))),
-                    None => false,
-                },
-                None => false,
-            };
-            if !proven {
-                fetch.push(id);
-            }
-        }
-        let headers = headers
-            .into_iter()
-            .filter_map(|(height, header)| Some((height, header?)))
-            .collect();
-        Ok(self.prefetch_witnesses(fetch).await?.with_headers(headers))
+        prefetch_proven(
+            self.indexer(),
+            self.chain_net(),
+            consignment
+                .bundled_witnesses()
+                .map(|bw| (bw.witness_id(), bw.spv_proof.clone())),
+            offchain,
+        )
+        .await
     }
 
     fn _check_fee_rate(&self, fee_rate: u64) -> Result<FeeRate, Error> {
@@ -3912,34 +3885,33 @@ impl Wallet {
         fault_point("broadcast")?;
         let txid = tx.compute_txid().to_string();
         let indexer = self.indexer();
-        match crate::abort::write(indexer.broadcast(&tx)).await {
-            Ok(_) => {
+        let e = match crate::abort::write(async {
+            Ok::<_, IndexerError>(indexer.broadcast(&tx).await)
+        })
+        .await
+        {
+            Ok(Ok(())) => {
                 debug!(self.logger, "Broadcasted TX with ID '{}'", txid);
-                Ok(tx)
+                return Ok(tx);
             }
-            Err(e) => {
-                match e {
-                    IndexerError::EsploraAsync(ref msg) => {
-                        if msg.contains("min relay fee not met") {
-                            return Err(Error::MinFeeNotMet { txid: txid.clone() });
-                        } else if msg.contains("Fee exceeds maximum configured") {
-                            return Err(Error::MaxFeeExceeded { txid: txid.clone() });
-                        }
-                    }
-                    // a cut broadcast may have reached the indexer
-                    IndexerError::Aborted => {}
+            Ok(Err(e)) => {
+                if let Some(err) = broadcast_fee_error(&e, &txid) {
+                    return Err(err);
                 }
-                if crate::abort::shield(indexer.get_tx_confirmations(&txid))
-                    .await?
-                    .is_none()
-                {
-                    return Err(Error::FailedBroadcast {
-                        details: e.to_string(),
-                    });
-                }
-                Ok(tx)
+                IndexerError::from(e)
             }
+            // a cut broadcast may have reached the indexer
+            Err(e) => e,
+        };
+        if crate::abort::shield(indexer.get_tx_confirmations(&txid))
+            .await?
+            .is_none()
+        {
+            return Err(Error::FailedBroadcast {
+                details: e.to_string(),
+            });
         }
+        Ok(tx)
     }
 
     async fn _broadcast_psbt(&mut self, signed_psbt: Psbt) -> Result<BdkTransaction, Error> {
@@ -5923,7 +5895,9 @@ impl Wallet {
             }
             ClaimsResolution::Retry(e) => return Err(e),
         }
-        let chain_resolver = self.prefetch_consignment_witnesses(consignment).await?;
+        let chain_resolver = self
+            .prefetch_consignment_witnesses(consignment, Some(witness_id))
+            .await?;
         let resolver = OffchainResolverWasm {
             witness_id: Some(witness_id),
             consignment,
@@ -5991,14 +5965,8 @@ impl Wallet {
         check_reject_list: bool,
     ) -> Result<Option<(ValidConsignment<true>, HashMap<Opout, Assignment>)>, Error> {
         let chain_resolver = self
-            .prefetch_consignment_witnesses(consignment)
-            .await
-            .map_err(|e| match e {
-                Error::Aborted => Error::Aborted,
-                e => Error::Network {
-                    details: e.to_string(),
-                },
-            })?;
+            .prefetch_consignment_witnesses(consignment, Some(witness_id))
+            .await?;
         let resolver = OffchainResolverWasm {
             witness_id: Some(witness_id),
             consignment,
@@ -8030,7 +7998,7 @@ impl Wallet {
                 .await?;
             let asset_schema: AssetSchema = valid_consignment.schema_id().try_into()?;
             let wasm_resolver = self
-                .prefetch_consignment_witnesses(&valid_consignment)
+                .prefetch_consignment_witnesses(&valid_consignment, None)
                 .await?;
             let mut runtime = self.rgb_runtime()?;
             runtime.accept_transfer(valid_consignment.clone(), &wasm_resolver)?;
@@ -12556,6 +12524,36 @@ mod send_end_tests {
 
     fn setup() -> (Wallet, Online) {
         setup_at(INDEXER_URL)
+    }
+
+    #[test]
+    fn broadcast_fee_errors_need_an_http_response() {
+        let http = |m: &str| esplora_client::Error::HttpResponse {
+            status: 400,
+            message: m.into(),
+        };
+        let txid = "11".repeat(32);
+        assert_eq!(
+            broadcast_fee_error(
+                &http("sendrawtransaction RPC error: min relay fee not met"),
+                &txid
+            ),
+            Some(Error::MinFeeNotMet { txid: txid.clone() })
+        );
+        assert_eq!(
+            broadcast_fee_error(
+                &http("Fee exceeds maximum configured by user (maxfeerate)"),
+                &txid
+            ),
+            Some(Error::MaxFeeExceeded { txid: txid.clone() })
+        );
+        assert_eq!(
+            broadcast_fee_error(
+                &esplora_client::Error::InvalidHttpHeaderValue(s!("min relay fee not met")),
+                &txid
+            ),
+            None
+        );
     }
 
     pub(super) fn setup_at(url: &str) -> (Wallet, Online) {
@@ -20978,6 +20976,132 @@ mod save_new_asset_tests {
         wallet.online_data = Some(OnlineData::for_test(url));
         assert!(matches!(save(&wallet, "zz"), Err(Error::InvalidTxid)));
         assert!(wallet.rgb_contract_ids().unwrap().is_empty());
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod witness_resolution_tests {
+    use super::send_end_tests::setup_at;
+    use super::*;
+    use crate::block_on;
+    use crate::no_wallet::validation::tests::{
+        Chain, REGTEST, esplora, hits, send, with_proof, witnesses,
+    };
+
+    fn config() -> ValidationConfig {
+        ValidationConfig {
+            chain_net: ChainNet::BitcoinRegtest,
+            ..Default::default()
+        }
+    }
+
+    fn validate(w: &Wallet, c: &RgbTransfer, own: RgbTxid) -> Result<(), Error> {
+        block_on(w._validate_consignment(c, own, &config())).map(|_| ())
+    }
+
+    fn check_received(w: &Wallet, c: &RgbTransfer, own: RgbTxid) -> Result<bool, Error> {
+        let schema: AssetSchema = c.schema_id().try_into().unwrap();
+        let pending = c
+            .clone()
+            .validate_deterministic(&schema.schema_rules(), &config())
+            .unwrap();
+        block_on(w._check_received_consignment(pending, c, own, &HashMap::new(), schema, false))
+            .map(|r| r.is_some())
+    }
+
+    #[test]
+    fn validation_skips_the_own_witness() {
+        let (terminal, history) = witnesses();
+        let (indexer, h) = esplora(
+            vec![(terminal, Chain::Fails), (history, Chain::Mined(100))],
+            vec![],
+            REGTEST,
+        );
+        let (w, _) = setup_at(indexer.url());
+        let r1 = validate(&w, &send(), terminal);
+        let r2 = check_received(&w, &send(), terminal);
+        assert_eq!(hits(&h, terminal), 0);
+        assert_eq!(r1, Ok(()));
+        assert_eq!(r2, Ok(true));
+    }
+
+    #[test]
+    fn validation_failed_lookup_does_not_stop_the_others() {
+        let ids: Vec<RgbTxid> = send()
+            .bundled_witnesses()
+            .map(|bw| bw.witness_id())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        let (first, second) = (ids[0], ids[1]);
+        let (indexer, h) = esplora(
+            vec![(first, Chain::Fails), (second, Chain::Mined(100))],
+            vec![],
+            REGTEST,
+        );
+        let (w, online) = setup_at(indexer.url());
+        // no witness of the consignment is offchain
+        let zeros = "00".repeat(32);
+        let res = block_on(w.save_new_asset(online, send(), zeros));
+        assert!(hits(&h, second) > 0);
+        assert!(
+            matches!(&res, Err(Error::Network { details })
+                if details.contains(&first.to_string()) && details.contains("status: 400")),
+            "{res:?}"
+        );
+    }
+
+    #[test]
+    fn validation_reports_a_failed_header_lookup() {
+        let (terminal, history) = witnesses();
+        let (bytes, _) = with_proof(7, history);
+        let c = RgbTransfer::load(&bytes[..]).unwrap();
+        let (indexer, h) = esplora(
+            vec![(terminal, Chain::Mined(110)), (history, Chain::Mined(100))],
+            vec![(7, None)],
+            REGTEST,
+        );
+        let (w, _) = setup_at(indexer.url());
+        let r1 = validate(&w, &c, terminal);
+        let r2 = check_received(&w, &c, terminal).map(|_| ());
+        assert_eq!(hits(&h, history), 0);
+        for res in [r1, r2] {
+            assert!(
+                matches!(&res, Err(Error::Network { details })
+                    if details.contains("TXID: None") && details.contains("status: 400")),
+                "{res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validation_height_zero_is_invalid_data() {
+        let (terminal, history) = witnesses();
+        let (indexer, _) = esplora(
+            vec![(terminal, Chain::Mined(110)), (history, Chain::Mined(0))],
+            vec![],
+            REGTEST,
+        );
+        let (w, _) = setup_at(indexer.url());
+        assert_eq!(
+            validate(&w, &send(), terminal),
+            Err(Error::Network {
+                details: WitnessResolverError::InvalidResolverData.to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn update_witnesses_height_zero_is_invalid_data() {
+        let (_, history) = witnesses();
+        let (indexer, _) = esplora(vec![(history, Chain::Mined(0))], vec![], REGTEST);
+        let (w, online) = setup_at(indexer.url());
+        w.rgb_runtime()
+            .unwrap()
+            .upsert_witness(history, WitnessOrd::Tentative)
+            .unwrap();
+        let res = block_on(w.update_witnesses(online, 0, vec![])).unwrap();
+        assert_eq!(res.succeeded, 0);
+        assert_eq!(res.failed.keys().collect::<Vec<_>>(), vec![&history]);
     }
 }
 

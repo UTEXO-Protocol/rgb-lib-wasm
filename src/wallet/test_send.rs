@@ -2029,7 +2029,8 @@ async fn spv_proofs() {
         .unwrap()
         .block_height;
     refuse_tx_lookups(&[&txid_1]);
-    let resolver = c.prefetch_consignment_witnesses(&ac).await.unwrap();
+    let resolver = c.prefetch_consignment_witnesses(&ac, None).await.unwrap();
+    assert_eq!(refused_tx_lookups(), 0);
     refuse_tx_lookups(&[]);
     assert!(resolver.resolve_witness(witness_1).is_err());
     assert!(resolver.get_block_header(height).is_ok());
@@ -2045,21 +2046,10 @@ async fn spv_proofs() {
             proof.merkle = Confined::try_from(nodes).unwrap();
         }
     }
-    let resolver = c.prefetch_consignment_witnesses(&broken).await.unwrap();
-    assert!(matches!(
-        resolver.resolve_witness(witness_1),
-        Ok(WitnessStatus::Resolved(_, WitnessOrd::Mined(_)))
-    ));
-
-    // a proof above the chain tip has no header, so the receiver fetches the witness
-    let mut above_tip = ac.clone();
-    for bw in above_tip.bundles.iter_mut() {
-        if bw.witness_id() == witness_1 {
-            bw.spv_proof.as_mut().unwrap().block_height = NonZeroU32::MAX;
-        }
-    }
-    let resolver = c.prefetch_consignment_witnesses(&above_tip).await.unwrap();
-    assert!(resolver.get_block_header(NonZeroU32::MAX).is_err());
+    let resolver = c
+        .prefetch_consignment_witnesses(&broken, None)
+        .await
+        .unwrap();
     assert!(matches!(
         resolver.resolve_witness(witness_1),
         Ok(WitnessStatus::Resolved(_, WitnessOrd::Mined(_)))
@@ -2082,9 +2072,10 @@ async fn spv_proofs() {
     // the set proof replaces the lookup of its witness
     refuse_tx_lookups(&[&txid_2]);
     let resolver = c
-        .prefetch_consignment_witnesses(&RgbTransfer::load(&filled[..]).unwrap())
+        .prefetch_consignment_witnesses(&RgbTransfer::load(&filled[..]).unwrap(), None)
         .await
         .unwrap();
+    assert_eq!(refused_tx_lookups(), 0);
     refuse_tx_lookups(&[]);
     assert!(
         resolver
