@@ -8,7 +8,7 @@ use super::test_bfa::utils::*;
 use rgb_lib_wasm::bitcoin::psbt::Psbt;
 use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
 use rgb_lib_wasm::no_wallet::script_buf_from_recipient_id;
-use rgb_lib_wasm::wallet::TransferKind;
+use rgb_lib_wasm::wallet::{AssetFilter, TransferKind, TransferScope};
 use rgb_lib_wasm::wallet::{
     Balance, DatabaseType, Online, ReceiveData, Recipient, SinglesigKeys, Wallet, WalletData,
 };
@@ -222,7 +222,147 @@ async fn witness_receive_locates_payment() {
         assert_eq!(utxo.txid, txid);
         assert_eq!(utxo.vout, vout_paying(&signed, rid));
     }
-    assert_eq!(wallet_b.get_asset_balance(asset_id).unwrap().settled, 100);
+    assert_eq!(
+        wallet_b
+            .get_asset_balance(asset_id.clone())
+            .unwrap()
+            .settled,
+        100
+    );
+
+    // a send of 77 spends both receive UTXOs
+    let rid_back = receive_witness(&mut wallet_a, &online_a, 77, PROXY_URL).await;
+    let map = HashMap::from([(
+        asset_id.clone(),
+        vec![recipient(&rid_back, 77, Some(1000), PROXY_URL)],
+    )]);
+    let (signed_back, txid_back) = begin_end(&mut wallet_b, &online_b, map, false).await;
+    let inputs: Vec<_> = Psbt::from_str(&signed_back)
+        .unwrap()
+        .unsigned_tx
+        .input
+        .iter()
+        .map(|i| i.previous_output)
+        .collect();
+    for rid in &rids[..2] {
+        let utxo = transfer_of(&wallet_b, rid).receive_utxo.unwrap();
+        assert!(
+            inputs
+                .iter()
+                .any(|i| i.txid.to_string() == utxo.txid && i.vout == utxo.vout)
+        );
+    }
+    refresh(&mut wallet_a, &online_a).await;
+    settle(&mut wallet_a, &online_a, &[rid_back.clone()]).await;
+    assert_eq!(
+        transfer_of(&wallet_a, &rid_back).status,
+        TransferStatus::Settled
+    );
+    let sent = |w: &Wallet, txid: &str| {
+        w.list_transfers(AssetFilter::Id(asset_id.clone()), TransferScope::All)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.txid.as_deref() == Some(txid))
+            .unwrap()
+            .status
+    };
+    for _ in 0..3 {
+        mine_blocks(1).await;
+        wait_for_esplora_sync().await;
+        full_sync(&mut wallet_b, &online_b).await;
+        refresh(&mut wallet_b, &online_b).await;
+    }
+    assert_eq!(sent(&wallet_b, &txid_back), TransferStatus::Settled);
+    assert_eq!(
+        wallet_b
+            .get_asset_balance(asset_id.clone())
+            .unwrap()
+            .settled,
+        23
+    );
+
+    // a send of 40 spends the UTXO that received the 77
+    let rid_3 = receive_witness(&mut wallet_b, &online_b, 40, PROXY_URL).await;
+    let map = HashMap::from([(
+        asset_id.clone(),
+        vec![recipient(&rid_3, 40, Some(1000), PROXY_URL)],
+    )]);
+    let (signed_3, txid_3) = begin_end(&mut wallet_a, &online_a, map, false).await;
+    let utxo = transfer_of(&wallet_a, &rid_back).receive_utxo.unwrap();
+    assert!(
+        Psbt::from_str(&signed_3)
+            .unwrap()
+            .unsigned_tx
+            .input
+            .iter()
+            .any(|i| i.previous_output.txid.to_string() == utxo.txid
+                && i.previous_output.vout == utxo.vout)
+    );
+    refresh(&mut wallet_b, &online_b).await;
+    refresh(&mut wallet_a, &online_a).await;
+    settle(&mut wallet_b, &online_b, &[rid_3.clone()]).await;
+    assert_eq!(
+        transfer_of(&wallet_b, &rid_3).status,
+        TransferStatus::Settled
+    );
+    for _ in 0..3 {
+        if sent(&wallet_a, &txid_3) == TransferStatus::Settled {
+            break;
+        }
+        mine_blocks(1).await;
+        wait_for_esplora_sync().await;
+        full_sync(&mut wallet_a, &online_a).await;
+        refresh(&mut wallet_a, &online_a).await;
+    }
+    assert_eq!(sent(&wallet_a, &txid_3), TransferStatus::Settled);
+}
+
+// draining a wallet with a witness receive in flight syncs first and drains the new UTXO too
+#[wasm_bindgen_test]
+async fn drain_to_pending_witness_receive() {
+    let (mut sender, sender_online) = sender().await;
+    let asset_id = issue(&sender);
+    let (mut rcv, rcv_online) = self::sender().await;
+    let (mut empty, _) = new_wallet().await;
+
+    let rid = receive_witness(&mut rcv, &rcv_online, 66, PROXY_URL).await;
+    let map = HashMap::from([(
+        asset_id.clone(),
+        vec![recipient(&rid, 66, Some(1000), PROXY_URL)],
+    )]);
+    let (signed, txid) = begin_end(&mut sender, &sender_online, map, false).await;
+    refresh(&mut rcv, &rcv_online).await;
+    refresh(&mut sender, &sender_online).await;
+    mine_blocks(1).await;
+    wait_for_esplora_sync().await;
+
+    // the receiver lists the output of the receive, not synced yet
+    let vout = vout_paying(&signed, &rid);
+    let unspents = rcv.list_unspents(None, false, true).await.unwrap();
+    let received = unspents
+        .iter()
+        .find(|u| u.utxo.outpoint.txid == txid && u.utxo.outpoint.vout == vout)
+        .unwrap();
+    assert!(!received.utxo.exists);
+
+    // the drain syncs, so it drains the new UTXO as well
+    rcv.drain_to(rcv_online.clone(), empty.get_address().unwrap(), 1)
+        .await
+        .unwrap();
+    assert!(
+        rcv.list_unspents(None, false, true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // a refresh that syncs finds nothing new
+    refresh(&mut rcv, &rcv_online).await;
+    assert!(
+        rcv.list_unspents(None, false, true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[wasm_bindgen_test]

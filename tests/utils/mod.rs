@@ -113,7 +113,8 @@ struct HeightResponse {
     height: u64,
 }
 
-async fn mine_raw(n: u32) -> u64 {
+/// Mine exactly n blocks.
+pub async fn mine_raw(n: u32) -> u64 {
     let client = reqwest::Client::new();
     let resp: MineResponse = client
         .post(format!("{}/mine", REGTEST_HELPER_URL))
@@ -151,6 +152,24 @@ pub async fn mine_blocks(n: u32) -> u64 {
         h = mine_raw(1).await;
     }
     panic!("esplora mempool did not drain");
+}
+
+/// Whether esplora has the TX `txid` in a block, or `None` when esplora does not know it.
+#[allow(dead_code)]
+pub async fn tx_confirmed(txid: &str) -> Option<bool> {
+    let request = reqwest::Client::new().get(format!("{ESPLORA_URL}/tx/{txid}"));
+    #[cfg(target_arch = "wasm32")]
+    let request = request.fetch_cache_no_store();
+    let resp = request.send().await.expect("tx status request failed");
+    if !resp.status().is_success() {
+        return None;
+    }
+    let tx: serde_json::Value = resp.json().await.expect("tx parse failed");
+    Some(
+        tx["status"]["confirmed"]
+            .as_bool()
+            .expect("tx has no confirmed status"),
+    )
 }
 
 pub async fn fund_address(addr: &str, amount: &str) -> String {

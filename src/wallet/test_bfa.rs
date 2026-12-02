@@ -584,8 +584,13 @@ pub(super) async fn deploy_bridge(address: &str) {
 
 /// Record on `bridge` the lock `lock_id` of `amount` in `block`.
 pub(super) async fn record_lock(bridge: &str, lock_id: &LockId, amount: u64, block: u64) {
+    set_bridge_word(bridge, lock_id, amount, block + 1).await;
+}
+
+/// Store on `bridge` the word `word` of the lock ID `lock_id` and `amount`.
+pub(super) async fn set_bridge_word(bridge: &str, lock_id: &LockId, amount: u64, word: u64) {
     let key = format!("{}{amount:064x}", hex::encode(lock_id.to_byte_array()));
-    let data = format!("0x00000000{key}{:064x}", block + 1);
+    let data = format!("0x00000000{key}{word:064x}");
     // eth_sendTransaction returns before anvil mines the TX: wait for its receipt
     let receipt = evm_rpc(
         "eth_sendTransactionSync",
@@ -598,7 +603,7 @@ pub(super) async fn record_lock(bridge: &str, lock_id: &LockId, amount: u64, blo
         json!([{"to": bridge, "data": format!("0x2ce06e2d{key}")}, "latest"]),
     )
     .await;
-    assert_eq!(read, json!(format!("0x{:064x}", block + 1)));
+    assert_eq!(read, json!(format!("0x{word:064x}")));
 }
 
 /// Put at `address` a reject list that rejects the asset opouts `rejected`.

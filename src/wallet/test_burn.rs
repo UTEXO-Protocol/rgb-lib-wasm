@@ -17,13 +17,13 @@ use crate::wallet::{
     WalletData,
 };
 use crate::{
-    AssetSchema, Assignment, BitcoinNetwork, Error, Fascia, FileContent, RgbTransfer, TS_BURN,
-    TransferKind, TransferStatus, TypeOfTransition,
+    AssetSchema, Assignment, BitcoinNetwork, Error, Fascia, FileContent, OS_ASSET, RgbTransfer,
+    TS_BURN, TransferKind, TransferStatus, TypeOfTransition,
     no_wallet::{ValidationOptions, validate_consignment},
 };
 use amplify::confinement::{Confined, U32};
 use bdk_wallet::bitcoin::psbt::Psbt;
-use rgbstd::{KnownTransition, schema::TransitionType};
+use rgbstd::{KnownTransition, Opout, schema::TransitionType};
 use schemata::{TS_TRANSFER, TS_TRANSFER_INFLATION};
 use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
@@ -656,6 +656,132 @@ async fn burn_begin_reserves_inputs_until_end_or_fail() {
     let signed = wallet.sign_psbt(begin.psbt, None).unwrap();
     wallet.burn_end(online.clone(), signed).await.unwrap();
     assert!(wallet.get_reserved_outpoints().unwrap().is_empty());
+}
+
+/// A rejected opout makes a burn consignment invalid: the input of a full burn, the burned part of
+/// a split, or a common ancestor of both. The burns themselves settle.
+#[wasm_bindgen_test]
+async fn ifa_reject_list_burn() {
+    let url = format!("{REGTEST_HELPER_URL}/reject-list/test/burn-ancestor");
+    serve_reject_list(&url, "");
+    let schemas = || wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]);
+    let (mut issuer, issuer_online) = funded_wallet(schemas(), 5).await;
+    let (mut a, a_online) = funded_wallet(schemas(), 5).await;
+    let (mut b, b_online) = funded_wallet(schemas(), 5).await;
+    let asset_id = issuer
+        .issue_asset_ifa(
+            s("IFA"),
+            s("Inflatable"),
+            0,
+            vec![1000],
+            vec![],
+            Some(url.clone()),
+            false,
+            None,
+            false,
+        )
+        .unwrap()
+        .asset_id;
+    // the single issuance allocation is an ancestor of both parties' allocations
+    let issuance_opout = opouts_holding(&mut issuer, &asset_id, &Assignment::Fungible(1000))
+        .await
+        .concat()[0];
+    for (party, online) in [(&mut a, &a_online), (&mut b, &b_online)] {
+        send_and_settle(&mut issuer, &issuer_online, party, online, &asset_id, 60).await;
+    }
+    let opout_a = opouts_holding(&mut a, &asset_id, &Assignment::Fungible(60))
+        .await
+        .concat()[0];
+    let opout_b = opouts_holding(&mut b, &asset_id, &Assignment::Fungible(60))
+        .await
+        .concat()[0];
+    assert_ne!(opout_b, issuance_opout);
+
+    // A burns its allocation in full, B burns part of its allocation
+    let burn_a = a
+        .burn(a_online.clone(), asset_id.clone(), 60, Some(reason()), 1, 1)
+        .await
+        .unwrap();
+    let burn_b = b
+        .burn(b_online.clone(), asset_id.clone(), 30, Some(reason()), 1, 1)
+        .await
+        .unwrap();
+    mine_and_refresh(&mut a, &a_online).await;
+    mine_and_refresh(&mut b, &b_online).await;
+    let mut burns = vec![];
+    for (w, res) in [(&a, &burn_a), (&b, &burn_b)] {
+        let t = transfer(w, &asset_id, res.batch_transfer_idx);
+        assert_eq!(t.status, TransferStatus::Settled);
+        let bytes = w.get_consignment(t.idx).unwrap().unwrap();
+        let consignment = RgbTransfer::load(&bytes[..]).unwrap();
+        let burn_ops: Vec<_> = known_transitions(&consignment, &res.txid)
+            .into_iter()
+            .filter(|kt| kt.transition.transition_type == TS_BURN)
+            .collect();
+        assert_eq!(burn_ops.len(), 1);
+        assert_eq!(
+            consignment.terminal_ops(),
+            BTreeSet::from([burn_ops[0].opid])
+        );
+        let inputs: Vec<_> = burn_ops[0].transition.inputs().into_iter().collect();
+        burns.push((bytes, res.txid.clone(), consignment, inputs));
+    }
+    assert_eq!(burns[0].3, vec![opout_a]);
+    // the burn of B spends the burned part of a split of its allocation
+    assert_eq!(burns[1].3.len(), 1);
+    let burned_b = burns[1].3[0];
+    let split_b = known_transitions(&burns[1].2, &burns[1].1)
+        .into_iter()
+        .find(|kt| kt.opid == burned_b.op)
+        .unwrap();
+    assert_eq!(split_b.transition.transition_type, TS_TRANSFER);
+    assert_eq!(
+        split_b.transition.inputs().into_iter().collect::<Vec<_>>(),
+        vec![opout_b]
+    );
+    assert_eq!(
+        split_b
+            .transition
+            .assignments
+            .get(&OS_ASSET)
+            .unwrap()
+            .len_u16(),
+        2
+    );
+
+    let validate = async |i: usize| {
+        validate_consignment(
+            &burns[i].0,
+            &esplora_config(),
+            &HashMap::new(),
+            None,
+            &ValidationOptions {
+                bitcoin_network: BitcoinNetwork::Regtest,
+                offchain_txid: None,
+                expected_asset_id: None,
+            },
+        )
+        .await
+        .err()
+    };
+    let rejected = |opout: Opout| {
+        Some(Error::ConsignmentRejected {
+            opouts: vec![opout.to_string()],
+        })
+    };
+    assert_eq!(validate(0).await, None);
+    assert_eq!(validate(1).await, None);
+
+    // the reject list holds the allocation A burned
+    serve_reject_list(&url, &opout_a.to_string());
+    assert_eq!(validate(0).await, rejected(opout_a));
+    assert_eq!(validate(1).await, None);
+
+    // the reject list holds the issuance allocation: both histories are tainted, and each burn
+    // reports its own input
+    serve_reject_list(&url, &issuance_opout.to_string());
+    assert_eq!(validate(0).await, rejected(opout_a));
+    assert_eq!(validate(1).await, rejected(burned_b));
 }
 
 #[wasm_bindgen_test]

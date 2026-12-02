@@ -179,6 +179,16 @@ async fn reuse_address_colored_reuse_in_order() {
     reuse_address_paid(true, false).await;
 }
 
+#[wasm_bindgen_test]
+async fn reuse_address_in_order() {
+    reuse_address_paid(false, false).await;
+}
+
+#[wasm_bindgen_test]
+async fn reuse_address_colored_reuse_reverse_order() {
+    reuse_address_paid(true, true).await;
+}
+
 // The wallet's own outputs on its first colored address are usable at once and pay no receive.
 #[wasm_bindgen_test]
 async fn own_outputs_usable_with_pending_deposit() {
