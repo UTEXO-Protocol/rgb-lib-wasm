@@ -14,7 +14,9 @@ use rgb_lib_wasm::wallet::{
     AssetFilter, DatabaseType, Online, Outpoint, Recipient, SendBeginResult, SinglesigKeys,
     Transfer, TransferScope, Wallet, WalletData,
 };
-use rgb_lib_wasm::{AssetSchema, Assignment, BitcoinNetwork, Encryption, Error, TransferStatus};
+use rgb_lib_wasm::{
+    AssetSchema, Assignment, BitcoinNetwork, Encryption, Error, ReceiveAmountPolicy, TransferStatus,
+};
 use utils::*;
 
 // the maximum the wallet accepts
@@ -1337,6 +1339,7 @@ async fn proxy_auth() {
             Some(online.clone()),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             vec![endpoint.clone()],
             1,
@@ -1356,6 +1359,7 @@ async fn proxy_auth() {
             Some(online.clone()),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             vec![endpoint.clone()],
             1,
@@ -1375,6 +1379,7 @@ async fn proxy_auth() {
             Some(online),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             vec![endpoint.clone()],
             1,

@@ -4,7 +4,9 @@ use rgb_lib_wasm::wallet::{
     SinglesigKeys, SyncKeychain, SyncOptions, SyncStrategy, Transfer, TransferScope, Wallet,
     WalletData, WitnessData,
 };
-use rgb_lib_wasm::{AssetSchema, Assignment, BitcoinNetwork, Encryption, Error, TransferStatus};
+use rgb_lib_wasm::{
+    AssetSchema, Assignment, BitcoinNetwork, Encryption, Error, ReceiveAmountPolicy, TransferStatus,
+};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -331,6 +333,7 @@ pub async fn witness_rcv_enc(
             Some(online.clone()),
             asset_id,
             assignment,
+            ReceiveAmountPolicy::Whatever,
             expiration,
             endpoints,
             1,
@@ -373,6 +376,7 @@ pub async fn blind_rcv_enc(
             Some(online.clone()),
             asset_id,
             assignment,
+            ReceiveAmountPolicy::Whatever,
             expiration,
             endpoints,
             1,
@@ -397,6 +401,35 @@ pub async fn blind_rcv(
         wallet, online, asset_id, assignment, expiration, endpoints, None,
     )
     .await
+}
+
+/// A receive of `assignment` with `policy` through `PROXY_URL`, blind or witness.
+#[allow(dead_code)]
+pub async fn rcv_with_policy(
+    wallet: &mut Wallet,
+    online: &Online,
+    witness: bool,
+    assignment: Assignment,
+    policy: ReceiveAmountPolicy,
+) -> Result<ReceiveData, Error> {
+    let (online, exp, endpoints) = (
+        Some(*online),
+        default_rcv_expiration(),
+        vec![transport_endpoint(PROXY_URL)],
+    );
+    let data = if witness {
+        let rcv = wallet.witness_receive(
+            online, None, assignment, policy, exp, endpoints, 1, None, None, None,
+        );
+        rcv.await?
+    } else {
+        let rcv = wallet.blind_receive(
+            online, None, assignment, policy, exp, endpoints, 1, None, None,
+        );
+        rcv.await?
+    };
+    register_receive(&data, Encryption::Required);
+    Ok(data)
 }
 
 /// Install the interposer on `fetch`, which records the proxy calls.
@@ -859,6 +892,7 @@ pub async fn witness_rcv_at(
             Some(online.clone()),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             vec![transport_endpoint(PROXY_URL)],
             1,

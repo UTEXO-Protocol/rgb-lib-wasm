@@ -8,10 +8,11 @@ mod root {
         AssetSchema, Assignment, AssignmentType, BitcoinNetwork, BridgeLocation, BuilderSeal,
         ChainNet, Claim, ClaimResolverError, CloseMethod, ConsignmentExt, ContractId, Encryption,
         Error, EvmAddress, EvmContract, Fascia, FileContent, Genesis, GraphSeal, LoadError, LockId,
-        OpId, Opout, ResolveClaim, ResolveSpvProof, ResolveWitness, RetrievedSpvProofs,
-        RgbTransfer, RgbTxid, SchemaId, SpvProof, TransferStatus, TransportType, TypeOfAssignment,
-        TypeOfTransition, UpdateRes, WalletTransactionType, WitnessBundle, WitnessOrd, WitnessPos,
-        WitnessResolverError, WitnessStatus, bdk_wallet, bitcoin,
+        OpId, Opout, ReceiveAmountPolicy, ResolveClaim, ResolveSpvProof, ResolveWitness,
+        RetrievedSpvProofs, RgbTransfer, RgbTxid, SchemaId, SpvProof, TransferStatus,
+        TransportType, TypeOfAssignment, TypeOfTransition, UpdateRes, WalletTransactionType,
+        WitnessBundle, WitnessOrd, WitnessPos, WitnessResolverError, WitnessStatus, bdk_wallet,
+        bitcoin,
     };
 }
 
@@ -104,7 +105,8 @@ fn method_signatures() {
     };
     use rgb_lib_wasm::{
         AssetSchema, Assignment, BitcoinNetwork, ContractId, Encryption, Error, Fascia,
-        ResolveClaim, ResolveWitness, RgbTransfer, RgbTxid, UpdateRes, WitnessOrd,
+        ReceiveAmountPolicy, ResolveClaim, ResolveWitness, RgbTransfer, RgbTxid, UpdateRes,
+        WitnessOrd,
     };
     use std::collections::{HashMap, HashSet};
     use std::num::NonZeroU32;
@@ -130,6 +132,7 @@ fn method_signatures() {
             Option<Online>,
             Option<String>,
             Assignment,
+            ReceiveAmountPolicy,
             u64,
             Vec<String>,
             u8,
@@ -282,6 +285,7 @@ fn method_signatures() {
             Option<Online>,
             Option<String>,
             Assignment,
+            ReceiveAmountPolicy,
             u64,
             Vec<String>,
             u8,
@@ -725,6 +729,7 @@ fn error_variants(e: rgb_lib_wasm::Error) {
         rgb_lib_wasm::Error::NoMaxAllocationsPerUtxo => {}
         rgb_lib_wasm::Error::NoMedia => {}
         rgb_lib_wasm::Error::NoMintRights => {}
+        rgb_lib_wasm::Error::NoReceiveAmount => {}
         rgb_lib_wasm::Error::NoRejectListResolver => {}
         rgb_lib_wasm::Error::NoSupportedSchemas => {}
         rgb_lib_wasm::Error::NoValidTransportEndpoint => {}
@@ -872,8 +877,8 @@ fn field_sets() {
     } }
     fields! { wallet::PendingVanillaTx { txid, r#type } }
     fields! { wallet::Transfer {
-        idx, batch_transfer_idx, created_at, updated_at, status, requested_assignment, assignments,
-        kind, txid, recipient_id, receive_utxo, change_utxos, expiration_timestamp,
+        idx, batch_transfer_idx, created_at, updated_at, status, requested_assignment,
+        receive_amount_policy, assignments, kind, txid, recipient_id, receive_utxo, change_utxos, expiration_timestamp,
         transport_endpoints, sender_transport_endpoint, invoice_string, psbt, burn_reason
     } }
     fields! { wallet::TransferTransportEndpoint { endpoint, transport_type, used } }

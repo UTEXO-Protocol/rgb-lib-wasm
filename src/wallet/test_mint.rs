@@ -27,8 +27,8 @@ use crate::wallet::{
 };
 use crate::{
     AssetSchema, Assignment, BitcoinNetwork, Encryption, Error, FileContent, OS_ASSET, OS_MINT,
-    RgbTransfer, TransferKind, TransferStatus, TypeOfTransition, ValidationConfig,
-    script_buf_from_recipient_id, sha256_digest,
+    ReceiveAmountPolicy, RgbTransfer, TransferKind, TransferStatus, TypeOfTransition,
+    ValidationConfig, script_buf_from_recipient_id, sha256_digest,
 };
 use crate::{BridgeLocation, Claim, EvmContract};
 use amplify::ByteArray;
@@ -227,6 +227,7 @@ async fn bfa_mint_reused_invoice() {
             Some(b_online.clone()),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             vec![transport_endpoint(PROXY_URL)],
             1,
@@ -1265,7 +1266,7 @@ fn transfer_status(wallet: &mut Wallet, recipient_id: &str) -> TransferStatus {
 
 #[wasm_bindgen_test]
 async fn bfa_mint_receiver_checks() {
-    let (mut a, a_online) = funded_wallet(wallet_data(vec![AssetSchema::Bfa]), 6).await;
+    let (mut a, a_online) = funded_wallet(wallet_data(vec![AssetSchema::Bfa]), 7).await;
     let (mut b, b_online) = funded_wallet(wallet_data(vec![AssetSchema::Bfa]), 2).await;
     let bridge = new_evm_address();
     deploy_bridge(&bridge).await;
@@ -1274,7 +1275,7 @@ async fn bfa_mint_receiver_checks() {
             s("BFA"),
             s("Bridged"),
             0,
-            5,
+            6,
             CHAIN_ID,
             s(&bridge),
             None,
@@ -1286,33 +1287,39 @@ async fn bfa_mint_receiver_checks() {
         .asset_id;
     let no_evm = b.go_online(go_online_options(false)).await.unwrap();
 
-    // a mint of another amount than the requested one is refused before the lock with a NACK
-    let rcv = mint_rcv(&mut b, &b_online).await;
-    mint_begin(
-        &mut a,
-        &a_online,
-        &asset_id,
-        mint_recipient(&rcv, MINT_AMOUNT / 2),
-    )
-    .await
-    .unwrap();
-    spy_rpc();
-    clear_rpc_hooks();
-    b.refresh(no_evm.clone(), None, vec![], false)
+    // a mint of another amount than the requested one is refused before the lock with a NACK,
+    // even under a policy that accepts more
+    for policy in [ReceiveAmountPolicy::Whatever, ReceiveAmountPolicy::AtLeast] {
+        let requested = Assignment::Fungible(MINT_AMOUNT);
+        let rcv = rcv_with_policy(&mut b, &b_online, false, requested, policy)
+            .await
+            .unwrap();
+        mint_begin(
+            &mut a,
+            &a_online,
+            &asset_id,
+            mint_recipient(&rcv, MINT_AMOUNT + 1),
+        )
         .await
         .unwrap();
-    assert_eq!(
-        transfer_status(&mut b, &rcv.recipient_id),
-        TransferStatus::Failed
-    );
-    assert!(b.get_received_mint(rcv.recipient_id).unwrap().is_empty());
-    assert_eq!(rpc_count("ack.post"), 1);
-    assert_eq!(
-        js_sys::Reflect::get(&rpc_capture("ack.post"), &"ack".into())
-            .unwrap()
-            .as_bool(),
-        Some(false)
-    );
+        spy_rpc();
+        clear_rpc_hooks();
+        b.refresh(no_evm.clone(), None, vec![], false)
+            .await
+            .unwrap();
+        assert_eq!(
+            transfer_status(&mut b, &rcv.recipient_id),
+            TransferStatus::Failed
+        );
+        assert!(b.get_received_mint(rcv.recipient_id).unwrap().is_empty());
+        assert_eq!(rpc_count("ack.post"), 1);
+        assert_eq!(
+            js_sys::Reflect::get(&rpc_capture("ack.post"), &"ack".into())
+                .unwrap()
+                .as_bool(),
+            Some(false)
+        );
+    }
 
     // a mint keeping part of the amount minted is refused before the lock with a NACK
     let rcv = mint_rcv(&mut b, &b_online).await;

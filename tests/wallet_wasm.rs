@@ -11,7 +11,9 @@ use rgb_lib_wasm::wallet::{
     AssetFilter, DatabaseType, IndexerConfig, Invoice, OnlineOptions, SinglesigKeys, TransferScope,
     Wallet, WalletData, restore_backup,
 };
-use rgb_lib_wasm::{AssetSchema, Assignment, BitcoinNetwork, Error, TransferStatus};
+use rgb_lib_wasm::{
+    AssetSchema, Assignment, BitcoinNetwork, Error, ReceiveAmountPolicy, TransferStatus,
+};
 use utils::{
     PROXY_URL, config_data, go_online_options, put_raw_value, raw_value, restore_and_load, run_js,
     transport_endpoint, within,
@@ -167,6 +169,7 @@ async fn test_receive_and_transfers() {
             Some(online.clone()),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             expiration,
             vec![transport_endpoint(PROXY_URL)],
             1,
@@ -207,6 +210,7 @@ async fn test_receive_and_transfers() {
             Some(online.clone()),
             Some("nonexistent_asset_id".into()),
             Assignment::Fungible(100),
+            ReceiveAmountPolicy::Whatever,
             rcv_expiration(),
             vec![transport_endpoint(PROXY_URL)],
             1,
@@ -239,6 +243,7 @@ async fn test_receive_and_transfers() {
             None,
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             rcv_expiration(),
             vec![transport_endpoint(PROXY_URL)],
             1,
@@ -361,6 +366,7 @@ async fn test_errors_and_backup() {
             Some(online),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             rcv_expiration(),
             vec![transport_endpoint(PROXY_URL)],
             1,

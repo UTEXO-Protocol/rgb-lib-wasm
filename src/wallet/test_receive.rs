@@ -13,8 +13,8 @@ use rgb_lib_wasm::wallet::{
     Balance, DatabaseType, Online, ReceiveData, Recipient, SinglesigKeys, Wallet, WalletData,
 };
 use rgb_lib_wasm::{
-    AssetSchema, Assignment, BitcoinNetwork, Error, FileContent, RgbTransfer, RgbTxid,
-    TransferStatus, bitcoin::Amount,
+    AssetSchema, Assignment, BitcoinNetwork, Error, FileContent, ReceiveAmountPolicy, RgbTransfer,
+    RgbTxid, TransferStatus, bitcoin::Amount,
 };
 
 fn test_wallet_data(schemas: Vec<AssetSchema>) -> (WalletData, SinglesigKeys) {
@@ -128,6 +128,28 @@ async fn receive_witness(wallet: &mut Wallet, online: &Online, amount: u64, url:
     .await
     .unwrap()
     .recipient_id
+}
+
+// a policy that checks the amount needs a requested amount, before a UTXO or address is used
+#[wasm_bindgen_test]
+async fn receive_amount_policy_needs_an_amount() {
+    use ReceiveAmountPolicy::*;
+    let (mut wallet, online) = new_wallet().await;
+    let revealed = |w: &Wallet| w.bdk_wallet.spk_index().last_revealed_indices();
+    let before = revealed(&wallet);
+    for (assignment, policy) in [
+        (Assignment::Any, Exact),
+        (Assignment::Any, AtLeast),
+        (Assignment::Fungible(0), Exact),
+    ] {
+        for witness in [false, true] {
+            let res = rcv_with_policy(&mut wallet, &online, witness, assignment.clone(), policy);
+            assert_eq!(res.await.err(), Some(Error::NoReceiveAmount));
+        }
+    }
+    assert_eq!(revealed(&wallet), before);
+    let transfers = wallet.list_transfers(AssetFilter::AnyOrNone, TransferScope::All);
+    assert!(transfers.unwrap().is_empty());
 }
 
 #[wasm_bindgen_test]
@@ -471,7 +493,15 @@ async fn donation_receive_broadcasts_signed_tx() {
     let (mut wallet_a, online_a) = sender().await;
     let asset_id = issue(&wallet_a);
     let (mut wallet_b, online_b) = new_wallet().await;
-    let rid = receive_witness(&mut wallet_b, &online_b, 66, PROXY_URL).await;
+    // a donation is not checked against the receive amount policy, because it is broadcast
+    let data = rcv_with_policy(
+        &mut wallet_b,
+        &online_b,
+        true,
+        Assignment::Fungible(67),
+        ReceiveAmountPolicy::Exact,
+    );
+    let rid = data.await.unwrap().recipient_id;
     let map = HashMap::from([(
         asset_id.clone(),
         vec![recipient(&rid, 66, Some(2000), PROXY_URL)],

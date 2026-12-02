@@ -21,7 +21,9 @@ use rgb_lib_wasm::wallet::{
     AssetFilter, Online, Recipient, SyncKeychain, SyncOptions, SyncStrategy, TransferScope, Wallet,
     WalletData, WitnessData,
 };
-use rgb_lib_wasm::{AssetSchema, Assignment, BitcoinNetwork, Encryption, Error, TransferStatus};
+use rgb_lib_wasm::{
+    AssetSchema, Assignment, BitcoinNetwork, Encryption, Error, ReceiveAmountPolicy, TransferStatus,
+};
 use utils::*;
 
 fn transport_endpoint() -> String {
@@ -716,6 +718,7 @@ async fn test_failed_save_of_an_async_call_is_an_error() {
             Some(online),
             None,
             Assignment::Fungible(100),
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             vec![transport_endpoint()],
             1,
