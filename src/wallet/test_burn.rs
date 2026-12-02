@@ -4,7 +4,8 @@ use super::offline::MOCK_MAX_UTXO_ASSET_ALLOCATIONS;
 use super::test_bfa::utils::*;
 use super::test_bfa::*;
 use super::test_send::{
-    ResetMocks, consignment as saved_consignment, esplora_config, proven, witness_ord, witness_ords,
+    ResetMocks, begin_map, consignment as saved_consignment, esplora_config, invoice, proven,
+    witness_ord, witness_ords,
 };
 use crate::database::memory_db::{ActiveValue, DbAssetActMod};
 use crate::no_wallet::inspection::tests::{conceal_split, tampered_fascia};
@@ -923,6 +924,75 @@ async fn ifa_inflate_reject_list() {
         "{result:?}"
     );
     assert_eq!(witness_ords(&b), ords);
+}
+
+#[wasm_bindgen_test]
+async fn ifa_send_retry_keeps_only_final_artifacts() {
+    let url = format!("{REGTEST_HELPER_URL}/reject-list/test/retry-artifacts");
+    serve_reject_list(&url, "");
+    let (mut a, a_online, first, _) = ifa(6, Some(url.clone())).await;
+    let second = a
+        .issue_asset_ifa(
+            s("IFB"),
+            s("Inflatable B"),
+            0,
+            vec![600, 400],
+            vec![100],
+            Some(url.clone()),
+            false,
+            None,
+            false,
+        )
+        .unwrap()
+        .asset_id;
+    // the send handles `later` last
+    let later = first.clone().max(second.clone());
+    let (mut b, b_online) =
+        funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]), 4).await;
+    let rid1 = invoice(&mut b, &b_online, Assignment::Any, &[PROXY_URL]).await;
+    let rid2 = invoice(&mut b, &b_online, Assignment::Any, &[PROXY_URL]).await;
+    let rejected_outpoint = a
+        .list_unspents(None, false, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|u| {
+            u.rgb_allocations.iter().any(|al| {
+                al.asset_id.as_deref() == Some(later.as_str())
+                    && al.assignment == Assignment::Fungible(400)
+            })
+        })
+        .unwrap()
+        .utxo
+        .outpoint
+        .to_string();
+    let rejected = opouts_holding(&mut a, &later, &Assignment::Fungible(400))
+        .await
+        .concat();
+    assert_eq!(rejected.len(), 1);
+    serve_reject_list(&url, &rejected[0].to_string());
+    let keys_before: BTreeSet<String> = a.transfer_artifacts.keys().cloned().collect();
+
+    let map = HashMap::from([
+        (first, vec![recipient(&rid1, 50, None, PROXY_URL)]),
+        (second, vec![recipient(&rid2, 50, None, PROXY_URL)]),
+    ]);
+    let psbt = begin_map(&mut a, &a_online, map, false).await.unwrap();
+    let final_txid = Psbt::from_str(&psbt)
+        .unwrap()
+        .unsigned_tx
+        .compute_txid()
+        .to_string();
+    let mut expected = keys_before;
+    expected.insert(final_txid.clone());
+    let keys: BTreeSet<String> = a.transfer_artifacts.keys().cloned().collect();
+    assert_eq!(keys, expected);
+    // the retry spends no rejected allocation of `later`
+    let info = &a.transfer_artifacts[&final_txid].asset_infos[&later];
+    let info = serde_json::to_value(info).unwrap();
+    let spent = info["assignments_spent"].as_object().unwrap();
+    assert!(!spent.is_empty());
+    assert!(!spent.contains_key(&rejected_outpoint));
 }
 
 #[wasm_bindgen_test]
