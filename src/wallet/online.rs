@@ -11834,9 +11834,10 @@ mod separate_signer_tests {
     }
 
     fn assert_signed(signer: &Wallet, psbt: &Psbt) {
-        let signed = signer.sign_psbt(psbt.to_string(), None).unwrap();
-        let signed = Psbt::from_str(&signed).unwrap();
+        let signed_str = signer.sign_psbt(psbt.to_string(), None).unwrap();
+        let signed = Psbt::from_str(&signed_str).unwrap();
         assert!(signed.inputs[0].final_script_witness.is_some());
+        assert!(signer.finalize_psbt(signed_str, None).is_ok());
     }
 
     #[test]
@@ -11921,9 +11922,10 @@ mod separate_signer_tests {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod send_end_tests {
+pub(crate) mod send_end_tests {
     use super::*;
     use crate::no_wallet::recipient_id_from_script_buf;
+    use crate::wallet::offline::export_contract_tests::asset_colorings;
     use crate::wallet::offline::test_wallet::{
         add_fake_txos, assert_no_partial_change, make_test_wallet, pending_mint_locks, state,
         state_but_bdk,
@@ -12069,7 +12071,7 @@ mod send_end_tests {
         }
     }
 
-    fn seed_batch(
+    pub(crate) fn seed_batch(
         wallet: &Wallet,
         txid: &str,
         status: TransferStatus,
@@ -12127,6 +12129,43 @@ mod send_end_tests {
             unsigned_psbt: None,
         };
         assert_eq!(wallet.tx_inputs_spent_elsewhere(&batch), Ok(false));
+    }
+
+    // A pending send that spends the given assignments.
+    pub(crate) fn pending_send_on(w: &Wallet, inputs: &[(i32, Assignment)]) -> i32 {
+        let batch = seed_batch(w, "p", TransferStatus::WaitingCounterparty, false, None);
+        let asset_transfer_idx = batch_transfer_row(w, batch).asset_transfer_idx;
+        for (txo_idx, assignment) in inputs {
+            w.database
+                .set_coloring(DbColoringActMod {
+                    txo_idx: ActiveValue::Set(*txo_idx),
+                    asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
+                    r#type: ActiveValue::Set(ColoringType::Input),
+                    assignment: ActiveValue::Set(assignment.clone()),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        batch
+    }
+
+    // The send is in the chain and its inputs are spent.
+    pub(crate) fn confirm(w: &Wallet, batch: i32, txos: &[i32]) {
+        let mut bt = DbBatchTransferActMod {
+            idx: ActiveValue::Set(batch),
+            status: ActiveValue::Set(TransferStatus::WaitingConfirmations),
+            ..Default::default()
+        };
+        w.database.update_batch_transfer(&mut bt).unwrap();
+        for txo in txos {
+            w.database
+                .update_txo(DbTxoActMod {
+                    idx: ActiveValue::Set(*txo),
+                    spent: ActiveValue::Set(true),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
     }
 
     // An outgoing batch of one proxy recipient (`recipient_pubkey()`), registered on the sender
@@ -12392,7 +12431,7 @@ mod send_end_tests {
         artifacts(BTreeMap::from([(s!("asset"), inflate)]))
     }
 
-    fn seed_txo(wallet: &Wallet, txid: &str, vout: u32) -> i32 {
+    pub(crate) fn seed_txo(wallet: &Wallet, txid: &str, vout: u32) -> i32 {
         wallet
             .database
             .set_txo(DbTxoActMod {
@@ -13664,6 +13703,24 @@ mod send_end_tests {
     }
 
     #[test]
+    fn create_utxos_casting() {
+        let (mut wallet, online) = setup();
+        fund_vanilla(&mut wallet, 100_000_000);
+        let psbt = block_on(wallet.create_utxos_begin(
+            online,
+            true,
+            false,
+            None,
+            Some(390_625),
+            1,
+            true,
+            true,
+        ))
+        .unwrap();
+        assert_eq!(colored_outputs(&wallet, &psbt), [390_625; 5]);
+    }
+
+    #[test]
     fn create_utxos_exact_no_inputs() {
         let (mut wallet, online) = setup();
         let mut n0 = vec![];
@@ -14654,25 +14711,28 @@ mod send_end_tests {
         .unwrap();
         // the Initiated send reserves its input
         let free_idx = seed_txo(&wallet, "f", 0);
-        let db_data = wallet.database.get_db_data(false).unwrap();
-        let unspents = wallet
-            .database
-            .get_rgb_allocations(
-                wallet.database.get_unspent_txos(db_data.txos).unwrap(),
-                Some(db_data.colorings),
-                Some(db_data.batch_transfers),
-                Some(db_data.asset_transfers),
-                Some(db_data.transfers),
-            )
-            .unwrap();
-        let idxs = |u: Vec<LocalUnspent>| u.iter().map(|u| u.utxo.idx).collect::<Vec<_>>();
-        let inputs = idxs(wallet.get_input_unspents(&unspents).unwrap());
-        let available = idxs(
-            wallet
-                .get_available_allocations(unspents, &[], None)
-                .unwrap(),
-        );
-        for found in [inputs, available] {
+        // the input and change candidates of a new send
+        let candidates = |wallet: &Wallet, max_allocations| {
+            let unspents = wallet
+                .database
+                .get_rgb_allocations(
+                    wallet.database.get_unspent_txos(vec![]).unwrap(),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            let idxs = |u: Vec<LocalUnspent>| u.iter().map(|u| u.utxo.idx).collect::<Vec<_>>();
+            let inputs = idxs(wallet.get_input_unspents(&unspents).unwrap());
+            let available = idxs(
+                wallet
+                    .get_available_allocations(unspents, &[], max_allocations)
+                    .unwrap(),
+            );
+            [inputs, available]
+        };
+        for found in candidates(&wallet, None) {
             assert!(found.contains(&free_idx));
             assert!(!found.contains(&input_idx));
         }
@@ -14702,6 +14762,34 @@ mod send_end_tests {
             2
         );
         assert_eq!(ttes_used(&wallet, outgoing), vec![true]);
+        // a pending send keeps its input out of a new send
+        for found in candidates(&wallet, Some(u32::MAX)) {
+            assert!(!found.contains(&input_idx));
+        }
+        wallet
+            .database
+            .del_reserved_txos_for_batch_transfer(outgoing)
+            .unwrap();
+        wallet
+            .database
+            .update_txo(DbTxoActMod {
+                idx: ActiveValue::Set(input_idx),
+                spent: ActiveValue::Set(true),
+                ..Default::default()
+            })
+            .unwrap();
+        wallet
+            .database
+            .update_batch_transfer(&mut DbBatchTransferActMod {
+                idx: ActiveValue::Set(outgoing),
+                status: ActiveValue::Set(TransferStatus::WaitingConfirmations),
+                ..Default::default()
+            })
+            .unwrap();
+        for found in candidates(&wallet, Some(u32::MAX)) {
+            assert!(found.contains(&free_idx));
+            assert!(!found.contains(&input_idx));
+        }
     }
 
     #[test]
@@ -15307,6 +15395,20 @@ mod send_end_tests {
             Err(Error::InsufficientAssignments { available, .. })
                 if available.fungible == u64::MAX - 1
         ));
+        let unspents = vec![
+            unspent_with(0, &[("a", 66, TransferStatus::Settled)]),
+            unspent_with(1, &[("a", u64::MAX, TransferStatus::Settled)]),
+        ];
+        let spend = wallet
+            ._select_rgb_inputs(
+                s!("a"),
+                &fungible(u64::MAX - 1),
+                unspents,
+                &mut SelectedInputs::default(),
+                MAX_UTXO_ASSET_ALLOCATIONS,
+            )
+            .unwrap();
+        assert_eq!(vouts(&spend), HashSet::from([1]));
     }
 
     #[test]
@@ -16981,11 +17083,12 @@ mod send_end_tests {
                 Some(expiration - i64::from(INVOICE_EXPIRATION_MARGIN_SECS) + 100),
             ),
             (expiration + 1, None),
+            (i64::MAX - 100, None),
         ] {
             let (mut wallet, online) = setup_at(&fake_esplora(esplora_route(None)));
             let mut server = mockito::Server::new();
             let _info = rpc_mock(&mut server, "server.info", INFO_BODY);
-            let _ack = rpc_mock(
+            let ack = rpc_mock(
                 &mut server,
                 "ack.post",
                 &format!(
@@ -17025,6 +17128,26 @@ mod send_end_tests {
                 .unwrap()
                 .broadcast_deadline;
             assert_eq!(saved, expected, "expires_at {expires_at}");
+            if expected.is_some() {
+                continue;
+            }
+
+            // a hostile sender proxy cannot keep the receive waiting
+            let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+            assert_eq!(res[&idx].failure, None);
+            assert_eq!(res[&idx].updated_status, None);
+            let res = block_on(wallet.fail_transfers(online, Some(idx), false, true));
+            assert_eq!(res, Err(Error::CannotFailBatchTransfer));
+            assert_eq!(status(&wallet, idx), TransferStatus::WaitingBroadcast);
+            ack.remove();
+            let _expired = rpc_mock(
+                &mut server,
+                "ack.post",
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-105,"message":"expired"}}"#,
+            );
+            let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+            assert_eq!(res[&idx].updated_status, Some(TransferStatus::Failed));
+            assert_eq!(res[&idx].failure, None);
         }
     }
 
@@ -17530,6 +17653,197 @@ mod send_end_tests {
         assert_eq!(status(&wallet, all), TransferStatus::Failed);
     }
 
+    // an issuance does not use the inputs of a pending send
+    #[test]
+    fn no_issue_on_pending_send() {
+        let nia_ifa_wallet = || {
+            let tw = make_test_wallet();
+            let mut wd = tw.get_wallet_data();
+            wd.supported_schemas = vec![AssetSchema::Nia, AssetSchema::Ifa];
+            Wallet::build(wd, tw.get_keys()).unwrap()
+        };
+        let txos_of = |w: &Wallet, asset_id: &str| -> HashSet<i32> {
+            asset_colorings(w, asset_id)
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect()
+        };
+        let txid = "11".repeat(32);
+        let issue_nia =
+            |w: &Wallet, amount| w.issue_asset_nia(s!("NIA"), s!("Nia"), 0, vec![amount]);
+        let issue_ifa = |w: &Wallet, amount, inflation: Vec<u64>| {
+            w.issue_asset_ifa(
+                s!("IFA"),
+                s!("Ifa"),
+                0,
+                vec![amount],
+                inflation,
+                None,
+                false,
+                None,
+                false,
+            )
+        };
+
+        // NIA
+        let w = nia_ifa_wallet();
+        let vout0 = seed_txo(&w, &txid, 0);
+        let asset_1 = issue_nia(&w, 1000).unwrap().asset_id;
+        assert_eq!(txos_of(&w, &asset_1), HashSet::from([vout0]));
+        let batch = pending_send_on(&w, &[(vout0, Assignment::Fungible(1000))]);
+        assert!(matches!(
+            issue_nia(&w, 2000),
+            Err(Error::InsufficientAllocationSlots)
+        ));
+        let vout1 = seed_txo(&w, &txid, 1);
+        let asset_2 = issue_nia(&w, 2000).unwrap().asset_id;
+        assert_eq!(txos_of(&w, &asset_2), HashSet::from([vout1]));
+        confirm(&w, batch, &[vout0]);
+        let asset_3 = issue_nia(&w, 3000).unwrap().asset_id;
+        assert!(!txos_of(&w, &asset_3).contains(&vout0));
+
+        // IFA, with the fungible and the inflation inputs pending
+        let w = nia_ifa_wallet();
+        seed_txo(&w, &txid, 0);
+        seed_txo(&w, &txid, 1);
+        let asset_1 = issue_ifa(&w, 1000, vec![500]).unwrap().asset_id;
+        let inputs = asset_colorings(&w, &asset_1);
+        assert_eq!(txos_of(&w, &asset_1).len(), 2);
+        let mut assignments: Vec<Assignment> = inputs.iter().map(|(_, a)| a.clone()).collect();
+        assignments.sort_by_key(|a| a.main_amount());
+        assert_eq!(
+            assignments,
+            vec![Assignment::InflationRight(500), Assignment::Fungible(1000)]
+        );
+        let batch = pending_send_on(&w, &inputs);
+        assert!(matches!(
+            issue_ifa(&w, 2000, vec![]),
+            Err(Error::InsufficientAllocationSlots)
+        ));
+        let vout2 = seed_txo(&w, &txid, 2);
+        let asset_2 = issue_ifa(&w, 2000, vec![]).unwrap().asset_id;
+        assert_eq!(txos_of(&w, &asset_2), HashSet::from([vout2]));
+        let input_txos: Vec<i32> = inputs.iter().map(|(t, _)| *t).collect();
+        confirm(&w, batch, &input_txos);
+        let asset_3 = issue_ifa(&w, 3000, vec![]).unwrap().asset_id;
+        assert_eq!(txos_of(&w, &asset_3), HashSet::from([vout2]));
+    }
+
+    // An outgoing batch of two proxy recipients: `transfer` and `second`.
+    fn seed_two_recipients(
+        wallet: &Wallet,
+        txid: &str,
+        status: TransferStatus,
+        expiration: Option<i64>,
+        sender_proxy: &str,
+    ) -> i32 {
+        let idx = seed_outgoing(wallet, txid, status, expiration, None, sender_proxy, None);
+        let first = batch_transfer_row(wallet, idx);
+        let second = wallet
+            .database
+            .set_transfer(DbTransferActMod {
+                asset_transfer_idx: ActiveValue::Set(first.asset_transfer_idx),
+                incoming: ActiveValue::Set(false),
+                recipient_id: ActiveValue::Set(Some(s!("second"))),
+                proxy_transfer_id: ActiveValue::Set(Some(s!("second"))),
+                consignment_hash: ActiveValue::Set(Some("00".repeat(32))),
+                recipient_pubkey: ActiveValue::Set(Some(recipient_pubkey())),
+                ..Default::default()
+            })
+            .unwrap();
+        wallet
+            .save_sender_transport_endpoint(second, sender_proxy)
+            .unwrap();
+        idx
+    }
+
+    // a batch that waits for some ACKs can be failed
+    #[test]
+    fn fail_transfers_fails_partially_acked_batch() {
+        let expiration = Some(now().unix_timestamp() + 1000);
+        for (txid, ack_body, expected) in [
+            ("11".repeat(32), ACK_GET_EMPTY.to_string(), vec![None, None]),
+            (
+                "22".repeat(32),
+                ack_get_body(RECIPIENT_SEED, true),
+                vec![Some(true), None],
+            ),
+        ] {
+            let (mut wallet, online) = setup_at(&fake_esplora(esplora_route(None)));
+            let mut server = mockito::Server::new();
+            let _ack = rpc_mock(&mut server, "ack.get", &ack_body);
+            let _clean = rpc_mock(&mut server, "ack.clean", TRUE_BODY);
+            let idx = seed_two_recipients(
+                &wallet,
+                &txid,
+                TransferStatus::WaitingCounterparty,
+                expiration,
+                &server.url(),
+            );
+
+            let res = block_on(wallet.fail_transfers(online, Some(idx), false, true));
+
+            assert_eq!(res, Ok(true));
+            assert_eq!(status(&wallet, idx), TransferStatus::Failed);
+            let acks: Vec<Option<bool>> = wallet
+                .database
+                .iter_transfers()
+                .unwrap()
+                .into_iter()
+                .map(|t| t.ack)
+                .collect();
+            assert_eq!(acks, expected);
+        }
+    }
+
+    // a batch whose TX waits for confirmations cannot be failed
+    #[test]
+    fn fail_transfers_refuses_confirming_batch() {
+        let (mut wallet, online) = setup_at(&fake_esplora(esplora_route(None)));
+        let server = mockito::Server::new();
+        let idx = seed_two_recipients(
+            &wallet,
+            &"11".repeat(32),
+            TransferStatus::WaitingConfirmations,
+            Some(now().unix_timestamp() + 1000),
+            &server.url(),
+        );
+
+        let res = block_on(wallet.fail_transfers(online, Some(idx), false, true));
+
+        assert_eq!(res, Err(Error::CannotFailBatchTransfer));
+        assert_eq!(status(&wallet, idx), TransferStatus::WaitingConfirmations);
+    }
+
+    // deleting a failed batch deletes all its transfers
+    #[test]
+    fn delete_transfers_deletes_whole_batch() {
+        let (wallet, _) = setup();
+        seed_batch(
+            &wallet,
+            &"11".repeat(32),
+            TransferStatus::Settled,
+            true,
+            None,
+        );
+        let kept = wallet.database.get_db_data(false).unwrap();
+        let idx = seed_two_recipients(
+            &wallet,
+            &"22".repeat(32),
+            TransferStatus::Failed,
+            None,
+            "http://127.0.0.1:1",
+        );
+        assert_eq!(wallet.database.iter_batch_transfers().unwrap().len(), 2);
+
+        assert_eq!(wallet.delete_transfers(Some(idx), false), Ok(true));
+
+        let after = wallet.database.get_db_data(false).unwrap();
+        assert_eq!(after.batch_transfers, kept.batch_transfers);
+        assert_eq!(after.asset_transfers, kept.asset_transfers);
+        assert_eq!(after.transfers, kept.transfers);
+    }
+
     #[test]
     fn fail_transfers_expired_receive_with_failing_ack() {
         for all in [false, true] {
@@ -17570,8 +17884,18 @@ mod send_end_tests {
     // the ACKs stored by the refresh tell that the TX was released
     #[test]
     fn fail_transfers_keeps_acks_of_a_failed_broadcast() {
-        for rejection in ["", "min relay fee not met"] {
-            let (psbt, txid) = dummy_psbt();
+        let (psbt, txid) = dummy_psbt();
+        for (rejection, expected) in [
+            ("", None),
+            (
+                "min relay fee not met",
+                Some(Error::MinFeeNotMet { txid: txid.clone() }),
+            ),
+            (
+                "Fee exceeds maximum configured by user (maxfeerate)",
+                Some(Error::MaxFeeExceeded { txid: txid.clone() }),
+            ),
+        ] {
             let route = esplora_route(None);
             let url = fake_esplora(move |path| {
                 if path.ends_with("/tx") {
@@ -17593,18 +17917,33 @@ mod send_end_tests {
                 None,
             );
             wallet.transfer_artifacts.insert(
-                txid,
+                txid.clone(),
                 TransferArtifacts {
                     signed_tx: Some(raw_tx(&psbt)),
                     ..artifacts(BTreeMap::new())
                 },
             );
 
-            let res = block_on(wallet.fail_transfers(online, None, false, true));
+            let res = block_on(wallet.fail_transfers(online.clone(), None, false, true));
 
             assert_eq!(res, Ok(false));
             assert_eq!(status(&wallet, idx), TransferStatus::WaitingCounterparty);
             assert_eq!(batch_transfer_row(&wallet, idx).ack, Some(true));
+            let Some(expected) = expected else {
+                continue;
+            };
+            let res = block_on(wallet.fail_transfers(online.clone(), Some(idx), false, true));
+            assert_eq!(res, Err(Error::CannotFailBatchTransfer));
+
+            // the refresh reports the fee error and keeps the status
+            let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+            assert_eq!(
+                res[&idx],
+                RefreshedTransfer {
+                    updated_status: None,
+                    failure: Some(expected),
+                }
+            );
         }
     }
 
@@ -20071,6 +20410,12 @@ mod bfa_tests {
         let unknown = s!("rgb:unknown");
         let (mut wallet, _) = order_wallet(&[]);
         let wrong = Online { id: 2 };
+        let addr = wallet.get_address().unwrap();
+        let bad = s!("bad");
+        let sync = SyncOptions {
+            keychain: SyncKeychain::Colored,
+            strategy: SyncStrategy::FastSync,
+        };
         let errors = [
             block_on(wallet.blind_receive(
                 Some(wrong.clone()),
@@ -20114,7 +20459,7 @@ mod bfa_tests {
             block_on(wallet.refresh(wrong.clone(), Some(unknown.clone()), vec![], true))
                 .unwrap_err(),
             block_on(wallet.mint_begin(
-                wrong,
+                wrong.clone(),
                 unknown.clone(),
                 recipient(Assignment::Fungible(0), &[endpoint]),
                 1000,
@@ -20123,6 +20468,45 @@ mod bfa_tests {
                 endpoint.to_string(),
             ))
             .unwrap_err(),
+            block_on(wallet.burn(wrong.clone(), unknown.clone(), 1, None, 1, 1)).unwrap_err(),
+            block_on(wallet.burn_begin(wrong.clone(), unknown.clone(), 1, None, 1, 1, false))
+                .unwrap_err(),
+            block_on(wallet.burn_end(wrong.clone(), bad.clone())).unwrap_err(),
+            block_on(wallet.link(wrong.clone(), unknown.clone(), unknown.clone(), 1, 1, false))
+                .unwrap_err(),
+            block_on(wallet.link_begin(
+                wrong.clone(),
+                unknown.clone(),
+                unknown.clone(),
+                1,
+                1,
+                false,
+                false,
+            ))
+            .unwrap_err(),
+            block_on(wallet.link_end(wrong.clone(), bad.clone())).unwrap_err(),
+            block_on(wallet.drain_to_begin(wrong.clone(), addr.clone(), 1, false)).unwrap_err(),
+            block_on(wallet.drain_to_end(wrong.clone(), bad.clone())).unwrap_err(),
+            block_on(wallet.create_utxos_begin(
+                wrong.clone(),
+                true,
+                false,
+                None,
+                None,
+                1,
+                true,
+                false,
+            ))
+            .unwrap_err(),
+            block_on(wallet.create_utxos_end(wrong.clone(), bad.clone())).unwrap_err(),
+            block_on(wallet.send_btc_begin(wrong.clone(), addr, 1000, 1, true, false)).unwrap_err(),
+            block_on(wallet.send_btc_end(wrong.clone(), bad.clone())).unwrap_err(),
+            block_on(wallet.mint_end(wrong.clone(), bad)).unwrap_err(),
+            block_on(wallet.sync(wrong.clone(), sync)).unwrap_err(),
+            block_on(wallet.fail_transfers(wrong.clone(), None, false, true)).unwrap_err(),
+            block_on(wallet.get_btc_balance(Some(wrong.clone()), false)).unwrap_err(),
+            block_on(wallet.list_transactions(Some(wrong.clone()), false)).unwrap_err(),
+            block_on(wallet.list_unspents(Some(wrong), false, false)).unwrap_err(),
         ];
         for err in errors {
             assert_eq!(err, Error::CannotChangeOnline);
@@ -20389,6 +20773,22 @@ mod save_new_asset_tests {
         assert!(matches!(save(&wallet, "zz"), Err(Error::InvalidTxid)));
         assert!(wallet.rgb_contract_ids().unwrap().is_empty());
     }
+
+    #[test]
+    fn rust_only_calls_check_online_and_txid() {
+        let mut wallet = make_test_wallet();
+        let online = Online { id: 1 };
+        let txid = "00".repeat(32);
+        let res = block_on(wallet.get_tx_height(online.clone(), txid));
+        assert!(matches!(res, Err(Error::Offline)));
+        let res = block_on(wallet.update_witnesses(online.clone(), 0, vec![]));
+        assert!(matches!(res, Err(Error::Offline)));
+        let res = block_on(wallet.send_end_db_update_only(online.clone(), s!("")));
+        assert!(matches!(res, Err(Error::Offline)));
+        wallet.online_data = Some(OnlineData::for_test("http://127.0.0.1:1"));
+        let res = block_on(wallet.get_tx_height(online, s!("invalidTxid")));
+        assert!(matches!(res, Err(Error::InvalidTxid)));
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -20619,6 +21019,43 @@ mod recipient_checks_tests {
             matches!(result, Err(Error::InvalidRecipientNetwork)),
             "{result:?}"
         );
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod fee_estimation_tests {
+    use super::*;
+    use crate::block_on;
+
+    fn estimate(status: usize, body: &str, blocks: u16) -> Result<f64, Error> {
+        let mut server = mockito::Server::new();
+        let _m = server
+            .mock("GET", "/fee-estimates")
+            .with_status(status)
+            .with_body(body)
+            .create();
+        let indexer = crate::utils::esplora_indexer(&server.url()).unwrap();
+        block_on(indexer.fee_estimation(blocks))
+    }
+
+    #[test]
+    fn fee_estimation_cases() {
+        let close = |res: Result<f64, Error>, expected: f64| {
+            assert!((res.unwrap() - expected).abs() < 1e-9);
+        };
+        let no_keys = Error::Internal {
+            details: s!("esplora map doesn't contain the expected keys"),
+        };
+        assert_eq!(estimate(200, "{}", 6), Err(Error::CannotEstimateFees));
+        close(estimate(200, r#"{"6":7.5}"#, 6), 7.5);
+        close(estimate(200, r#"{"1":10,"10":2}"#, 6), 50.0 / 9.0);
+        close(estimate(200, r#"{"1":10,"10":2}"#, 2), 82.0 / 9.0);
+        close(estimate(200, r#"{"1":10,"10":2}"#, 9), 26.0 / 9.0);
+        close(estimate(200, r#"{"1":2,"10":10}"#, 6), 58.0 / 9.0);
+        assert_eq!(estimate(200, r#"{"1":10,"3":5}"#, 6), Err(no_keys.clone()));
+        assert_eq!(estimate(200, r#"{"3":5,"10":2}"#, 1), Err(no_keys));
+        let err = estimate(500, "", 6).unwrap_err();
+        assert!(matches!(err, Error::Indexer { .. }), "{err:?}");
     }
 }
 

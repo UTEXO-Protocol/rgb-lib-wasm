@@ -2888,6 +2888,105 @@ mod tests {
     }
 
     #[test]
+    fn test_get_asset_balance_transfer_lifecycle() {
+        let balance = |db: &InMemoryDb, id: &str| {
+            let b = db
+                .get_asset_balance(id.to_string(), None, None, None, None, None)
+                .unwrap();
+            (b.settled, b.future, b.spendable)
+        };
+        // Both assets are issued on TXO1, TXO2 and TXO3. A send spends TXO1 and puts the
+        // change on TXO4.
+        let sender = |status: TransferStatus, spent: bool| {
+            let db = make_db();
+            let txos: Vec<i32> = (0..4)
+                .map(|vout| {
+                    db.set_txo(DbTxoActMod {
+                        spent: ActiveValue::Set(vout == 0 && spent),
+                        ..make_txo_mod("tx1", vout, "1000")
+                    })
+                    .unwrap()
+                })
+                .collect();
+            let issue = db
+                .set_batch_transfer(make_batch_transfer_mod(TransferStatus::Settled))
+                .unwrap();
+            let send = db
+                .set_batch_transfer(make_batch_transfer_mod(status))
+                .unwrap();
+            for (id, change) in [("a1", 934), ("b1", 1000)] {
+                let at = db
+                    .set_asset_transfer(make_asset_transfer_mod(issue, Some(id)))
+                    .unwrap();
+                db.set_transfer(make_transfer_mod(at, true)).unwrap();
+                for txo in &txos[..3] {
+                    db.set_coloring(make_coloring_mod(*txo, at, ColoringType::Issue, 1000))
+                        .unwrap();
+                }
+                let at = db
+                    .set_asset_transfer(make_asset_transfer_mod(send, Some(id)))
+                    .unwrap();
+                db.set_transfer(make_transfer_mod(at, false)).unwrap();
+                db.set_coloring(make_coloring_mod(txos[0], at, ColoringType::Input, 1000))
+                    .unwrap();
+                db.set_coloring(make_coloring_mod(txos[3], at, ColoringType::Change, change))
+                    .unwrap();
+            }
+            db
+        };
+        let cases = [
+            (
+                TransferStatus::WaitingCounterparty,
+                false,
+                (3000, 2934, 2000),
+                (3000, 3000, 2000),
+            ),
+            (
+                TransferStatus::WaitingConfirmations,
+                true,
+                (3000, 2934, 2000),
+                (3000, 3000, 2000),
+            ),
+            (
+                TransferStatus::Settled,
+                true,
+                (2934, 2934, 2934),
+                (3000, 3000, 3000),
+            ),
+            (
+                TransferStatus::Failed,
+                false,
+                (3000, 3000, 3000),
+                (3000, 3000, 3000),
+            ),
+        ];
+        for (status, spent, a, b) in cases {
+            let db = sender(status, spent);
+            assert_eq!(balance(&db, "a1"), a, "{status:?}");
+            assert_eq!(balance(&db, "b1"), b, "{status:?}");
+        }
+
+        // a pending blind receive makes the settled allocation of its UTXO unspendable
+        let db = set_balance_allocations(TransferStatus::Settled, ColoringType::Issue, 500);
+        assert_eq!(balance(&db, "a1"), (1000, 1000, 1000));
+        let txo = db.iter_txos().unwrap()[0].clone();
+        let bt = db
+            .set_batch_transfer(make_batch_transfer_mod(TransferStatus::WaitingCounterparty))
+            .unwrap();
+        let at = db
+            .set_asset_transfer(make_asset_transfer_mod(bt, None))
+            .unwrap();
+        db.set_transfer(DbTransferActMod {
+            recipient_type: ActiveValue::Set(Some(RecipientTypeFull::Blind {
+                unblinded_utxo: txo.outpoint(),
+            })),
+            ..make_transfer_mod(at, true)
+        })
+        .unwrap();
+        assert_eq!(balance(&db, "a1"), (1000, 1000, 500));
+    }
+
+    #[test]
     fn test_get_asset_balance_empty() {
         let db = make_db();
         let balance = db

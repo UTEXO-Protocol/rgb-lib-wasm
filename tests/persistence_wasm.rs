@@ -334,6 +334,96 @@ async fn test_persistence_across_reload() {
             .any(|a| a.asset_id == asset_id),
         "Issued asset should survive reload after backup restore"
     );
+
+    // the restored wallet sends, and settles the send, then issues
+    let online_r = reloaded.go_online(go_online_options(true)).await.unwrap();
+    mine_blocks(1).await;
+    wait_for_esplora_sync().await;
+    full_sync(&mut reloaded, &online_r).await;
+    reloaded
+        .refresh(online_r.clone(), None, vec![], false)
+        .await
+        .unwrap();
+    let before = reloaded.get_asset_balance(asset_id.clone()).unwrap();
+    let recv_b = witness_rcv(
+        &mut wallet_b,
+        &online_b,
+        None,
+        Assignment::Fungible(50),
+        default_rcv_expiration(),
+        vec![transport.clone()],
+    )
+    .await
+    .unwrap();
+    let recipient = Recipient {
+        recipient_id: recv_b.recipient_id.clone(),
+        witness_data: Some(WitnessData {
+            amount_sat: 2000,
+            blinding: None,
+        }),
+        assignment: Assignment::Fungible(50),
+        transport_endpoints: vec![transport.clone()],
+        public_key: Some(recv_b.public_key.clone()),
+        encryption: Encryption::Required,
+        expiration_timestamp: Some(recv_b.expiration_timestamp),
+    };
+    let unsigned = reloaded
+        .send_begin(
+            online_r.clone(),
+            HashMap::from([(asset_id.clone(), vec![recipient])]),
+            false,
+            1,
+            1,
+            default_send_expiration(),
+            Some(transport.clone()),
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .psbt;
+    let signed = reloaded.sign_psbt(unsigned, None).unwrap();
+    let txid = reloaded
+        .send_end(online_r.clone(), signed)
+        .await
+        .unwrap()
+        .txid;
+    for _ in 0..3 {
+        wallet_b
+            .refresh(online_b.clone(), None, vec![], false)
+            .await
+            .unwrap();
+        reloaded
+            .refresh(online_r.clone(), None, vec![], false)
+            .await
+            .unwrap();
+        mine_blocks(1).await;
+        wait_for_esplora_sync().await;
+        full_sync(&mut wallet_b, &online_b).await;
+        full_sync(&mut reloaded, &online_r).await;
+    }
+    refresh(&mut wallet_b, &online_b).await;
+    reloaded
+        .refresh(online_r.clone(), None, vec![], false)
+        .await
+        .unwrap();
+    let sent = reloaded
+        .list_transfers(AssetFilter::Id(asset_id.clone()), TransferScope::All)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.txid.as_deref() == Some(txid.as_str()))
+        .unwrap();
+    assert_eq!(sent.status, TransferStatus::Settled);
+    let received = transfer_of(&wallet_b, &recv_b.recipient_id);
+    assert_eq!(received.status, TransferStatus::Settled);
+    assert_eq!(received.assignments, vec![Assignment::Fungible(50)]);
+    assert_eq!(
+        reloaded.get_asset_balance(asset_id).unwrap().settled,
+        before.settled - 50
+    );
+    reloaded
+        .issue_asset_nia("PRS2".to_string(), "Persist 2".to_string(), 0, vec![10])
+        .unwrap();
 }
 
 /// Test: an Initiated send survives a browser reload and completes with its operation key.

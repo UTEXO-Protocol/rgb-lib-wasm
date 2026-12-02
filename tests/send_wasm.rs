@@ -620,15 +620,15 @@ async fn send_extra_allocations_no_dry_run_donation() {
     send_extra_allocations_no_dry_run_impl(true).await;
 }
 
-#[wasm_bindgen_test]
-async fn blinded_change_send_begin_only() {
+// With `end_first`, the first send is ended before it is failed.
+async fn blinded_change_impl(end_first: bool) {
     let (mut w1, o1) = new_wallet().await;
     fund_and_sync(&mut w1, &o1, "1.0").await;
     create_utxos(&mut w1, &o1, true, Some(2), Some(487)).await;
     let asset_id = issue(&w1, "TST", 1000);
     let (mut w2, o2) = sender().await;
 
-    // send 1: begin only, to a failed invoice, then fail the send
+    // send 1: to a failed invoice, then fail the send
     let rd = blind_rcv(
         &mut w2,
         &o2,
@@ -648,25 +648,29 @@ async fn blinded_change_send_begin_only() {
         asset_id.clone(),
         vec![recipient(&rd.recipient_id, 66, None, PROXY_URL)],
     )]);
-    let (res, _, _) = begin(&mut w1, &o1, map, false, false).await;
-    // the Initiated send reserves the only asset UTXO
-    let rid = blind(&mut w2, &o2, 66, PROXY_URL).await;
-    let map = HashMap::from([(asset_id.clone(), vec![recipient(&rid, 66, None, PROXY_URL)])]);
-    assert!(
-        w1.send_begin(
-            o1.clone(),
-            map,
-            false,
-            1,
-            1,
-            default_send_expiration(),
-            Some(transport_endpoint(PROXY_URL)),
-            None,
-            false,
-        )
-        .await
-        .is_err()
-    );
+    let (res, signed, _) = begin(&mut w1, &o1, map, false, false).await;
+    if end_first {
+        end(&mut w1, &o1, &signed).await.unwrap();
+    } else {
+        // the Initiated send reserves the only asset UTXO
+        let rid = blind(&mut w2, &o2, 66, PROXY_URL).await;
+        let map = HashMap::from([(asset_id.clone(), vec![recipient(&rid, 66, None, PROXY_URL)])]);
+        assert!(
+            w1.send_begin(
+                o1.clone(),
+                map,
+                false,
+                1,
+                1,
+                default_send_expiration(),
+                Some(transport_endpoint(PROXY_URL)),
+                None,
+                false,
+            )
+            .await
+            .is_err()
+        );
+    }
     assert!(
         w1.fail_transfers(o1.clone(), res.batch_transfer_idx, false, false)
             .await
@@ -687,8 +691,27 @@ async fn blinded_change_send_begin_only() {
         settle(&mut w2, &o2, &[rid.clone()]).await;
         settle(&mut w1, &o1, &[rid]).await;
     }
-    assert_eq!(balance(&w2, &asset_id), 132);
-    assert_eq!(balance(&w1, &asset_id), 868);
+    // send 4 goes back
+    let rid = blind(&mut w1, &o1, 66, PROXY_URL).await;
+    let map = HashMap::from([(asset_id.clone(), vec![recipient(&rid, 66, None, PROXY_URL)])]);
+    let (_, signed, _) = begin(&mut w2, &o2, map, false, false).await;
+    end(&mut w2, &o2, &signed).await.unwrap();
+    refresh(&mut w1, &o1).await;
+    refresh(&mut w2, &o2).await;
+    settle(&mut w1, &o1, &[rid.clone()]).await;
+    settle(&mut w2, &o2, &[rid]).await;
+    assert_eq!(balance(&w2, &asset_id), 66);
+    assert_eq!(balance(&w1, &asset_id), 934);
+}
+
+#[wasm_bindgen_test]
+async fn blinded_change_send_begin_only() {
+    blinded_change_impl(false).await;
+}
+
+#[wasm_bindgen_test]
+async fn blinded_change_failed_xfer() {
+    blinded_change_impl(true).await;
 }
 
 #[wasm_bindgen_test]
@@ -1201,7 +1224,7 @@ async fn sender_proxy_lost_operation() {
 }
 
 #[wasm_bindgen_test]
-async fn no_change_on_pending_send() {
+async fn pending_send_refresh_and_fail_keep_status() {
     let (mut wallet, online, _rcv, _rcv_online, _, _, signed, idx) = pending_send(None).await;
     let txid = end(&mut wallet, &online, &signed).await.unwrap().0;
     // the counterparty has not answered: refresh and fail change nothing
@@ -1573,4 +1596,96 @@ async fn cross_type_p2tr_to_p2wpkh() {
     settle(&mut rcv, &rcv_online, &[rid]).await;
     assert_eq!(balance(&wallet, &asset_id), 944);
     assert_eq!(balance(&rcv, &asset_id), 56);
+}
+
+fn status_of_send(wallet: &Wallet, txid: &str) -> TransferStatus {
+    sends(wallet, txid)[0].status.clone()
+}
+
+// the last ACK releases the TX, and the sender broadcasts it only when every recipient has ACKed
+#[wasm_bindgen_test]
+async fn ack() {
+    let (mut wallet, online) = sender().await;
+    let (mut rcv_1, online_1) = sender().await;
+    let (mut rcv_2, online_2) = sender().await;
+    let asset_id = issue(&wallet, "TST", 1000);
+    let rid_1 = blind(&mut rcv_1, &online_1, 66, PROXY_URL).await;
+    let rid_2 = blind(&mut rcv_2, &online_2, 66, PROXY_URL).await;
+    let map = HashMap::from([(
+        asset_id,
+        vec![
+            recipient(&rid_1, 66, None, PROXY_URL),
+            recipient(&rid_2, 66, None, PROXY_URL),
+        ],
+    )]);
+    let (_, signed, txid) = begin(&mut wallet, &online, map, false, false).await;
+    end(&mut wallet, &online, &signed).await.unwrap();
+
+    // no block is mined until the intermediate statuses are checked
+    let waiting = TransferStatus::WaitingCounterparty;
+    assert_eq!(transfer_of(&rcv_1, &rid_1).status, waiting);
+    assert_eq!(transfer_of(&rcv_2, &rid_2).status, waiting);
+    assert_eq!(status_of_send(&wallet, &txid), waiting);
+
+    // the ACK of recipient 1 does not release the TX
+    refresh(&mut rcv_1, &online_1).await;
+    assert_eq!(
+        transfer_of(&rcv_1, &rid_1).status,
+        TransferStatus::WaitingBroadcast
+    );
+    refresh(&mut wallet, &online).await;
+    assert_eq!(status_of_send(&wallet, &txid), waiting);
+
+    // the last ACK releases it, and recipient 2 broadcasts it
+    refresh(&mut rcv_2, &online_2).await;
+    assert_eq!(
+        transfer_of(&rcv_2, &rid_2).status,
+        TransferStatus::WaitingConfirmations
+    );
+    refresh(&mut rcv_1, &online_1).await;
+    assert_eq!(
+        transfer_of(&rcv_1, &rid_1).status,
+        TransferStatus::WaitingConfirmations
+    );
+    refresh(&mut wallet, &online).await;
+    assert_eq!(
+        status_of_send(&wallet, &txid),
+        TransferStatus::WaitingConfirmations
+    );
+}
+
+// a send at fee rate 1 pays the minimum fee
+#[wasm_bindgen_test]
+async fn min_fee_rate() {
+    let (mut wallet, online) = sender().await;
+    let (mut rcv, rcv_online) = new_wallet().await;
+    let asset_id = issue(&wallet, "TST", 1000);
+    let mut recipients = vec![];
+    for _ in 0..5 {
+        let data = witness_rcv(
+            &mut rcv,
+            &rcv_online,
+            None,
+            Assignment::Fungible(66),
+            default_rcv_expiration(),
+            vec![transport_endpoint(PROXY_URL)],
+        )
+        .await
+        .unwrap();
+        recipients.push(recipient_for(&data, 66, 698));
+    }
+    let map = HashMap::from([(asset_id, recipients)]);
+
+    // five witness outputs pay 510 sats at fee rate 1
+    let (_, signed, txid) = begin(&mut wallet, &online, map, false, false).await;
+    let fee = Psbt::from_str(&signed).unwrap().fee().unwrap().to_sat();
+    assert_eq!(fee, 510);
+    end(&mut wallet, &online, &signed).await.unwrap();
+    assert!(!txid.is_empty());
+    refresh(&mut rcv, &rcv_online).await;
+    refresh(&mut wallet, &online).await;
+    assert_eq!(
+        status_of_send(&wallet, &txid),
+        TransferStatus::WaitingConfirmations
+    );
 }

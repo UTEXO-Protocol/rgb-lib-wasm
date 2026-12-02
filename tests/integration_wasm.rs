@@ -250,6 +250,11 @@ async fn test_no_receive_on_pending_send_input() {
         "a receive must not use an input of a pending send, got: {:?}",
         result.map(|r| r.recipient_id)
     );
+    // an issuance cannot use them either
+    assert!(matches!(
+        wallet.issue_asset_nia("PSI2".into(), "Pending send input 2".into(), 0, vec![1000]),
+        Err(Error::InsufficientAllocationSlots)
+    ));
 
     // another send cannot use the asset input of the pending send
     let receive_data = witness_rcv(

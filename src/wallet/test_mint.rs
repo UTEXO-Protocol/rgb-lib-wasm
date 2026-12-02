@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use wasm_bindgen_test::*;
 
 use super::test_bfa::utils::*;
@@ -17,8 +17,8 @@ use crate::no_wallet::{
     ValidatedWitness, ValidationOptions, WitnessValidationStatus, validate_consignment,
 };
 use crate::wallet::idb_store::load_snapshot;
-use crate::wallet::offline::MOCK_ISSUE_MEDIA;
 use crate::wallet::offline::test_wallet::{assert_no_partial_change, state_but_bdk};
+use crate::wallet::offline::{MOCK_ISSUE_MEDIA, MOCK_MAX_UTXO_ASSET_ALLOCATIONS};
 use crate::wallet::online::assert_aborted_restores;
 use crate::wallet::online::{MOCK_MINT_KEPT_AMOUNT, paying_mint_opid};
 use crate::wallet::{
@@ -33,7 +33,7 @@ use crate::{
 use crate::{BridgeLocation, Claim, EvmContract};
 use amplify::ByteArray;
 use bdk_wallet::KeychainKind;
-use bdk_wallet::bitcoin::{FeeRate, Psbt};
+use bdk_wallet::bitcoin::{FeeRate, OutPoint, Psbt};
 use rgbstd::containers::LockId;
 use rgbstd::{OpId, Opout, Txid as RgbTxid};
 use serde_json::json;
@@ -181,6 +181,23 @@ async fn mint(
     )
 }
 
+/// The wallet as a reload loads it from storage, after asserting that nothing is staged and that
+/// both revealed indices are saved.
+async fn check_persisted(wallet: &Wallet) -> Wallet {
+    assert!(wallet.bdk_wallet.staged().is_none());
+    let data = wallet.get_wallet_data();
+    let copy = Wallet::load(&data.data_dir, &wallet.get_keys().master_fingerprint, None)
+        .await
+        .unwrap();
+    for keychain in [KeychainKind::External, KeychainKind::Internal] {
+        assert_eq!(
+            copy.bdk_wallet.spk_index().last_revealed_index(keychain),
+            wallet.bdk_wallet.spk_index().last_revealed_index(keychain),
+        );
+    }
+    copy
+}
+
 /// Two mints to a reusable blind invoice with quota 2 both settle.
 #[wasm_bindgen_test]
 async fn bfa_mint_reused_invoice() {
@@ -219,6 +236,10 @@ async fn bfa_mint_reused_invoice() {
         .await
         .unwrap();
     register_receive(&receive, Encryption::Required);
+    let revealed_before = a
+        .bdk_wallet
+        .spk_index()
+        .last_revealed_index(KeychainKind::External);
     let res_1 = mint_begin(
         &mut a,
         &a_online,
@@ -227,6 +248,14 @@ async fn bfa_mint_reused_invoice() {
     )
     .await
     .unwrap();
+    // the begin saved the change address it revealed
+    let copy = check_persisted(&a).await;
+    assert_ne!(
+        copy.bdk_wallet
+            .spk_index()
+            .last_revealed_index(KeychainKind::External),
+        revealed_before
+    );
     let res_2 = mint_begin(
         &mut a,
         &a_online,
@@ -257,6 +286,9 @@ async fn bfa_mint_reused_invoice() {
     mint_end(&mut a, &a_online, &res_1).await.unwrap();
     del_batch(&a, res_2.batch_transfer_idx);
     let end = mint_end(&mut a, &a_online, &res_2).await.unwrap();
+    // the end saved the broadcast TX
+    let copy = check_persisted(&a).await;
+    assert!(copy.bdk_wallet.get_tx(end.txid.parse().unwrap()).is_some());
 
     // the saved wallet has the new outgoing batch, its colorings and the consignment hash
     let saved = load_snapshot(&a.idb_key()).await.unwrap().unwrap();
@@ -308,6 +340,87 @@ async fn bfa_mint_reused_invoice() {
         .find(|bt| bt.idx == end.batch_transfer_idx)
         .unwrap();
     assert_eq!(sent.status, TransferStatus::Settled);
+    assert_eq!(
+        b.get_asset_balance(asset_id).unwrap().settled,
+        MINT_AMOUNT * 2
+    );
+}
+
+// two begun mints to witness recipients spend disjoint inputs and both complete
+#[wasm_bindgen_test]
+async fn bfa_concurrent_mints() {
+    let (mut a, a_online) = funded_wallet_with(
+        wallet_data(vec![AssetSchema::Bfa]),
+        3,
+        Some(330),
+        2,
+        1_000_000,
+    )
+    .await;
+    let (mut b, b_online) = funded_wallet(wallet_data(vec![AssetSchema::Bfa]), 1).await;
+    let bridge = new_evm_address();
+    deploy_bridge(&bridge).await;
+    // the last mint right cannot be spent, and no right UTXO has sats for a mint
+    let asset_id = issue_bfa(&mut a, 3, &bridge);
+    let right_outpoints: HashSet<OutPoint> = a
+        .list_unspents(None, false, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|u| !u.rgb_allocations.is_empty())
+        .map(|u| OutPoint::from(u.utxo.outpoint))
+        .collect();
+    assert_eq!(right_outpoints.len(), 3);
+    add_utxos(&mut a, &a_online, 2, Some(5000)).await;
+
+    let mut mints = vec![];
+    for _ in 0..2 {
+        let receive = witness_rcv(
+            &mut b,
+            &b_online,
+            None,
+            Assignment::Fungible(MINT_AMOUNT),
+            default_rcv_expiration(),
+            vec![transport_endpoint(PROXY_URL)],
+        )
+        .await
+        .unwrap();
+        let res = mint_begin(
+            &mut a,
+            &a_online,
+            &asset_id,
+            witness_mint_recipient(&receive),
+        )
+        .await
+        .unwrap();
+        let inputs: HashSet<OutPoint> = Psbt::from_str(&res.psbt)
+            .unwrap()
+            .unsigned_tx
+            .input
+            .iter()
+            .map(|i| i.previous_output)
+            .collect();
+        // each mint needs a bitcoin input that holds no right
+        assert!(inputs.iter().any(|o| !right_outpoints.contains(o)));
+        mints.push((receive, res, inputs));
+    }
+    assert!(mints[0].2.is_disjoint(&mints[1].2));
+
+    for (_, res, _) in &mints {
+        lock_mint(&bridge, res, MINT_AMOUNT).await;
+    }
+    refresh(&mut b, &b_online).await;
+    for (_, res, _) in &mints {
+        mint_end(&mut a, &a_online, res).await.unwrap();
+    }
+    assert!(a.get_reserved_outpoints().unwrap().is_empty());
+    settle_both(&mut a, &a_online, &mut b, &b_online).await;
+    for (receive, _, _) in &mints {
+        assert_eq!(
+            transfer_status(&mut b, &receive.recipient_id),
+            TransferStatus::Settled
+        );
+    }
     assert_eq!(
         b.get_asset_balance(asset_id).unwrap().settled,
         MINT_AMOUNT * 2
@@ -1316,7 +1429,18 @@ async fn bfa_mint_receiver_checks() {
 #[wasm_bindgen_test]
 async fn bfa_mint_past_u64_on_utxo_refused() {
     let (mut a, a_online, mut b, b_online, bridge, asset_id) =
-        minter_and_receiver(3, 1, None).await;
+        minter_and_receiver(4, 1, None).await;
+    // the test bridge gives the word of a zero lock ID and amount as its circulating supply
+    let set_supply = async |supply: u64| {
+        set_bridge_word(&bridge, &LockId::from([0u8; 32]), 0, supply).await;
+    };
+    let known_supply = |w: &Wallet| {
+        w.get_asset_metadata(asset_id.clone())
+            .unwrap()
+            .known_circulating_supply
+    };
+    let mut supply = MINT_AMOUNT;
+    set_supply(supply).await;
     let (first, _) = mint(
         &mut a,
         &a_online,
@@ -1360,6 +1484,119 @@ async fn bfa_mint_past_u64_on_utxo_refused() {
         b.get_asset_balance(asset_id.clone()).unwrap().settled,
         MINT_AMOUNT
     );
+    assert_eq!(known_supply(&a), MINT_AMOUNT);
+    assert_eq!(known_supply(&b), MINT_AMOUNT);
+
+    // the bridge releases the first mint and the RGB allocation stays
+    supply -= MINT_AMOUNT;
+    set_supply(supply).await;
+    // the bridge then takes a lock of u64::MAX, and on a new UTXO the same amount is minted
+    add_utxos(&mut b, &b_online, 1, None).await;
+    let rcv = blind_rcv(
+        &mut b,
+        &b_online,
+        None,
+        Assignment::Fungible(u64::MAX),
+        default_rcv_expiration(),
+        vec![transport_endpoint(PROXY_URL)],
+    )
+    .await
+    .unwrap();
+    let res = mint_begin(&mut a, &a_online, &asset_id, mint_recipient(&rcv, u64::MAX))
+        .await
+        .unwrap();
+    b.refresh(b_online.clone(), None, vec![], false)
+        .await
+        .unwrap();
+    lock_mint(&bridge, &res, u64::MAX).await;
+    supply = supply
+        .checked_add(u64::MAX)
+        .expect("the bridge holds the first mint");
+    set_supply(supply).await;
+    mint_end(&mut a, &a_online, &res).await.unwrap();
+    let statuses = settle_both(&mut a, &a_online, &mut b, &b_online).await;
+    assert_eq!(statuses.last(), Some(&TransferStatus::Settled));
+    let mut amounts: Vec<u64> = b
+        .list_unspents(None, false, true)
+        .await
+        .unwrap()
+        .iter()
+        .flat_map(|u| &u.rgb_allocations)
+        .filter(|a| a.asset_id.as_deref() == Some(asset_id.as_str()))
+        .map(|a| a.assignment.main_amount())
+        .collect();
+    amounts.sort();
+    assert_eq!(amounts, vec![MINT_AMOUNT, u64::MAX]);
+    assert_eq!(known_supply(&a), u64::MAX);
+    assert_eq!(known_supply(&b), u64::MAX);
+    // the balance caps at u64::MAX
+    let balance = b.get_asset_balance(asset_id.clone()).unwrap();
+    assert_eq!(
+        balance,
+        Balance {
+            settled: u64::MAX,
+            future: u64::MAX,
+            spendable: u64::MAX
+        }
+    );
+
+    // a send of u64::MAX - 1 spends the large allocation only
+    let (mut c, c_online) = funded_wallet(wallet_data(vec![AssetSchema::Bfa]), 1).await;
+    let txid = send(
+        &mut b,
+        &b_online,
+        &mut c,
+        &c_online,
+        &asset_id,
+        Assignment::Fungible(u64::MAX - 1),
+    )
+    .await;
+    assert!(!txid.is_empty());
+    settle_both(&mut b, &b_online, &mut c, &c_online).await;
+    assert_eq!(
+        c.get_asset_balance(asset_id.clone()).unwrap().settled,
+        u64::MAX - 1
+    );
+    assert_eq!(
+        b.get_asset_balance(asset_id).unwrap().settled,
+        MINT_AMOUNT + 1
+    );
+}
+
+// a checked mint is refused when its UTXO cannot take the allocation, whatever the recipient ID form
+#[wasm_bindgen_test]
+async fn bfa_checked_mint_utxo_allocations_checked() {
+    let _r = ResetMocks;
+    let (mut a, a_online, mut b, b_online, bridge, asset_id) =
+        minter_and_receiver(2, 1, None).await;
+    let before_block = evm_block_number().await + 1000;
+    let (res, receive) = begin_checked_mint(
+        &mut a,
+        &a_online,
+        &mut b,
+        &b_online,
+        &asset_id,
+        before_block,
+    )
+    .await;
+    let other_forms = [
+        receive.recipient_id.replace(':', "_"),
+        format!("./{}", receive.recipient_id),
+    ];
+    for id in &other_forms {
+        assert!(b.get_received_mint(id.clone()).unwrap().is_empty());
+    }
+
+    MOCK_MAX_UTXO_ASSET_ALLOCATIONS.set(Some(0));
+    lock_mint(&bridge, &res, MINT_AMOUNT).await;
+    refresh(&mut b, &b_online).await;
+    assert_eq!(
+        transfer_status(&mut b, &receive.recipient_id),
+        TransferStatus::Failed
+    );
+    for id in other_forms.into_iter().chain([receive.recipient_id]) {
+        assert!(b.get_received_mint(id).unwrap().is_empty());
+    }
 }
 
 /// Begin a mint to a blinded UTXO of `receiver` and let the receiver check it.
