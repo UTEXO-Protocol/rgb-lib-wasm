@@ -300,7 +300,6 @@ async fn begin_end() {
             .is_ok()
     );
 
-    sleep_ms(1100).await;
     let (res, signed, txid) = begin(&mut wallet, &online, map.clone(), false, false).await;
     let idx = res.batch_transfer_idx.unwrap();
     // the Initiated send reserves the only asset allocation
@@ -693,6 +692,8 @@ async fn blinded_change_impl(end_first: bool) {
         settle(&mut w2, &o2, &[rid.clone()]).await;
         settle(&mut w1, &o1, &[rid]).await;
     }
+    assert_eq!(balance(&w2, &asset_id), 132);
+    assert_eq!(balance(&w1, &asset_id), 868);
     // send 4 goes back
     let rid = blind(&mut w1, &o1, 66, PROXY_URL).await;
     let map = HashMap::from([(asset_id.clone(), vec![recipient(&rid, 66, None, PROXY_URL)])]);
@@ -914,15 +915,26 @@ fn prepared_transfer_id() -> String {
 }
 
 // A funded sender, a recipient and the signed PSBT of a send of 66 from one to the other.
-async fn pending_send(
-    encryption: Option<Encryption>,
-) -> (Wallet, Online, Wallet, Online, String, String, String, i32) {
+async fn pending_send() -> (Wallet, Online, Wallet, Online, String, String, String, i32) {
     let (mut wallet, online) = sender().await;
-    let asset_id = issue(&wallet, "TST", 1000);
     let (mut rcv, rcv_online) = sender().await;
+    let (asset_id, rid, signed, idx) =
+        begin_send_to(&mut wallet, &online, &mut rcv, &rcv_online, None).await;
+    (wallet, online, rcv, rcv_online, asset_id, rid, signed, idx)
+}
+
+// Issue a new asset and begin a send of 66 of it to a new invoice of `rcv`.
+async fn begin_send_to(
+    wallet: &mut Wallet,
+    online: &Online,
+    rcv: &mut Wallet,
+    rcv_online: &Online,
+    encryption: Option<Encryption>,
+) -> (String, String, String, i32) {
+    let asset_id = issue(wallet, "TST", 1000);
     let rid = blind_rcv_enc(
-        &mut rcv,
-        &rcv_online,
+        rcv,
+        rcv_online,
         None,
         Assignment::Fungible(66),
         default_rcv_expiration(),
@@ -933,9 +945,9 @@ async fn pending_send(
     .unwrap()
     .recipient_id;
     let map = HashMap::from([(asset_id.clone(), vec![recipient(&rid, 66, None, PROXY_URL)])]);
-    let (res, signed, _) = begin(&mut wallet, &online, map, false, false).await;
+    let (res, signed, _) = begin(wallet, online, map, false, false).await;
     let idx = res.batch_transfer_idx.unwrap();
-    (wallet, online, rcv, rcv_online, asset_id, rid, signed, idx)
+    (asset_id, rid, signed, idx)
 }
 
 fn txid_of(signed: &str) -> String {
@@ -946,49 +958,58 @@ fn txid_of(signed: &str) -> String {
         .to_string()
 }
 
-async fn settled_send(encryption: Encryption) {
-    let (mut wallet, online, mut rcv, rcv_online, asset_id, rid, signed, _) =
-        pending_send(Some(encryption)).await;
-    end(&mut wallet, &online, &signed).await.unwrap();
-    let plaintext = wallet
-        .get_consignment(sends(&wallet, &txid_of(&signed))[0].idx)
-        .unwrap()
-        .unwrap();
-    rpc_hook(
-        PROXY_URL,
-        "consignment.get",
-        "globalThis.__rgbConsignment = res.result.consignment; return res;",
-    );
-    refresh(&mut rcv, &rcv_online).await;
-    clear_rpc_hooks();
-    let posted = js_sys::Reflect::get(&js_sys::global(), &"__rgbConsignment".into())
-        .unwrap()
-        .as_string()
-        .unwrap();
-    let posted =
-        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, posted).unwrap();
-    // only Unsupported sends the consignment in plaintext
-    assert_eq!(posted == plaintext, encryption == Encryption::Unsupported);
-    // the TX released by the sender proxy is broadcast by the recipient
-    assert_eq!(
-        transfer_of(&rcv, &rid).status,
-        TransferStatus::WaitingConfirmations
-    );
-    refresh(&mut wallet, &online).await;
-    settle(&mut rcv, &rcv_online, std::slice::from_ref(&rid)).await;
-    settle(&mut wallet, &online, std::slice::from_ref(&rid)).await;
-    assert_eq!(balance(&rcv, &asset_id), 66);
-    assert_eq!(balance(&wallet, &asset_id), 934);
-}
-
 #[wasm_bindgen_test]
 async fn encryption_variants() {
+    let (mut wallet, online) = sender().await;
+    let (mut rcv, rcv_online) = sender().await;
     for encryption in [
         Encryption::Required,
         Encryption::Unsupported,
         Encryption::Optional,
     ] {
-        settled_send(encryption).await;
+        let (asset_id, rid, signed, _) = begin_send_to(
+            &mut wallet,
+            &online,
+            &mut rcv,
+            &rcv_online,
+            Some(encryption),
+        )
+        .await;
+        end(&mut wallet, &online, &signed).await.unwrap();
+        let plaintext = wallet
+            .get_consignment(sends(&wallet, &txid_of(&signed))[0].idx)
+            .unwrap()
+            .unwrap();
+        rpc_hook(
+            PROXY_URL,
+            "consignment.get",
+            "globalThis.__rgbConsignment = res.result.consignment; return res;",
+        );
+        refresh(&mut rcv, &rcv_online).await;
+        clear_rpc_hooks();
+        let posted = js_sys::Reflect::get(&js_sys::global(), &"__rgbConsignment".into())
+            .unwrap()
+            .as_string()
+            .unwrap();
+        let posted =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, posted).unwrap();
+        // only Unsupported sends the consignment in plaintext
+        assert_eq!(
+            posted == plaintext,
+            encryption == Encryption::Unsupported,
+            "{encryption:?}"
+        );
+        // the TX released by the sender proxy is broadcast by the recipient
+        assert_eq!(
+            transfer_of(&rcv, &rid).status,
+            TransferStatus::WaitingConfirmations,
+            "{encryption:?}"
+        );
+        refresh(&mut wallet, &online).await;
+        settle(&mut rcv, &rcv_online, std::slice::from_ref(&rid)).await;
+        settle(&mut wallet, &online, std::slice::from_ref(&rid)).await;
+        assert_eq!(balance(&rcv, &asset_id), 66, "{encryption:?}");
+        assert_eq!(balance(&wallet, &asset_id), 934, "{encryption:?}");
     }
 }
 
@@ -996,7 +1017,7 @@ async fn encryption_variants() {
 async fn forged_ack_signature_rejected() {
     spy_rpc();
     clear_rpc_hooks();
-    let (mut wallet, online, _rcv, _rcv_online, _, _, signed, idx) = pending_send(None).await;
+    let (mut wallet, online, _rcv, _rcv_online, _, _, signed, idx) = pending_send().await;
     let txid = end(&mut wallet, &online, &signed).await.unwrap().0;
 
     // a third party cannot forge an ACK: the proxy verifies its signature against the recipient
@@ -1020,15 +1041,36 @@ async fn forged_ack_signature_rejected() {
         TransferStatus::WaitingCounterparty
     );
     assert_eq!(sends(&wallet, &txid)[0].batch_transfer_idx, idx);
+
+    // the counterparty has not answered: fail changes nothing
+    assert_eq!(
+        wallet
+            .fail_transfers(online.clone(), None, false, false)
+            .await,
+        Ok(false)
+    );
+    assert_eq!(sends(&wallet, &txid)[0].batch_transfer_idx, idx);
+    assert_eq!(
+        sends(&wallet, &txid)[0].status,
+        TransferStatus::WaitingCounterparty
+    );
 }
 
 // A consignment altered on the way fails the decryption, or the plaintext hash check when it is
 // not encrypted.
 #[wasm_bindgen_test]
 async fn recipient_refuses_ciphertext_altered_in_transit() {
+    let (mut wallet, online) = sender().await;
+    let (mut rcv, rcv_online) = sender().await;
     for encryption in [Encryption::Unsupported, Encryption::Required] {
-        let (mut wallet, online, mut rcv, rcv_online, _, rid, signed, _) =
-            pending_send(Some(encryption)).await;
+        let (_, rid, signed, _) = begin_send_to(
+            &mut wallet,
+            &online,
+            &mut rcv,
+            &rcv_online,
+            Some(encryption),
+        )
+        .await;
         let txid = end(&mut wallet, &online, &signed).await.unwrap().0;
         rpc_hook(
             PROXY_URL,
@@ -1039,17 +1081,25 @@ async fn recipient_refuses_ciphertext_altered_in_transit() {
         );
         refresh(&mut rcv, &rcv_online).await;
         clear_rpc_hooks();
-        assert_eq!(transfer_of(&rcv, &rid).status, TransferStatus::Failed);
+        assert_eq!(
+            transfer_of(&rcv, &rid).status,
+            TransferStatus::Failed,
+            "{encryption:?}"
+        );
         // the sender sees the NACK
         refresh(&mut wallet, &online).await;
-        assert_eq!(sends(&wallet, &txid)[0].status, TransferStatus::Failed);
+        assert_eq!(
+            sends(&wallet, &txid)[0].status,
+            TransferStatus::Failed,
+            "{encryption:?}"
+        );
     }
 }
 
 // The sender proxy already holds a NACK for the recipient.
 #[wasm_bindgen_test]
 async fn nack_pre_existing_receiver_fails() {
-    let (mut wallet, online, mut rcv, rcv_online, _, rid, signed, _) = pending_send(None).await;
+    let (mut wallet, online, mut rcv, rcv_online, _, rid, signed, _) = pending_send().await;
     end(&mut wallet, &online, &signed).await.unwrap();
     rpc_hook(
         PROXY_URL,
@@ -1112,11 +1162,6 @@ async fn send_end_after_expiration() {
     let other_expiration = now_secs() + 10;
     let (_, other_signed, _) =
         begin_short(&mut other, &other_online, other_map, other_expiration).await;
-    sleep_until(other_expiration + 1).await;
-    assert!(matches!(
-        end(&mut other, &other_online, &other_signed).await,
-        Err(Error::ExpirationInvalid)
-    ));
 
     let expiration = now_secs() + 10;
     let (_, signed, txid) = begin_short(&mut wallet, &online2, map, expiration).await;
@@ -1128,8 +1173,14 @@ async fn send_end_after_expiration() {
     ));
     clear_rpc_hooks();
 
+    // both operations expire in one wait
+    sleep_until(other_expiration.max(expiration) + 1).await;
+    assert!(matches!(
+        end(&mut other, &other_online, &other_signed).await,
+        Err(Error::ExpirationInvalid)
+    ));
+
     // once expired, a retry only completes the local state, without posting again
-    sleep_until(expiration + 1).await;
     assert!(end(&mut wallet, &online2, &signed).await.is_ok());
     assert_eq!(rpc_count("consignment.post"), 0);
     assert_eq!(
@@ -1141,7 +1192,7 @@ async fn send_end_after_expiration() {
 #[wasm_bindgen_test]
 async fn fail_before_ack_revokes_operation() {
     let (mut wallet, online, mut rcv, rcv_online, asset_id, rid, signed, idx) =
-        pending_send(None).await;
+        pending_send().await;
     let txid = end(&mut wallet, &online, &signed).await.unwrap().0;
     assert!(
         wallet
@@ -1166,7 +1217,7 @@ async fn fail_before_ack_revokes_operation() {
 
 #[wasm_bindgen_test]
 async fn fail_after_recipient_ack_refused() {
-    let (mut wallet, online, mut rcv, rcv_online, _, _, signed, idx) = pending_send(None).await;
+    let (mut wallet, online, mut rcv, rcv_online, _, _, signed, idx) = pending_send().await;
     let txid = end(&mut wallet, &online, &signed).await.unwrap().0;
     refresh(&mut rcv, &rcv_online).await;
     assert_eq!(
@@ -1206,8 +1257,7 @@ async fn fail_after_recipient_ack_refused() {
 // The sender proxy lost the operation after the recipient broadcast its TX.
 #[wasm_bindgen_test]
 async fn sender_proxy_lost_operation() {
-    let (mut wallet, online, mut rcv, rcv_online, asset_id, rid, signed, _) =
-        pending_send(None).await;
+    let (mut wallet, online, mut rcv, rcv_online, asset_id, rid, signed, _) = pending_send().await;
     end(&mut wallet, &online, &signed).await.unwrap();
     refresh(&mut rcv, &rcv_online).await;
     assert_eq!(
@@ -1223,29 +1273,6 @@ async fn sender_proxy_lost_operation() {
     settle(&mut wallet, &online, std::slice::from_ref(&rid)).await;
     clear_rpc_hooks();
     assert_eq!(balance(&wallet, &asset_id), 934);
-}
-
-#[wasm_bindgen_test]
-async fn pending_send_refresh_and_fail_keep_status() {
-    let (mut wallet, online, _rcv, _rcv_online, _, _, signed, idx) = pending_send(None).await;
-    let txid = end(&mut wallet, &online, &signed).await.unwrap().0;
-    // the counterparty has not answered: refresh and fail change nothing
-    refresh(&mut wallet, &online).await;
-    assert_eq!(
-        sends(&wallet, &txid)[0].status,
-        TransferStatus::WaitingCounterparty
-    );
-    assert_eq!(
-        wallet
-            .fail_transfers(online.clone(), None, false, false)
-            .await,
-        Ok(false)
-    );
-    assert_eq!(sends(&wallet, &txid)[0].batch_transfer_idx, idx);
-    assert_eq!(
-        sends(&wallet, &txid)[0].status,
-        TransferStatus::WaitingCounterparty
-    );
 }
 
 #[wasm_bindgen_test]
@@ -1439,7 +1466,7 @@ async fn proxy_auth() {
 
 #[wasm_bindgen_test]
 async fn recipient_nacks_short_retention_grace() {
-    let (mut wallet, online, mut rcv, rcv_online, _, rid, signed, _) = pending_send(None).await;
+    let (mut wallet, online, mut rcv, rcv_online, _, rid, signed, _) = pending_send().await;
     let txid = end(&mut wallet, &online, &signed).await.unwrap().0;
     rpc_hook(
         PROXY_URL,

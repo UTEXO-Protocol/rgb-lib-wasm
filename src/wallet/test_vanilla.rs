@@ -500,7 +500,6 @@ async fn drain_begin_backup_info() {
     let (mut w, online) = vanilla_wallet(1).await;
     for dry_run in [true, false] {
         w.backup("pw").unwrap();
-        sleep_ms(1100).await;
         let psbt = w
             .drain_to_begin(online.clone(), rcv_address(), 1, dry_run)
             .await

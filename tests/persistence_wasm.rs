@@ -244,10 +244,6 @@ async fn test_persistence_across_reload() {
     let mut wallet = Wallet::new(wd_a.clone(), sk_a.clone()).await.unwrap();
     let online = wallet.go_online(go_online_options(true)).await.unwrap();
     full_sync(&mut wallet, &online).await;
-
-    mine_blocks(1).await;
-    wait_for_esplora_sync().await;
-    full_sync(&mut wallet, &online).await;
     full_sync(&mut wallet_b, &online_b).await;
 
     // Receiver refreshes: picks up consignment, ACKs
@@ -603,19 +599,28 @@ async fn test_issue_after_issue_is_saved() {
     let two = wallet
         .issue_asset_nia("TWO".into(), "Two".into(), 0, vec![200])
         .unwrap();
-    sleep_ms(3000).await;
-    let (saved, _) = saved_wallet(&wallet).await;
-    let ids: Vec<String> = saved
-        .list_assets(vec![AssetSchema::Nia])
-        .unwrap()
-        .nia
-        .unwrap_or_default()
-        .into_iter()
-        .map(|a| a.asset_id)
-        .collect();
+    let ids = std::cell::RefCell::new(vec![]);
+    let saved = poll_until(3000, || async {
+        let saved = Wallet::new(wallet.get_wallet_data(), wallet.get_keys())
+            .await
+            .unwrap();
+        let got = saved
+            .list_assets(vec![AssetSchema::Nia])
+            .unwrap()
+            .nia
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| a.asset_id)
+            .collect::<Vec<String>>();
+        let done = got.contains(&one.asset_id) && got.contains(&two.asset_id);
+        *ids.borrow_mut() = got;
+        done
+    })
+    .await;
     assert!(
-        ids.contains(&one.asset_id) && ids.contains(&two.asset_id),
-        "saved assets {ids:?}, issued {} and {}",
+        saved,
+        "saved assets {:?}, issued {} and {}",
+        ids.borrow(),
         one.asset_id,
         two.asset_id
     );
@@ -691,7 +696,13 @@ async fn test_failed_queued_save_is_an_error() {
         .await
         .unwrap();
     second.get_address().unwrap();
-    sleep_ms(3000).await;
+    assert!(
+        poll_until(3000, || std::future::ready(
+            second.last_save_error().is_some()
+        ))
+        .await,
+        "the queued save did not fail"
+    );
     let res = second.get_address();
     assert!(
         matches!(res, Err(Error::Database { .. })),

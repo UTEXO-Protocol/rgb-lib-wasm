@@ -225,7 +225,13 @@ mod persistence {
         // another wallet saves, so IndexedDB refuses the writes of this one
         Wallet::new(wd, sk).await.unwrap().flush().await.unwrap();
         wallet.get_address().unwrap();
-        sleep_ms(3000).await;
+        assert!(
+            poll_until(3000, || std::future::ready(
+                wallet.last_save_error().is_some()
+            ))
+            .await,
+            "the queued save did not fail"
+        );
         let res = wallet.backup("pw");
         assert!(res.is_ok(), "backup returned {res:?} after a failed save");
         assert!(!wallet.backup_info().unwrap(), "backup time did not move");

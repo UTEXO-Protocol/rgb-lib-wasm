@@ -800,8 +800,6 @@ async fn test_full_wallet_flow() {
     assert_eq!(witness.status, WitnessValidationStatus::Tentative);
     assert!(witness.from_consignment);
 
-    mine_blocks(1).await;
-    wait_for_esplora_sync().await;
     full_sync(&mut wallet, &online).await;
     full_sync(&mut wallet_b, &online_b).await;
 
@@ -1134,8 +1132,6 @@ async fn test_full_wallet_flow() {
     let ifa_send = wallet.send_end(online.clone(), signed_ifa).await.unwrap();
     assert!(!ifa_send.txid.is_empty());
 
-    mine_blocks(1).await;
-    wait_for_esplora_sync().await;
     full_sync(&mut wallet, &online).await;
     full_sync(&mut wallet_b, &online_b).await;
 

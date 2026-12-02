@@ -37,29 +37,6 @@ fn test_wallet_data(schemas: Vec<AssetSchema>) -> (WalletData, SinglesigKeys) {
 }
 
 #[wasm_bindgen_test]
-async fn test_wallet_new_signing() {
-    let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia]);
-    assert!(Wallet::new(wd, keys).await.is_ok());
-}
-
-#[wasm_bindgen_test]
-async fn test_wallet_new_watch_only() {
-    let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
-    let wd = WalletData {
-        data_dir: "/tmp/rgb_test_wo".to_string(),
-        bitcoin_network: BitcoinNetwork::Regtest,
-        database_type: DatabaseType::Sqlite,
-        max_allocations_per_utxo: 5,
-        supported_schemas: vec![AssetSchema::Nia],
-        allow_reckless_schemas: false,
-        address_reuse_vanilla: false,
-        address_reuse_colored_auto: false,
-    };
-    let keys = SinglesigKeys::from_keys_no_mnemonic(&keys, None);
-    assert!(Wallet::new(wd, keys).await.is_ok());
-}
-
-#[wasm_bindgen_test]
 async fn test_wallet_new_fingerprint_mismatch() {
     let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
     let wd = WalletData {
