@@ -54,6 +54,7 @@ export type RgbLibErrorVariant =
         code:
         | "Aborted"
         | "AllocationsAlreadyAvailable"
+        | "BackupNotFound"
         | "BitcoinNetworkMismatch"
         | "CannotAbortPendingVanillaTx"
         | "CannotChangeOnline"
@@ -117,12 +118,13 @@ export type RgbLibErrorVariant =
         | "TransferIDDeleted"
         | "TransferIDInUse"
         | "UnsupportedTransportType"
-        | "VssBackupNotFound"
         | "WatchOnly"
         | "WrongPassword";
     }
     | {
         code:
+        | "BackupStoreError"
+        | "BackupStoreVersionConflict"
         | "CannotReuseAddress"
         | "ConsignmentValidationFailed"
         | "Database"
@@ -170,8 +172,6 @@ export type RgbLibErrorVariant =
         | "RgbInspection"
         | "UnsupportedAddressReuse"
         | "VssAuth"
-        | "VssError"
-        | "VssVersionConflict"
         | "InvalidArgument";
         details: string;
     }
@@ -237,7 +237,7 @@ export interface BackupStoreInfo {
     backupExists: boolean;
     serverVersion: bigint | null;
     backupRequired: boolean;
-    lastBackupError: string | null;
+    lastBackupError: RgbLibError | null;
 }
 
 // Records. A result type has the Rust name. Its argument form, when it differs, is `<Name>Input`.
@@ -256,7 +256,7 @@ export type WalletTransactionType = "CreateUtxos" | "Drain" | "SendBtc";
 export type RefreshTransferStatus = "WaitingCounterparty" | "WaitingSafeHeight" | "WaitingBroadcast" | "WaitingConfirmations";
 export type TypeOfAssignment = "Asset" | "InflationRight" | "LinkRight" | "MintRight";
 export type TypeOfTransition = "Inflate" | "Transfer" | "Burn" | "Link" | "Mint" | "TransferInflation" | "TransferLink" | "Propagate";
-export type CloseMethod = "opretFirst" | "tapretFirst";
+export type CloseMethod = "OpretFirst" | "TapretFirst";
 export type AssetFilter = "AnyOrNone" | "None" | { Id: string };
 export type TransferScope = "All" | { Txid: string } | { BatchTransfer: number };
 export type BundleFilter = "All" | "Terminals" | { Witness: string };
@@ -278,26 +278,42 @@ export type AssignmentInput =
     | "MintRight"
     | "Any";
 
-export type WalletData = Required<WalletDataInput>;
-export interface WalletDataInput {
+export interface WalletData {
     dataDir: string;
     bitcoinNetwork: BitcoinNetwork;
     databaseType: DatabaseType;
     maxAllocationsPerUtxo: number;
     supportedSchemas: AssetSchema[];
     allowRecklessSchemas: boolean;
+    addressReuseVanilla: boolean;
+    addressReuseColoredAuto: boolean;
+}
+export interface WalletDataInput {
+    dataDir: string;
+    bitcoinNetwork: BitcoinNetwork;
+    databaseType: DatabaseType;
+    maxAllocationsPerUtxo: number | bigint;
+    supportedSchemas: AssetSchema[];
+    allowRecklessSchemas: boolean;
     addressReuseVanilla?: boolean;
     addressReuseColoredAuto?: boolean;
 }
 
-export type SinglesigKeys = Required<SinglesigKeysInput>;
-export interface SinglesigKeysInput {
+export interface SinglesigKeys {
     accountXpubVanilla: string;
     accountXpubColored: string;
     vanillaKeychain: number | null;
     masterFingerprint: string;
-    witnessVersion?: WitnessVersion;
+    mnemonic: string | null;
+    witnessVersion: WitnessVersion;
+}
+export interface SinglesigKeysInput {
+    accountXpubVanilla: string;
+    accountXpubColored: string;
+    vanillaKeychain: number | bigint | null;
+    masterFingerprint: string;
     mnemonic?: string | null;
+    witnessVersion?: WitnessVersion;
 }
 
 export interface Keys {
@@ -709,10 +725,10 @@ export interface ValidationOptions {
 }
 
 export type WitnessValidationStatus =
-    | { Mined: { height: number; timestamp: bigint } }
-    | "Tentative"
-    | "Ignored"
-    | "Archived";
+    | { mined: { height: number; timestamp: bigint } }
+    | "tentative"
+    | "ignored"
+    | "archived";
 
 export interface ValidatedWitness {
     txid: string;
@@ -721,9 +737,9 @@ export interface ValidatedWitness {
 }
 
 export type ValidationWarning =
-    | { UnsafeHistory: { txids: string[] } }
-    | { InvalidSpvProof: { bundleId: string; txid: string } }
-    | { Other: { details: string } };
+    | { unsafeHistory: { txids: string[] } }
+    | { invalidSpvProof: { bundle_id: string; txid: string } }
+    | { other: { details: string } };
 
 export interface ConsignmentValidation {
     consignmentId: string;

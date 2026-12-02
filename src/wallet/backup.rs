@@ -374,7 +374,7 @@ impl super::Wallet {
                 .write(BACKUP_NAMESPACE, &key, blob.clone(), expected)
                 .await
                 .and_then(|v| check_new_version(v, expected));
-            if matches!(res, Err(Error::VssVersionConflict { .. })) && expected.is_some() {
+            if matches!(res, Err(Error::BackupStoreVersionConflict { .. })) && expected.is_some() {
                 // Create the key again only when the store lost it.
                 match store.read(BACKUP_NAMESPACE, &key).await {
                     Ok(None) => {
@@ -398,7 +398,7 @@ impl super::Wallet {
                 *self.last_vss_backup_error.borrow_mut() = None;
             }
             Err(e) => {
-                *self.last_vss_backup_error.borrow_mut() = Some(e.to_string());
+                *self.last_vss_backup_error.borrow_mut() = Some(e.clone());
                 self.database.replace_backup_info(prev);
             }
         }
@@ -428,7 +428,7 @@ impl super::Wallet {
         let key = self.store_key();
         let stored = crate::abort::race(target.store.read(BACKUP_NAMESPACE, &key))
             .await?
-            .ok_or(Error::VssBackupNotFound)?;
+            .ok_or(Error::BackupNotFound)?;
         crate::abort::end(async {
             let payload_json =
                 decode_backup_blob(&stored.value, &self.keys.master_fingerprint, &target.key)?;
@@ -1296,7 +1296,7 @@ mod tests {
                 let k = (namespace.to_string(), key.to_string());
                 let cur = data.get(&k).map(|v| v.version);
                 if cur != expected_version {
-                    return Err(Error::VssVersionConflict {
+                    return Err(Error::BackupStoreVersionConflict {
                         details: s!("version"),
                     });
                 }
@@ -1362,7 +1362,7 @@ mod tests {
         assert!(!block_on(s.backup_store_info()).unwrap().backup_exists);
         assert!(matches!(
             block_on(s.restore_from_store()),
-            Err(Error::VssBackupNotFound)
+            Err(Error::BackupNotFound)
         ));
         s.media.borrow_mut().insert(s!("signet"), vec![2]);
         block_on(s.backup_to_store()).unwrap();

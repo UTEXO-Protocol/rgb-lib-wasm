@@ -151,16 +151,16 @@ impl VssError {
 impl From<VssError> for Error {
     fn from(e: VssError) -> Self {
         match e {
-            VssError::NoSuchKey(_) => Error::VssBackupNotFound,
-            VssError::Conflict(msg) => Error::VssVersionConflict { details: msg },
+            VssError::NoSuchKey(_) => Error::BackupNotFound,
+            VssError::Conflict(msg) => Error::BackupStoreVersionConflict { details: msg },
             VssError::Auth(msg) => Error::VssAuth { details: msg },
-            VssError::InvalidRequest(msg) => Error::VssError {
+            VssError::InvalidRequest(msg) => Error::BackupStoreError {
                 details: format!("Invalid request: {msg}"),
             },
-            VssError::InternalServer(msg) => Error::VssError {
+            VssError::InternalServer(msg) => Error::BackupStoreError {
                 details: format!("Server error: {msg}"),
             },
-            VssError::Internal(msg) => Error::VssError { details: msg },
+            VssError::Internal(msg) => Error::BackupStoreError { details: msg },
         }
     }
 }
@@ -397,12 +397,11 @@ pub(crate) fn decrypt_data(
         .enumerate()
     {
         let chunk_nonce = XNonce::from(chunk_nonce(&nonce, position as u32, is_last));
-        decrypted.extend(
-            aead.decrypt(&chunk_nonce, chunk)
-                .map_err(|_| Error::VssError {
-                    details: "Decryption failed: wrong signing key or corrupted data".to_string(),
-                })?,
-        );
+        decrypted.extend(aead.decrypt(&chunk_nonce, chunk).map_err(|_| {
+            Error::BackupStoreError {
+                details: "Decryption failed: wrong signing key or corrupted data".to_string(),
+            }
+        })?);
     }
     Ok(decrypted)
 }
@@ -450,7 +449,7 @@ impl VssStore {
 }
 
 fn vss_store_err(details: &str) -> Error {
-    Error::VssError {
+    Error::BackupStoreError {
         details: details.to_string(),
     }
 }

@@ -60,7 +60,7 @@ pub struct ValidatedWitness {
 
 /// Status of a witness transaction of a validated consignment, see [`ValidatedWitness::status`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "camel_case", serde(rename_all_fields = "camelCase"))]
+#[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub enum WitnessValidationStatus {
     /// Mined in a block
     Mined {
@@ -93,7 +93,7 @@ impl From<WitnessOrd> for WitnessValidationStatus {
 
 /// A warning of a validated consignment, see [`ConsignmentValidation::warnings`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "camel_case", serde(rename_all_fields = "camelCase"))]
+#[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub enum ValidationWarning {
     /// Witness transactions mined above the [`ConsignmentValidation::safe_height`], or not mined
     UnsafeHistory {
@@ -577,6 +577,27 @@ pub(crate) mod tests {
     }
 
     pub(crate) type Hits = Arc<Mutex<HashMap<String, usize>>>;
+
+    #[cfg(feature = "camel_case")]
+    #[test]
+    fn js_shape_validation_enums() {
+        let mined = WitnessValidationStatus::Mined {
+            height: 1,
+            timestamp: 2,
+        };
+        assert_eq!(
+            serde_json::to_string(&mined).unwrap(),
+            r#"{"mined":{"height":1,"timestamp":2}}"#
+        );
+        let spv = ValidationWarning::InvalidSpvProof {
+            bundle_id: s!("b"),
+            txid: s!("t"),
+        };
+        assert_eq!(
+            serde_json::to_string(&spv).unwrap(),
+            r#"{"invalidSpvProof":{"bundle_id":"b","txid":"t"}}"#
+        );
+    }
 
     /// The send fixture without SPV proofs.
     pub(crate) fn send() -> RgbTransfer {

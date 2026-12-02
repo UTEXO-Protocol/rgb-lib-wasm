@@ -16424,7 +16424,13 @@ mod send_end_tests {
 
         let list = ("transfer.list", INTERNAL_ERROR.to_string(), 200);
         check(String::new(), &[list], |e| {
-            matches!(e, Error::ProxyJsonRpcError { code: -32603, .. })
+            matches!(
+                e,
+                Error::ProxyJsonRpcError {
+                    json_rpc_code: -32603,
+                    ..
+                }
+            )
         });
         let list = ("transfer.list", s!(r#"{"result":"nope"}"#), 200);
         check(String::new(), &[list], |e| {
@@ -16437,7 +16443,13 @@ mod send_end_tests {
         let list = ("transfer.list", list_body(&"0".repeat(64)), 200);
         let consignment = ("consignment.get", INTERNAL_ERROR.to_string(), 200);
         check(String::new(), &[list, consignment], |e| {
-            matches!(e, Error::ProxyJsonRpcError { code: -32603, .. })
+            matches!(
+                e,
+                Error::ProxyJsonRpcError {
+                    json_rpc_code: -32603,
+                    ..
+                }
+            )
         });
     }
 
