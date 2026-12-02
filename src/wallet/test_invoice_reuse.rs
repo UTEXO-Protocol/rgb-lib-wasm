@@ -378,8 +378,97 @@ async fn reusable_invoice_spam_refused() {
     assert_eq!(transfers[0].status, TransferStatus::WaitingConfirmations);
 }
 
-/// A copy of a transfer is refused, so the payment counts once.
-/// The failed stored transfer is deleted from the proxy. A failed deletion is retried.
+/// Pay a reusable blind invoice twice. The 2nd payment spends the change of the 1st.
+#[wasm_bindgen_test]
+async fn reusable_blind_invoice_repeat_payer() {
+    let _reset = ResetMocks;
+    let (mut s, s_on) = nia_wallet(5).await;
+    let (mut r, r_on) = nia_wallet(3).await;
+    // one allocation, so the 2nd send spends the change of the 1st
+    let asset_id = issue(&s, vec![AMOUNT]);
+
+    let data = reusable_receive(&mut r, &r_on, false, 2, None, default_rcv_expiration()).await;
+    let rcp = reuse_recipient(&data, false);
+    for _ in 0..2 {
+        let txid = send_result(&mut s, &s_on, &asset_id, rcp.clone())
+            .await
+            .unwrap();
+        refresh(&mut r, &r_on).await;
+        refresh(&mut s, &s_on).await;
+        mine().await;
+        refresh(&mut r, &r_on).await;
+        refresh(&mut s, &s_on).await;
+        assert_eq!(sent_status(&s, &txid), TransferStatus::Settled);
+    }
+
+    assert_eq!(incoming(&r, Some(&asset_id), TransferStatus::Settled), 2);
+    let balance = r.get_asset_balance(asset_id).unwrap();
+    assert_eq!(balance.settled, SENT * 2);
+    assert_eq!(balance.spendable, SENT * 2);
+}
+
+/// A copy of a transfer, posted with another sender key, is refused at discovery.
+/// The payment counts once.
+#[wasm_bindgen_test]
+async fn reusable_invoice_payment_copy_refused() {
+    let _reset = ResetMocks;
+    let (mut s, s_on) = nia_wallet(5).await;
+    let (mut r, r_on) = nia_wallet(3).await;
+    // an allocation per transfer, as the change of a pending transfer is not spendable yet
+    let asset_id = issue(&s, vec![AMOUNT, AMOUNT * 2]);
+
+    // the recipient accepts cleartext consignments, so the copy can be posted as-is
+    let data = reusable_receive(
+        &mut r,
+        &r_on,
+        false,
+        2,
+        Some(Encryption::Optional),
+        default_rcv_expiration(),
+    )
+    .await;
+    let rcp = reuse_recipient(&data, false);
+    let txid = send_result(&mut s, &s_on, &asset_id, rcp.clone())
+        .await
+        .unwrap();
+    let (bytes, hash) = sent_consignment(&s, &txid, &asset_id);
+    refresh(&mut r, &r_on).await;
+    assert_eq!(
+        incoming(&r, Some(&asset_id), TransferStatus::WaitingConfirmations),
+        1
+    );
+
+    post_test_consignment(&data, &bytes, &hash).await;
+    // the copy takes the other quota slot
+    assert!(matches!(
+        send_result(&mut s, &s_on, &asset_id, rcp.clone()).await,
+        Err(Error::InvoiceQuotaExceeded)
+    ));
+
+    // the copy is refused at discovery and deleted from the proxy, with no local transfer
+    refresh(&mut r, &r_on).await;
+    assert_eq!(all_transfers(&r).len(), 1);
+
+    // the freed slot takes a new payment
+    let txid_2 = send_result(&mut s, &s_on, &asset_id, rcp).await.unwrap();
+    refresh(&mut r, &r_on).await;
+    assert_eq!(
+        incoming(&r, Some(&asset_id), TransferStatus::WaitingConfirmations),
+        2
+    );
+
+    // both transfers settle, each credited once
+    refresh(&mut s, &s_on).await;
+    mine().await;
+    refresh(&mut r, &r_on).await;
+    refresh(&mut s, &s_on).await;
+    assert_eq!(sent_status(&s, &txid), TransferStatus::Settled);
+    assert_eq!(sent_status(&s, &txid_2), TransferStatus::Settled);
+    assert_eq!(r.get_asset_balance(asset_id).unwrap().settled, SENT * 2);
+}
+
+/// A transfer that fails after it gets a local transfer is deleted from the proxy, which frees its
+/// quota slot. A failed deletion is retried.
 #[wasm_bindgen_test]
 async fn reusable_invoice_failed_transfer_delete_retried() {
     let _reset = ResetMocks;
@@ -402,21 +491,30 @@ async fn reusable_invoice_failed_transfer_delete_retried() {
         .await
         .unwrap();
     let (bytes, hash) = sent_consignment(&s, &txid, &asset_id);
-    refresh(&mut r, &r_on).await;
-    refresh(&mut s, &s_on).await;
 
-    // The copy passes discovery but fails in processing: its payment is already credited.
-    // The recipient accepts cleartext consignments, so the test can post the copy unchanged.
+    // a copy of the transfer, with another sender key, is discovered along with it and fails in
+    // processing
     post_test_consignment(&data, &bytes, &hash).await;
+    // start the delete count from zero
+    clear_rpc_hooks();
     rpc_fail(PROXY_URL, "transfer.delete");
-    refresh(&mut r, &r_on).await;
+    // proxy IDs sort randomly: a copy that comes first is refused on the next refresh
+    for _ in 0..2 {
+        refresh(&mut r, &r_on).await;
+        if incoming(&r, None, TransferStatus::Failed) > 0 {
+            break;
+        }
+    }
+    // the failed transfer tried a deletion, which failed
+    assert_eq!(rpc_count("transfer.delete"), 1);
+    refresh(&mut s, &s_on).await;
     assert_eq!(incoming(&r, None, TransferStatus::Failed), 1);
     assert!(matches!(
         send_result(&mut s, &s_on, &asset_id, rcp.clone()).await,
         Err(Error::InvoiceQuotaExceeded)
     ));
 
-    // The retried deletion frees the slot for another payment.
+    // discovery retries the deletion of the failed transfer
     clear_rpc_hooks();
     refresh(&mut r, &r_on).await;
     send_result(&mut s, &s_on, &asset_id, rcp).await.unwrap();
@@ -425,14 +523,6 @@ async fn reusable_invoice_failed_transfer_delete_retried() {
         incoming(&r, Some(&asset_id), TransferStatus::WaitingConfirmations),
         2
     );
-
-    // Both payments settle. The copy does not count.
-    refresh(&mut s, &s_on).await;
-    mine().await;
-    refresh(&mut r, &r_on).await;
-    refresh(&mut s, &s_on).await;
-    assert_eq!(sent_status(&s, &txid), TransferStatus::Settled);
-    assert_eq!(r.get_asset_balance(asset_id).unwrap().settled, SENT * 2);
 }
 
 /// A failed consignment download creates no local transfer.
