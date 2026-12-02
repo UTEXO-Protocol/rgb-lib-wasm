@@ -831,6 +831,8 @@ impl WasmWallet {
     /// its proxies).
     /// `assignment` is a JS object like `{ "Fungible": 100 }` or `"NonFungible"`, `"MintRight"`
     /// or `"Any"`.
+    /// `receiveAmountPolicy` is "Whatever", "Exact" or "AtLeast": how the received amount is
+    /// checked. "Exact" and "AtLeast" need a non-zero amount.
     /// `expirationTimestamp` is a UTC timestamp in seconds, as a BigInt or a safe-integer Number.
     /// `transportEndpoints` is a JS array of endpoint strings.
     /// `encryption` is "Required" (default), "Unsupported" or "Optional".
@@ -842,6 +844,11 @@ impl WasmWallet {
         #[wasm_bindgen(unchecked_param_type = "Online | null")] online: JsValue,
         #[wasm_bindgen(js_name = "assetId")] asset_id: Option<String>,
         #[wasm_bindgen(unchecked_param_type = "AssignmentInput")] assignment: JsValue,
+        #[wasm_bindgen(
+            js_name = "receiveAmountPolicy",
+            unchecked_param_type = "ReceiveAmountPolicy"
+        )]
+        receive_amount_policy: JsValue,
         #[wasm_bindgen(
             js_name = "expirationTimestamp",
             unchecked_param_type = "bigint | number"
@@ -864,6 +871,8 @@ impl WasmWallet {
         let online = from_js::<Option<Online>>(online, "Online object")?;
         let expiration_timestamp: u64 = from_js(expiration_timestamp_js, "expiration timestamp")?;
         let assignment: rgb_lib_wasm::Assignment = from_js(assignment, "assignment")?;
+        let receive_amount_policy: rgb_lib_wasm::ReceiveAmountPolicy =
+            from_js(receive_amount_policy, "receiveAmountPolicy")?;
         let transport_endpoints: Vec<String> =
             from_js(transport_endpoints_js, "transport endpoints")?;
         let encryption = parse_encryption(encryption)?;
@@ -874,6 +883,7 @@ impl WasmWallet {
                 online,
                 asset_id,
                 assignment,
+                receive_amount_policy,
                 expiration_timestamp,
                 transport_endpoints,
                 min_confirmations,
@@ -889,6 +899,8 @@ impl WasmWallet {
     ///
     /// `online` is the Online object returned by `goOnline`.
     /// `assignment` is a JS object like `{ "Fungible": 100 }`, `"MintRight"` or `"Any"`.
+    /// `receiveAmountPolicy` is "Whatever", "Exact" or "AtLeast": how the received amount is
+    /// checked. "Exact" and "AtLeast" need a non-zero amount.
     /// `expirationTimestamp` is a UTC timestamp in seconds, as a BigInt or a safe-integer Number.
     /// `encryption` is "Required" (default), "Unsupported" or "Optional".
     /// `quota` is the number of transfers the invoice can receive (default 1).
@@ -900,6 +912,11 @@ impl WasmWallet {
         #[wasm_bindgen(unchecked_param_type = "Online | null")] online: JsValue,
         #[wasm_bindgen(js_name = "assetId")] asset_id: Option<String>,
         #[wasm_bindgen(unchecked_param_type = "AssignmentInput")] assignment: JsValue,
+        #[wasm_bindgen(
+            js_name = "receiveAmountPolicy",
+            unchecked_param_type = "ReceiveAmountPolicy"
+        )]
+        receive_amount_policy: JsValue,
         #[wasm_bindgen(
             js_name = "expirationTimestamp",
             unchecked_param_type = "bigint | number"
@@ -923,6 +940,8 @@ impl WasmWallet {
         let online = from_js::<Option<Online>>(online, "Online object")?;
         let expiration_timestamp: u64 = from_js(expiration_timestamp_js, "expiration timestamp")?;
         let assignment: rgb_lib_wasm::Assignment = from_js(assignment, "assignment")?;
+        let receive_amount_policy: rgb_lib_wasm::ReceiveAmountPolicy =
+            from_js(receive_amount_policy, "receiveAmountPolicy")?;
         let transport_endpoints: Vec<String> =
             from_js(transport_endpoints_js, "transport endpoints")?;
         let encryption = parse_encryption(encryption)?;
@@ -933,6 +952,7 @@ impl WasmWallet {
                 online,
                 asset_id,
                 assignment,
+                receive_amount_policy,
                 expiration_timestamp,
                 transport_endpoints,
                 min_confirmations,

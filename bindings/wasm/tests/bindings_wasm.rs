@@ -81,6 +81,10 @@ fn any() -> JsValue {
     serde_wasm_bindgen::to_value(&Assignment::Any).unwrap()
 }
 
+fn whatever() -> JsValue {
+    JsValue::from_str("Whatever")
+}
+
 fn endpoints() -> JsValue {
     serde_wasm_bindgen::to_value(&vec!["rpc://127.0.0.1:3000/json-rpc"]).unwrap()
 }
@@ -183,6 +187,7 @@ async fn witness_receive_takes_number_and_bigint() {
                 online.clone(),
                 None,
                 any(),
+                whatever(),
                 v,
                 endpoints(),
                 JsValue::from(1),
@@ -217,6 +222,7 @@ async fn receive_rejects_malformed_expiration() {
                 JsValue::NULL,
                 None,
                 any(),
+                whatever(),
                 JsValue::from_str(v),
                 endpoints(),
                 JsValue::from(1),
@@ -248,6 +254,7 @@ async fn receive_takes_an_optional_online_and_an_encryption() {
                 online,
                 None,
                 any(),
+                whatever(),
                 exp.clone(),
                 endpoints(),
                 JsValue::from(1),
@@ -266,6 +273,7 @@ async fn receive_takes_an_optional_online_and_an_encryption() {
             online.clone(),
             None,
             any(),
+            whatever(),
             exp.clone(),
             endpoints(),
             JsValue::from(1),
@@ -282,6 +290,7 @@ async fn receive_takes_an_optional_online_and_an_encryption() {
             online.clone(),
             None,
             any(),
+            whatever(),
             exp.clone(),
             endpoints(),
             JsValue::from(1),
@@ -298,6 +307,7 @@ async fn receive_takes_an_optional_online_and_an_encryption() {
             online.clone(),
             None,
             any(),
+            whatever(),
             exp.clone(),
             endpoints(),
             JsValue::from(1),
@@ -314,6 +324,7 @@ async fn receive_takes_an_optional_online_and_an_encryption() {
                 online.clone(),
                 None,
                 any(),
+                whatever(),
                 exp.clone(),
                 endpoints(),
                 JsValue::from(1),
@@ -325,6 +336,75 @@ async fn receive_takes_an_optional_online_and_an_encryption() {
             .await
             .unwrap();
     }
+}
+
+#[wasm_bindgen_test]
+async fn receive_takes_a_receive_amount_policy() {
+    let wallet = wallet().await;
+    let online = online(&wallet).await;
+    let exp = JsValue::from_f64((now_secs() + 100_000) as f64);
+    let witness = |assignment: JsValue, policy: &str| {
+        wallet.witness_receive(
+            online.clone(),
+            None,
+            assignment,
+            JsValue::from_str(policy),
+            exp.clone(),
+            endpoints(),
+            JsValue::from(1),
+            None,
+            JsValue::UNDEFINED,
+            None,
+            None,
+        )
+    };
+    let e = witness(any(), "Sometimes").await.unwrap_err();
+    assert_eq!(code(&e), "InvalidArgument");
+    assert!(err(e).starts_with("Invalid receiveAmountPolicy:"));
+    // the wallet has no UTXOs, so the refusal also shows the check comes first
+    let e = wallet
+        .blind_receive(
+            online.clone(),
+            None,
+            any(),
+            JsValue::from_str("Exact"),
+            exp.clone(),
+            endpoints(),
+            JsValue::from(1),
+            None,
+            JsValue::UNDEFINED,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), "NoReceiveAmount");
+    assert_declared(ts_decl("RgbLibErrorVariant"), &JsValue::from_str(&code(&e)));
+    let fungible = serde_wasm_bindgen::to_value(&Assignment::Fungible(100)).unwrap();
+    let data = witness(fungible, "AtLeast").await.unwrap();
+    let rid = prop(&data, "recipientId").as_string().unwrap();
+
+    // the policy survives a reload from IndexedDB
+    let fp = prop(&wallet.get_keys().unwrap(), "masterFingerprint")
+        .as_string()
+        .unwrap();
+    wallet.flush().await.unwrap();
+    drop(wallet);
+    let loaded = WasmWallet::load("/tmp/rgb_bindings_test", &fp, None)
+        .await
+        .unwrap();
+    let transfers = loaded
+        .list_transfers(JsValue::from_str("AnyOrNone"), JsValue::from_str("All"))
+        .unwrap();
+    let t = js_sys::Array::from(&transfers)
+        .iter()
+        .find(|t| prop(t, "recipientId").as_string().as_deref() == Some(rid.as_str()))
+        .unwrap();
+    let policy = prop(&t, "receiveAmountPolicy");
+    assert_eq!(policy.as_string().as_deref(), Some("AtLeast"));
+    for name in ["Whatever", "Exact", "AtLeast"] {
+        assert_declared(ts_decl("ReceiveAmountPolicy"), &JsValue::from_str(name));
+    }
+    assert!(ts_decl("Transfer").contains("receiveAmountPolicy: ReceiveAmountPolicy | null;"));
 }
 
 #[wasm_bindgen_test]
@@ -360,6 +440,7 @@ async fn address_reuse_settings_and_parameter() {
             JsValue::NULL,
             None,
             any(),
+            whatever(),
             exp,
             no_endpoints,
             JsValue::from(1),
@@ -1351,6 +1432,7 @@ async fn inflate_begin_returns_result_object() {
             prop(&res, "batchTransferIdx").as_f64()
         );
         assert_eq!(prop(&t, "kind").as_string().as_deref(), Some("Inflation"));
+        assert!(prop(&t, "receiveAmountPolicy").is_null());
         let psbt: js_sys::Uint8Array = prop(&t, "psbt").dyn_into().unwrap();
         assert_eq!(psbt.to_vec(), begin_psbt);
     }
@@ -1410,6 +1492,7 @@ async fn send_begin_takes_amount_sat_as_number_and_bigint() {
             receiver_online,
             None,
             any(),
+            whatever(),
             (now_secs() + 100_000).into(),
             endpoints(),
             JsValue::from(1),
@@ -1519,6 +1602,7 @@ async fn begun_send_and_burn_survive_reload_in_camel_case() {
             receiver_online,
             None,
             any(),
+            whatever(),
             (now_secs() + 100_000).into(),
             endpoints(),
             JsValue::from(1),
@@ -2178,6 +2262,7 @@ async fn refresh_reports_proxy_failures_to_js() {
                 online.clone(),
                 None,
                 any(),
+                whatever(),
                 (now_secs() + 100_000).into(),
                 eps,
                 JsValue::from(1),
@@ -2470,6 +2555,7 @@ async fn signal_already_aborted_stops_every_call() {
                 o(),
                 None,
                 any(),
+                whatever(),
                 0.into(),
                 endpoints(),
                 JsValue::from(1),
@@ -2484,6 +2570,7 @@ async fn signal_already_aborted_stops_every_call() {
                 o(),
                 None,
                 any(),
+                whatever(),
                 0.into(),
                 endpoints(),
                 JsValue::from(1),
@@ -2845,6 +2932,7 @@ async fn backup_store_backup_and_restore() {
             online,
             None,
             any(),
+            whatever(),
             exp,
             endpoints(),
             JsValue::from(1),
@@ -3120,22 +3208,22 @@ async fn integer_arguments_out_of_range_are_refused() {
         ),
         (
             "blindReceive",
-            r#"[null,null,"Any",4000000000,[],256]"#,
+            r#"[null,null,"Any","Whatever",4000000000,[],256]"#,
             "minConfirmations",
         ),
         (
             "blindReceive",
-            r#"[null,null,"Any",4000000000,[],1,null,4294967297]"#,
+            r#"[null,null,"Any","Whatever",4000000000,[],1,null,4294967297]"#,
             "quota",
         ),
         (
             "witnessReceive",
-            r#"[null,null,"Any",4000000000,[],256]"#,
+            r#"[null,null,"Any","Whatever",4000000000,[],256]"#,
             "minConfirmations",
         ),
         (
             "witnessReceive",
-            r#"[null,null,"Any",4000000000,[],1,null,4294967297]"#,
+            r#"[null,null,"Any","Whatever",4000000000,[],1,null,4294967297]"#,
             "quota",
         ),
         ("deleteTransfers", "[4294967297,false]", "batchTransferIdx"),

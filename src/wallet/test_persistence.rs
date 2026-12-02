@@ -271,7 +271,7 @@ mod backup_store {
     use rgb_lib_wasm::wallet::idb_store::{load_snapshot, save_snapshot};
     use rgb_lib_wasm::wallet::vss::{VssBackupConfig, VssStore};
     use rgb_lib_wasm::wallet::{AssetFilter, SinglesigKeys, TransferScope, Wallet};
-    use rgb_lib_wasm::{Assignment, BitcoinNetwork, Error};
+    use rgb_lib_wasm::{Assignment, BitcoinNetwork, Error, ReceiveAmountPolicy};
     use utils::{
         PROXY_URL, VSS_SERVER_URL, config_data, default_rcv_expiration, go_online_options,
         transport_endpoint,
@@ -339,6 +339,7 @@ mod backup_store {
                 Some(online),
                 None,
                 Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
                 default_rcv_expiration(),
                 vec![transport_endpoint(PROXY_URL)],
                 1,

@@ -177,7 +177,7 @@ const wallet = await Wallet.create(walletData, walletKeys);</code>
       <span class="step-title">Receive Assets</span>
       <p>Generate a blind or witness receive to accept incoming RGB transfers.</p>
       <code class="snippet">const receive = await wallet.blindReceive(
-  online, null, "Any", Math.floor(Date.now() / 1000) + 86400, ["rpc://127.0.0.1:3000/json-rpc"], 1, null
+  online, null, "Any", "Whatever", Math.floor(Date.now() / 1000) + 86400, ["rpc://127.0.0.1:3000/json-rpc"], 1, null
 );</code>
     </div>
   </div>
@@ -340,13 +340,13 @@ bash tests/regtest.sh stop</pre>
 
         // Step 9: Blind receive
         log('[9/12] Creating blind receive...', 'log-info');
-        const blindRecv = await wallet.blindReceive(online, null, 'Any', Math.floor(Date.now() / 1000) + 86400, ['rpc://127.0.0.1:3000/json-rpc'], 1, null);
+        const blindRecv = await wallet.blindReceive(online, null, 'Any', 'Whatever', Math.floor(Date.now() / 1000) + 86400, ['rpc://127.0.0.1:3000/json-rpc'], 1, null);
         append('[9/12] Blind receive invoice: ' + blindRecv.invoice.substring(0, 40) + '...');
         log('[9/12] Blind receive created', 'log-ok');
 
         // Step 10: Witness receive
         log('[10/12] Creating witness receive...', 'log-info');
-        const witnessRecv = await wallet.witnessReceive(online, null, { Fungible: 100 }, Math.floor(Date.now() / 1000) + 86400, ['rpc://127.0.0.1:3000/json-rpc'], 1, null);
+        const witnessRecv = await wallet.witnessReceive(online, null, { Fungible: 100 }, 'Whatever', Math.floor(Date.now() / 1000) + 86400, ['rpc://127.0.0.1:3000/json-rpc'], 1, null);
         append('[10/12] Witness receive invoice: ' + witnessRecv.invoice.substring(0, 40) + '...');
         log('[10/12] Witness receive created', 'log-ok');
 

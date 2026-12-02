@@ -692,18 +692,24 @@ async fn witness_status(
     Ok(Ok(WitnessStatus::Resolved(tx, ord)))
 }
 
-/// Whether a received mint pays what the invoice requests. A mint pays only a fungible amount.
-fn mint_pays_requested(requested: Option<&Assignment>, received: u64) -> bool {
-    match requested {
-        Some(Assignment::Fungible(requested)) if *requested > 0 => received == *requested,
-        Some(Assignment::Fungible(_) | Assignment::Any) | None => true,
-        Some(_) => false,
+/// Whether a received assignment has the type of the requested one and an amount the policy
+/// accepts. A requested amount of zero accepts any amount.
+fn received_matches_requested(
+    requested: &Assignment,
+    receive_amount_policy: ReceiveAmountPolicy,
+    received: &Assignment,
+) -> bool {
+    if std::mem::discriminant(received) != std::mem::discriminant(requested) {
+        return false;
     }
-}
-
-/// Whether a received assignment has the type of the requested one. The amount is not checked.
-fn received_matches_requested(requested: &Assignment, received: &Assignment) -> bool {
-    std::mem::discriminant(received) == std::mem::discriminant(requested)
+    let Some(requested_amt) = requested.requested_amount() else {
+        return true;
+    };
+    match receive_amount_policy {
+        ReceiveAmountPolicy::Whatever => true,
+        ReceiveAmountPolicy::Exact => received.amount() == Some(requested_amt),
+        ReceiveAmountPolicy::AtLeast => received.amount().is_some_and(|a| a >= requested_amt),
+    }
 }
 
 /// Whether a receive lookup failed for a transport or protocol reason.
@@ -6128,6 +6134,7 @@ impl Wallet {
         let transfer_idx = self.database.set_transfer(DbTransferActMod {
             asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
             requested_assignment: ActiveValue::Set(first.requested_assignment.clone()),
+            receive_amount_policy: ActiveValue::Set(first.receive_amount_policy),
             incoming: ActiveValue::Set(true),
             recipient_id: ActiveValue::Set(Some(recipient_id.clone())),
             recipient_type: ActiveValue::Set(Some(recipient_type)),
@@ -6477,20 +6484,39 @@ impl Wallet {
                 .await;
         }
 
-        // Refuse an assignment of a type the invoice does not request. A donation is already
-        // broadcast: a refusal does not stop it.
+        // The mint that pays this recipient, not a mint in its history.
+        let paying_opid = paying_mint_opid(
+            asset_schema,
+            paying_bundle,
+            receiving.keys().map(|opout| opout.op),
+        );
+
+        // Refuse an assignment of a type the invoice does not request, or an amount its receive
+        // amount policy refuses. A mint must pay the requested amount exactly, because its lock
+        // must equal the amount minted. A donation is already broadcast: a refusal does not stop it.
         let donation_tx = Self::donation_signed_tx(&paying_bundle.tx);
-        if donation_tx.is_none()
+        let receive_amount_policy = if paying_opid.is_some() {
+            Some(ReceiveAmountPolicy::Exact)
+        } else if donation_tx.is_some() {
+            None
+        } else {
+            Some(
+                transfer
+                    .receive_amount_policy
+                    .unwrap_or(ReceiveAmountPolicy::Whatever),
+            )
+        };
+        if let Some(policy) = receive_amount_policy
             && let Some(requested) = transfer
                 .requested_assignment
                 .as_ref()
                 .filter(|a| **a != Assignment::Any)
             && let Some(received) = receiving.values().next()
-            && !received_matches_requested(requested, received)
+            && !received_matches_requested(requested, policy, received)
         {
             error!(
                 self.logger,
-                "Received {received:?}, requested {requested:?}"
+                "Received {received:?}, requested {requested:?} with policy {policy:?}"
             );
             return self
                 ._refuse_consignment_async(
@@ -6503,14 +6529,10 @@ impl Wallet {
                 .await;
         }
 
-        // the mint that pays this recipient, not a mint in its history. Its lock must equal the
-        // amount received. All of that amount must come from this mint and match the invoice.
+        // The mint that pays this recipient. Its lock must equal the amount received, and all of
+        // that amount must come from this mint.
         let mut paying_claim = None;
-        if let Some(paying_opid) = paying_mint_opid(
-            asset_schema,
-            paying_bundle,
-            receiving.keys().map(|opout| opout.op),
-        ) {
+        if let Some(paying_opid) = paying_opid {
             let claim = claims.as_ref().and_then(|p| {
                 p.claims
                     .iter()
@@ -6523,21 +6545,6 @@ impl Wallet {
                 error!(
                     self.logger,
                     "Mint of {minted:?} pays this recipient {received} from it, refusing it"
-                );
-                return self
-                    ._refuse_consignment_async(
-                        data,
-                        transfer,
-                        recipient_seed,
-                        updated_batch_transfer,
-                        mint_known,
-                    )
-                    .await;
-            }
-            if !mint_pays_requested(transfer.requested_assignment.as_ref(), received) {
-                error!(
-                    self.logger,
-                    "Mint pays this recipient {received}, not the amount its invoice requests"
                 );
                 return self
                     ._refuse_consignment_async(
@@ -19426,29 +19433,6 @@ mod bfa_tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn mint_pays_requested_follows_the_invoice() {
-        let pays = |requested: Option<Assignment>| mint_pays_requested(requested.as_ref(), 100);
-        for requested in [
-            Some(Assignment::Fungible(100)),
-            Some(Assignment::Fungible(0)),
-            Some(Assignment::Any),
-            None,
-        ] {
-            assert!(pays(requested.clone()), "{requested:?}");
-        }
-        for requested in [
-            Assignment::Fungible(99),
-            Assignment::LinkRight,
-            Assignment::InflationRight(100),
-            Assignment::NonFungible,
-            Assignment::MintRight,
-        ] {
-            assert!(!pays(Some(requested.clone())), "{requested:?}");
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
     fn bfa_known_circulating_supply_kept_when_unread() {
         use crate::api::evm::tests::{block_on, mock_rpc};
         use crate::database::memory_db::{ActiveValue, DbAssetActMod};
@@ -20450,6 +20434,7 @@ mod bfa_tests {
                 Some(wrong.clone()),
                 None,
                 Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
                 exp,
                 vec![s!("")],
                 1,
@@ -20461,6 +20446,7 @@ mod bfa_tests {
                 Some(wrong.clone()),
                 None,
                 Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
                 exp,
                 vec![s!("")],
                 1,
@@ -21051,26 +21037,46 @@ mod recipient_checks_tests {
     }
 
     #[test]
-    fn received_matches_requested_compares_types() {
-        let check = |requested: Assignment, received: Assignment| {
-            received_matches_requested(&requested, &received)
-        };
+    fn received_matches_requested_follows_the_policy() {
+        use ReceiveAmountPolicy::*;
+        let check = received_matches_requested;
 
-        // Another type does not match, whatever the amount.
-        assert!(!check(
-            Assignment::Fungible(66),
-            Assignment::InflationRight(66)
-        ));
-        assert!(!check(Assignment::Fungible(66), Assignment::NonFungible));
-        assert!(!check(
-            Assignment::InflationRight(5),
-            Assignment::Fungible(5)
-        ));
-        assert!(!check(Assignment::NonFungible, Assignment::Fungible(1)));
+        // Each row is the received amount and the result for Whatever, Exact and AtLeast.
+        for (amount, whatever, exact, at_least) in [
+            (65, true, false, false),
+            (66, true, true, true),
+            (67, true, false, true),
+        ] {
+            for assignment in [
+                Assignment::Fungible as fn(u64) -> Assignment,
+                Assignment::InflationRight,
+            ] {
+                let (requested, received) = (assignment(66), assignment(amount));
+                assert_eq!(check(&requested, Whatever, &received), whatever);
+                assert_eq!(check(&requested, Exact, &received), exact);
+                assert_eq!(check(&requested, AtLeast, &received), at_least);
+            }
+        }
 
-        // The same type matches, whatever the amount.
-        assert!(check(Assignment::NonFungible, Assignment::NonFungible));
-        assert!(check(Assignment::Fungible(66), Assignment::Fungible(1)));
+        for policy in [Whatever, Exact, AtLeast] {
+            // No requested amount accepts any amount.
+            let any_amount = Assignment::Fungible(0);
+            assert!(check(&any_amount, policy, &Assignment::Fungible(1)));
+
+            // Another type does not match, whatever the amount.
+            for (requested, received) in [
+                (Assignment::Fungible(66), Assignment::InflationRight(66)),
+                (Assignment::Fungible(66), Assignment::NonFungible),
+                (Assignment::InflationRight(5), Assignment::Fungible(5)),
+                (Assignment::NonFungible, Assignment::Fungible(1)),
+            ] {
+                assert!(!check(&requested, policy, &received), "{policy:?}");
+            }
+        }
+
+        // The same type with no amount matches.
+        let nft = Assignment::NonFungible;
+        assert!(check(&nft, Whatever, &nft));
     }
 }
 

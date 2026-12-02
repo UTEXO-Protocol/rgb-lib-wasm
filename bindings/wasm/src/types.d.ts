@@ -100,6 +100,7 @@ export type RgbLibErrorVariant =
         | "NoIssuanceAmounts"
         | "NoMaxAllocationsPerUtxo"
         | "NoMintRights"
+        | "NoReceiveAmount"
         | "NoRejectListResolver"
         | "NoSupportedSchemas"
         | "NoValidTransportEndpoint"
@@ -246,6 +247,7 @@ export type BitcoinNetwork = "Mainnet" | "Testnet" | "Testnet4" | "Signet" | "Re
 export type WitnessVersion = "SegWitV0" | "Taproot";
 export type DatabaseType = "Sqlite";
 export type Encryption = "Required" | "Unsupported" | "Optional";
+export type ReceiveAmountPolicy = "Whatever" | "Exact" | "AtLeast";
 export type TransportType = "JsonRpc";
 export type RecipientType = "Blind" | "Witness";
 export type IndexerProtocol = "Esplora";
@@ -453,6 +455,7 @@ export interface Transfer {
     updatedAt: bigint;
     status: TransferStatus;
     requestedAssignment: Assignment | null;
+    receiveAmountPolicy: ReceiveAmountPolicy | null;
     assignments: Assignment[];
     kind: TransferKind;
     txid: string | null;

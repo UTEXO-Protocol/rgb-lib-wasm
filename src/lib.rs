@@ -67,8 +67,8 @@ pub use rgbstd::{
 
 pub use crate::{
     database::enums::{
-        AssetSchema, Assignment, Encryption, TransferStatus, TransportType, TypeOfAssignment,
-        TypeOfTransition, WalletTransactionType,
+        AssetSchema, Assignment, Encryption, ReceiveAmountPolicy, TransferStatus, TransportType,
+        TypeOfAssignment, TypeOfTransition, WalletTransactionType,
     },
     error::Error,
     no_wallet::BitcoinNetwork,

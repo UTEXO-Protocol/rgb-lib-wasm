@@ -10,7 +10,9 @@ use crate::wallet::{
     AssetFilter, Online, ReceiveData, Recipient, SyncKeychain, SyncOptions, SyncStrategy, Transfer,
     TransferScope, Wallet,
 };
-use crate::{Assignment, Encryption, Error, TransferKind, TransferStatus, sha256_digest};
+use crate::{
+    Assignment, Encryption, Error, ReceiveAmountPolicy, TransferKind, TransferStatus, sha256_digest,
+};
 
 const AMOUNT: u64 = 1000;
 const SENT: u64 = 66;
@@ -32,6 +34,7 @@ async fn reusable_receive(
                 online,
                 None,
                 Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
                 expiration,
                 endpoints,
                 1,
@@ -46,6 +49,7 @@ async fn reusable_receive(
                 online,
                 None,
                 Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
                 expiration,
                 endpoints,
                 1,
@@ -261,6 +265,68 @@ async fn send_twice_to_reusable_invoice(witness: bool) {
     let balance = r.get_asset_balance(asset_id).unwrap();
     assert_eq!(balance.settled, SENT * 2);
     assert_eq!(balance.spendable, SENT * 2);
+}
+
+/// Each transfer to a reusable invoice is checked against its receive amount policy.
+#[wasm_bindgen_test]
+async fn reusable_invoice_receive_amount_policy() {
+    let _reset = ResetMocks;
+    let (mut s, s_on) = nia_wallet(5).await;
+    let (mut r, r_on) = nia_wallet(3).await;
+    // an allocation per transfer, as the change of a pending transfer is not spendable yet
+    let asset_id = issue(&s, vec![AMOUNT, AMOUNT * 2, AMOUNT * 3]);
+    let data = r
+        .blind_receive(
+            Some(r_on.clone()),
+            None,
+            Assignment::Fungible(SENT),
+            ReceiveAmountPolicy::Exact,
+            default_rcv_expiration(),
+            vec![transport_endpoint(PROXY_URL)],
+            1,
+            None,
+            Some(3),
+        )
+        .await
+        .unwrap();
+    register_receive(&data, Encryption::Required);
+
+    // the 1st and 3rd transfers pay the requested amount and are accepted, the 2nd pays another
+    // amount and is refused
+    let mut txids = vec![];
+    for (amount, status) in [
+        (SENT, TransferStatus::WaitingConfirmations),
+        (SENT + 1, TransferStatus::Failed),
+        (SENT, TransferStatus::WaitingConfirmations),
+    ] {
+        let rcp = recipient(&data.recipient_id, amount, None, PROXY_URL);
+        let txid = send_result(&mut s, &s_on, &asset_id, rcp).await.unwrap();
+        refresh(&mut r, &r_on).await;
+        refresh(&mut s, &s_on).await;
+        assert_eq!(sent_status(&s, &txid), status);
+        txids.push(txid);
+    }
+    let failed: Vec<_> = all_transfers(&r)
+        .into_iter()
+        .filter(|t| t.kind == TransferKind::ReceiveBlind && t.status == TransferStatus::Failed)
+        .collect();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(
+        failed[0].receive_amount_policy,
+        Some(ReceiveAmountPolicy::Exact)
+    );
+
+    // the 1st and 3rd transfers settle
+    mine().await;
+    refresh(&mut r, &r_on).await;
+    refresh(&mut s, &s_on).await;
+    assert_eq!(sent_status(&s, &txids[0]), TransferStatus::Settled);
+    assert_eq!(sent_status(&s, &txids[2]), TransferStatus::Settled);
+    assert_eq!(incoming(&r, Some(&asset_id), TransferStatus::Settled), 2);
+    let mut settled = all_transfers(&r)
+        .into_iter()
+        .filter(|t| t.kind == TransferKind::ReceiveBlind && t.status == TransferStatus::Settled);
+    assert!(settled.all(|t| t.assignments == vec![Assignment::Fungible(SENT)]));
 }
 
 #[wasm_bindgen_test]

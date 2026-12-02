@@ -24,8 +24,8 @@ use crate::wallet::{
 };
 use crate::{
     AbortController, AssetSchema, Assignment, Attachment, BitcoinNetwork, Bytes32, Encryption,
-    Error, MediaType, RgbTransfer, SpvProof, TransferKind, TransferStatus, TypeOfTransition,
-    WitnessBundle, sha256_digest,
+    Error, MediaType, ReceiveAmountPolicy, RgbTransfer, SpvProof, TransferKind, TransferStatus,
+    TypeOfTransition, WitnessBundle, sha256_digest,
 };
 use amplify::confinement::Confined;
 use bdk_wallet::bitcoin::absolute::LockTime;
@@ -1710,6 +1710,76 @@ async fn receive_assignment_of_another_type() {
     assert_eq!(t.assignments, vec![Assignment::InflationRight(amount)]);
 }
 
+// a received amount is checked according to the receive amount policy
+#[wasm_bindgen_test]
+async fn receive_amount_policy() {
+    use ReceiveAmountPolicy::*;
+    let amount = 66;
+    let (mut a, a_on) = nia_wallet(5).await;
+    let (mut r, r_on) = nia_wallet(3).await;
+    let asset_id = issue(&a, vec![AMOUNT]);
+    let rcv = async |r: &mut Wallet, witness: bool, policy| {
+        let assignment = Assignment::Fungible(amount);
+        let data = rcv_with_policy(r, &r_on, witness, assignment, policy);
+        data.await.unwrap().recipient_id
+    };
+    let pay = async |a: &mut Wallet, recipients: Vec<Recipient>| {
+        let map = HashMap::from([(asset_id.clone(), recipients)]);
+        let unsigned = begin_map(a, &a_on, map, false).await.unwrap();
+        let signed = a.sign_psbt(unsigned, None).unwrap();
+        a.send_end(a_on.clone(), signed).await.unwrap().txid
+    };
+    let blind = |rid: &str, amt| recipient(rid, amt, None, PROXY_URL);
+    let witness = |rid: &str, amt| recipient(rid, amt, Some(1000), PROXY_URL);
+
+    // refused: exact underpaid (blind), exact overpaid (witness), at least underpaid (witness)
+    let exact_under = rcv(&mut r, false, Exact).await;
+    let exact_over = rcv(&mut r, true, Exact).await;
+    let at_least_under = rcv(&mut r, true, AtLeast).await;
+    let recipients = vec![
+        blind(&exact_under, amount - 1),
+        witness(&exact_over, amount + 1),
+        witness(&at_least_under, amount - 1),
+    ];
+    let txid = pay(&mut a, recipients).await;
+    refresh(&mut r, &r_on).await;
+    for (rid, policy) in [
+        (&exact_under, Exact),
+        (&exact_over, Exact),
+        (&at_least_under, AtLeast),
+    ] {
+        let t = transfer_of(&r, rid);
+        assert_eq!(t.status, TransferStatus::Failed);
+        assert_eq!(t.receive_amount_policy, Some(policy));
+    }
+    refresh(&mut a, &a_on).await;
+    assert_eq!(sent(&a, &txid).status, TransferStatus::Failed);
+
+    // accepted: exact (blind), at least overpaid (witness), whatever underpaid (witness)
+    let exact = rcv(&mut r, false, Exact).await;
+    let at_least_over = rcv(&mut r, true, AtLeast).await;
+    let whatever_under = rcv(&mut r, true, Whatever).await;
+    let recipients = vec![
+        blind(&exact, amount),
+        witness(&at_least_over, amount + 1),
+        witness(&whatever_under, amount - 1),
+    ];
+    let txid = pay(&mut a, recipients).await;
+    settle_both(&mut a, &a_on, &mut r, &r_on).await;
+    for (rid, paid) in [
+        (&exact, amount),
+        (&at_least_over, amount + 1),
+        (&whatever_under, amount - 1),
+    ] {
+        let t = transfer_of(&r, rid);
+        assert_eq!(t.status, TransferStatus::Settled);
+        assert_eq!(t.assignments, vec![Assignment::Fungible(paid)]);
+    }
+    assert_eq!(sent(&a, &txid).status, TransferStatus::Settled);
+    let balance = r.get_asset_balance(asset_id.clone()).unwrap();
+    assert_eq!(balance.settled, amount * 3);
+}
+
 pub(super) fn consignment(wallet: &Wallet, asset_id: &str, txid: &str) -> RgbTransfer {
     let bytes = &wallet.transfer_artifacts[txid].consignment_bytes.borrow()[asset_id].clone();
     RgbTransfer::load(&bytes[..]).unwrap()
@@ -2452,6 +2522,7 @@ async fn park_on_safe_height(
             Some(r_on.clone()),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
             vec![transport_endpoint(PROXY_URL)],
             2,
@@ -3169,6 +3240,7 @@ async fn min_confirmations() {
                 Some(r_on.clone()),
                 None,
                 Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
                 default_rcv_expiration(),
                 vec![transport_endpoint(PROXY_URL)],
                 min_conf,

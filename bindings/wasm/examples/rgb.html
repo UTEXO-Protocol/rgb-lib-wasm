@@ -797,7 +797,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       const minConf = parseInt(document.getElementById('recv-min-conf').value, 10) || 1;
       try {
         log('blindReceive...', 'log-warn');
-        const data = await state.wallet.blindReceive(state.online, assetId, assignment, expiration, endpoints, minConf, null);
+        const data = await state.wallet.blindReceive(state.online, assetId, assignment, 'Whatever', expiration, endpoints, minConf, null);
         showJson('recv-output', 'recv-result', data);
         log('blindReceive OK', 'log-ok');
       } catch (e) {
@@ -818,7 +818,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       const minConf = parseInt(document.getElementById('recv-min-conf').value, 10) || 1;
       try {
         log('witnessReceive...', 'log-warn');
-        const data = await state.wallet.witnessReceive(state.online, assetId, assignment, expiration, endpoints, minConf, null);
+        const data = await state.wallet.witnessReceive(state.online, assetId, assignment, 'Whatever', expiration, endpoints, minConf, null);
         showJson('recv-output', 'recv-result', data);
         log('witnessReceive OK', 'log-ok');
       } catch (e) {

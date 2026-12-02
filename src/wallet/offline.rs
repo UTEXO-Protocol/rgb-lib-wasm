@@ -511,6 +511,7 @@ pub struct ReceiveData {
 pub(crate) struct ReceiveDataInternal {
     asset_id: Option<String>,
     detected_assignment: Assignment,
+    receive_amount_policy: ReceiveAmountPolicy,
     invoice_string: String,
     recipient_id: String,
     endpoints: Vec<String>,
@@ -842,6 +843,11 @@ pub struct Transfer {
     pub status: TransferStatus,
     /// Requested RGB assignment
     pub requested_assignment: Option<Assignment>,
+    /// Receive amount policy set when creating the receive, not part of the invoice (a mint is
+    /// always checked as [`ReceiveAmountPolicy::Exact`], a donation isn't checked):
+    /// set for receives ([`TransferKind::ReceiveBlind`], [`TransferKind::ReceiveWitness`]), `None`
+    /// for the others, which are checked as [`ReceiveAmountPolicy::Whatever`]
+    pub receive_amount_policy: Option<ReceiveAmountPolicy>,
     /// RGB assignmnents
     pub assignments: Vec<Assignment>,
     /// Type of the transfer
@@ -883,6 +889,7 @@ impl Transfer {
             updated_at: td.updated_at,
             status: td.status,
             requested_assignment: x.requested_assignment.clone(),
+            receive_amount_policy: x.receive_amount_policy,
             assignments: td.assignments,
             kind: td.kind,
             txid: td.txid,
@@ -4066,6 +4073,7 @@ impl Wallet {
         online: Option<Online>,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
         expiration_timestamp: i64,
         transport_endpoints: Vec<String>,
         recipient_type: RecipientType,
@@ -4099,6 +4107,11 @@ impl Wallet {
             return Err(Error::UnsupportedAddressReuse {
                 details: s!("a witness receive reusing an address requires transport endpoints"),
             });
+        }
+        if receive_amount_policy != ReceiveAmountPolicy::Whatever
+            && assignment.requested_amount().is_none()
+        {
+            return Err(Error::NoReceiveAmount);
         }
         // The blinded UTXO needs one allocation for each transfer.
         if recipient_type == RecipientType::Blind && quota > self.max_utxo_allocations() {
@@ -4349,6 +4362,7 @@ impl Wallet {
             Ok(ReceiveDataInternal {
                 asset_id,
                 detected_assignment,
+                receive_amount_policy,
                 invoice_string,
                 recipient_id,
                 endpoints,
@@ -4481,6 +4495,7 @@ impl Wallet {
             invoice_string: ActiveValue::Set(Some(data.invoice_string.clone())),
             recipient_pubkey: ActiveValue::Set(Some(data.recipient_pubkey.clone())),
             recipient_encryption: ActiveValue::Set(data.encryption),
+            receive_amount_policy: ActiveValue::Set(Some(data.receive_amount_policy)),
             ..Default::default()
         };
         let transfer_idx = self.database.set_transfer(transfer)?;
@@ -4518,9 +4533,10 @@ impl Wallet {
     /// An optional asset ID can be specified, which will be embedded in the invoice, resulting in
     /// the refusal of the transfer if the asset doesn't match.
     ///
-    /// An optional amount can be specified, which will be embedded in the invoice. It will not be
-    /// checked when accepting the transfer. Received assignments of a type other than the
-    /// requested one are refused (unless [`Assignment::Any`] is requested).
+    /// An optional amount can be specified, which will be embedded in the invoice. The received
+    /// amount is checked according to the `receive_amount_policy` (see [`ReceiveAmountPolicy`]).
+    /// Received assignments of a type other than the requested one are refused (unless
+    /// [`Assignment::Any`] is requested).
     ///
     /// A UTXO holds at most one mint right of an asset. An [`Assignment::MintRight`] invoice blinds
     /// a UTXO that holds no mint right and is not due to receive one. The wallet refuses a transfer
@@ -4556,6 +4572,7 @@ impl Wallet {
         online: Option<Online>,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
@@ -4568,6 +4585,7 @@ impl Wallet {
                 online,
                 asset_id,
                 assignment,
+                receive_amount_policy,
                 expiration_timestamp,
                 transport_endpoints,
                 min_confirmations,
@@ -4584,6 +4602,7 @@ impl Wallet {
         online: Option<Online>,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
@@ -4602,6 +4621,7 @@ impl Wallet {
                 online,
                 asset_id,
                 assignment,
+                receive_amount_policy,
                 expiration_timestamp as i64,
                 transport_endpoints,
                 RecipientType::Blind,
@@ -4630,9 +4650,10 @@ impl Wallet {
     /// An optional asset ID can be specified, which will be embedded in the invoice, resulting in
     /// the refusal of the transfer if the asset doesn't match.
     ///
-    /// An optional amount can be specified, which will be embedded in the invoice. It will not be
-    /// checked when accepting the transfer. Received assignments of a type other than the
-    /// requested one are refused (unless [`Assignment::Any`] is requested).
+    /// An optional amount can be specified, which will be embedded in the invoice. The received
+    /// amount is checked according to the `receive_amount_policy` (see [`ReceiveAmountPolicy`]).
+    /// Received assignments of a type other than the requested one are refused (unless
+    /// [`Assignment::Any`] is requested).
     ///
     /// An expiration UTC timestamp must be specified, which will set the expiration of the
     /// invoice and the transfer.
@@ -4671,6 +4692,7 @@ impl Wallet {
         online: Option<Online>,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
@@ -4684,6 +4706,7 @@ impl Wallet {
                 online,
                 asset_id,
                 assignment,
+                receive_amount_policy,
                 expiration_timestamp,
                 transport_endpoints,
                 min_confirmations,
@@ -4701,6 +4724,7 @@ impl Wallet {
         online: Option<Online>,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
@@ -4720,6 +4744,7 @@ impl Wallet {
                 online,
                 asset_id,
                 assignment,
+                receive_amount_policy,
                 expiration_timestamp as i64,
                 transport_endpoints,
                 RecipientType::Witness,
@@ -6228,6 +6253,7 @@ mod receive_expiration_tests {
                 Some(online.clone()),
                 None,
                 Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
                 expiration,
                 vec![format!("rpc://{}", server.host_with_port())],
                 1,
@@ -6251,6 +6277,7 @@ mod receive_expiration_tests {
             Some(online),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             now().unix_timestamp() as u64 + 100_000,
             vec![s!("rpc://a"), s!("rpc://b"), s!("rpc://c"), s!("")],
             1,
@@ -6275,6 +6302,7 @@ mod receive_expiration_tests {
                 None,
                 None,
                 Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
                 exp,
                 vec![s!("rpc://127.0.0.1")],
                 1,
@@ -6286,6 +6314,7 @@ mod receive_expiration_tests {
                 None,
                 None,
                 Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
                 exp,
                 vec![s!("rpc://127.0.0.1")],
                 1,
@@ -6309,7 +6338,8 @@ mod receive_expiration_tests {
             crate::block_on(wallet.create_receive_data(
                 Some(online.clone()),
                 None,
-                Assignment::Any,
+                Assignment::Fungible(100),
+                ReceiveAmountPolicy::Exact,
                 exp,
                 vec![format!("rpc://{}", server.host_with_port())],
                 RecipientType::Witness,
@@ -6370,6 +6400,7 @@ mod receive_expiration_tests {
                         online,
                         None,
                         Assignment::Any,
+                        ReceiveAmountPolicy::Whatever,
                         exp,
                         endpoints,
                         1,
@@ -6383,6 +6414,7 @@ mod receive_expiration_tests {
                         online,
                         None,
                         Assignment::Any,
+                        ReceiveAmountPolicy::Whatever,
                         exp,
                         endpoints,
                         1,
@@ -6430,6 +6462,7 @@ mod receive_expiration_tests {
             Some(online),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             exp,
             endpoints,
             recipient_type,
@@ -6541,6 +6574,7 @@ mod receive_expiration_tests {
             Some(online.clone()),
             None,
             Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
             exp,
             vec![
                 format!("rpc://{}", server.host_with_port()),
@@ -6587,6 +6621,7 @@ mod receive_expiration_tests {
                 Some(online.clone()),
                 None,
                 Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
                 exp,
                 vec![format!("rpc://{}", server.host_with_port())],
                 RecipientType::Blind,
@@ -6623,6 +6658,7 @@ mod receive_expiration_tests {
         blind: bool,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
     ) -> Result<ReceiveData, Error> {
         let exp = now().unix_timestamp() as u64 + 100_000;
         let endpoints = vec![format!("rpc://{}", server.host_with_port())];
@@ -6631,6 +6667,7 @@ mod receive_expiration_tests {
                 Some(online),
                 asset_id,
                 assignment,
+                receive_amount_policy,
                 exp,
                 endpoints,
                 1,
@@ -6642,6 +6679,7 @@ mod receive_expiration_tests {
                 Some(online),
                 asset_id,
                 assignment,
+                receive_amount_policy,
                 exp,
                 endpoints,
                 1,
@@ -6660,8 +6698,17 @@ mod receive_expiration_tests {
         let (server, _mocks) = proxy_with_quota(1, 100);
         let input = seed_txo(&wallet, &"22".repeat(32), 0);
         let batch = pending_send_on(&wallet, &[(input, Assignment::Fungible(1000))]);
-        let blind =
-            |wallet: &mut Wallet| receive(wallet, online, &server, true, None, Assignment::Any);
+        let blind = |wallet: &mut Wallet| {
+            receive(
+                wallet,
+                online,
+                &server,
+                true,
+                None,
+                Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
+            )
+        };
         assert!(matches!(
             blind(&mut wallet),
             Err(Error::InsufficientAllocationSlots)
@@ -6758,6 +6805,11 @@ mod receive_expiration_tests {
         for (request, expected) in table {
             for (asset_id, expected) in assets.iter().zip(expected) {
                 for blind in [true, false] {
+                    let policy = if request.requested_amount().is_some() {
+                        ReceiveAmountPolicy::Exact
+                    } else {
+                        ReceiveAmountPolicy::Whatever
+                    };
                     let res = receive(
                         &mut wallet,
                         online,
@@ -6765,6 +6817,7 @@ mod receive_expiration_tests {
                         blind,
                         asset_id.clone(),
                         request.clone(),
+                        policy,
                     );
                     let case = format!("{request:?} {asset_id:?} blind {blind}");
                     let Some(expected) = expected.clone() else {
@@ -6782,6 +6835,7 @@ mod receive_expiration_tests {
                         .find(|t| t.recipient_id.as_deref() == Some(data.recipient_id.as_str()))
                         .unwrap();
                     assert_eq!(transfer.requested_assignment, Some(expected), "{case}");
+                    assert_eq!(transfer.receive_amount_policy, Some(policy), "{case}");
                 }
             }
         }
