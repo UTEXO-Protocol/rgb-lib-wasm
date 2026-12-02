@@ -154,6 +154,23 @@ impl ColoringType {
     pub(crate) const INCOMING: [Self; 3] = [Self::Receive, Self::Change, Self::Issue];
 }
 
+/// How the received RGB amount is checked.
+///
+/// A mint must pay exactly the requested amount, whatever the policy. A donation is not checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub enum ReceiveAmountPolicy {
+    /// The wallet accepts any received amount, whatever the invoice requests.
+    Whatever = 1,
+    /// The wallet refuses the transfer if the received amount differs from the requested one.
+    /// This policy needs a non-zero amount, otherwise [`Error::NoReceiveAmount`](crate::Error::NoReceiveAmount)
+    /// is returned.
+    Exact = 2,
+    /// The wallet refuses the transfer if the received amount is lower than the requested one.
+    /// This policy needs a non-zero amount, otherwise [`Error::NoReceiveAmount`](crate::Error::NoReceiveAmount)
+    /// is returned.
+    AtLeast = 3,
+}
+
 /// The type of an RGB recipient
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub enum RecipientTypeFull {
@@ -339,6 +356,18 @@ impl Assignment {
         }
     }
 
+    pub(crate) fn amount(&self) -> Option<u64> {
+        match self {
+            Self::Fungible(amt) | Self::InflationRight(amt) => Some(*amt),
+            _ => None,
+        }
+    }
+
+    // the amount requested by an invoice, if any (a zero amount means any amount)
+    pub(crate) fn requested_amount(&self) -> Option<u64> {
+        self.amount().filter(|a| *a > 0)
+    }
+
     pub(crate) fn main_amount(&self) -> u64 {
         if let Self::Fungible(amt) = self {
             *amt
@@ -486,6 +515,27 @@ mod tests {
                 "SCHEMA_ID constant for {asset_schema} is stale"
             );
         }
+    }
+
+    #[test]
+    fn assignment_amounts() {
+        assert_eq!(Assignment::Fungible(100).amount(), Some(100));
+        assert_eq!(Assignment::Fungible(0).amount(), Some(0));
+        assert_eq!(Assignment::InflationRight(500).amount(), Some(500));
+        assert_eq!(Assignment::NonFungible.amount(), None);
+        assert_eq!(Assignment::LinkRight.amount(), None);
+        assert_eq!(Assignment::MintRight.amount(), None);
+        assert_eq!(Assignment::Any.amount(), None);
+
+        assert_eq!(Assignment::Fungible(100).requested_amount(), Some(100));
+        assert_eq!(Assignment::Fungible(0).requested_amount(), None);
+        assert_eq!(
+            Assignment::InflationRight(500).requested_amount(),
+            Some(500)
+        );
+        assert_eq!(Assignment::InflationRight(0).requested_amount(), None);
+        assert_eq!(Assignment::NonFungible.requested_amount(), None);
+        assert_eq!(Assignment::Any.requested_amount(), None);
     }
 
     #[test]

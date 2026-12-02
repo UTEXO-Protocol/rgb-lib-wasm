@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::Error;
 use crate::database::enums::{
-    AssetSchema, Assignment, ColoringType, Encryption, RecipientTypeFull, TransferStatus,
-    TransportEndpointKind, TransportType, TypeOfTransition, WalletTransactionType,
+    AssetSchema, Assignment, ColoringType, Encryption, ReceiveAmountPolicy, RecipientTypeFull,
+    TransferStatus, TransportEndpointKind, TransportType, TypeOfTransition, WalletTransactionType,
 };
 use crate::database::{DbBatchTransferData, LocalRgbAllocation, LocalUnspent};
 use crate::error::InternalError;
@@ -298,6 +298,7 @@ pub struct DbTransfer {
     pub receive_dir: Option<String>,
     #[serde(default)]
     pub invoice_idx: Option<i32>,
+    pub receive_amount_policy: Option<ReceiveAmountPolicy>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -319,6 +320,7 @@ pub struct DbTransferActMod {
     pub burn_reason: ActiveValue<Option<String>>,
     pub receive_dir: ActiveValue<Option<String>>,
     pub invoice_idx: ActiveValue<Option<i32>>,
+    pub receive_amount_policy: ActiveValue<Option<ReceiveAmountPolicy>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -528,6 +530,7 @@ impl From<DbTransfer> for DbTransferActMod {
             burn_reason: ActiveValue::Unchanged(m.burn_reason),
             receive_dir: ActiveValue::Unchanged(m.receive_dir),
             invoice_idx: ActiveValue::Unchanged(m.invoice_idx),
+            receive_amount_policy: ActiveValue::Unchanged(m.receive_amount_policy),
         }
     }
 }
@@ -894,6 +897,7 @@ impl InMemoryDb {
             burn_reason: av(t.burn_reason),
             receive_dir: av(t.receive_dir),
             invoice_idx: av(t.invoice_idx),
+            receive_amount_policy: av(t.receive_amount_policy),
         };
         self.transfers.borrow_mut().push(row);
         Ok(idx)
@@ -1053,6 +1057,9 @@ impl InMemoryDb {
         }
         if let ActiveValue::Set(v) = t.invoice_idx {
             row.invoice_idx = v;
+        }
+        if let ActiveValue::Set(v) = t.receive_amount_policy {
+            row.receive_amount_policy = v;
         }
         Ok(row.clone())
     }
@@ -2391,16 +2398,29 @@ mod tests {
     #[test]
     fn test_transfer_update() {
         let db = make_db();
-        db.set_transfer(make_transfer_mod(1, true)).unwrap();
+        db.set_transfer(DbTransferActMod {
+            receive_amount_policy: ActiveValue::Set(Some(ReceiveAmountPolicy::Whatever)),
+            ..make_transfer_mod(1, true)
+        })
+        .unwrap();
 
         let t = &db.iter_transfers().unwrap()[0];
         let mut upd: DbTransferActMod = t.clone().into();
+        assert!(matches!(
+            upd.receive_amount_policy,
+            ActiveValue::Unchanged(Some(ReceiveAmountPolicy::Whatever))
+        ));
         upd.ack = ActiveValue::Set(Some(true));
         upd.recipient_id = ActiveValue::Set(Some("rid1".to_string()));
+        upd.receive_amount_policy = ActiveValue::Set(Some(ReceiveAmountPolicy::Exact));
         let updated = db.update_transfer(&mut upd).unwrap();
 
         assert_eq!(updated.ack, Some(true));
         assert_eq!(updated.recipient_id, Some("rid1".to_string()));
+        assert_eq!(
+            updated.receive_amount_policy,
+            Some(ReceiveAmountPolicy::Exact)
+        );
         assert!(updated.incoming); // unchanged
     }
 
