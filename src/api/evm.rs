@@ -85,25 +85,6 @@ fn abi_word_u64(data: &str, index: usize) -> Result<Option<u64>, Error> {
     Ok(word.last_chunk().copied().map(u64::from_be_bytes))
 }
 
-/// An entry of a reject list kept by an `IRgbRejectList` EVM contract (`IRgbRejectList.Entry`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EvmRejectListEntry {
-    /// RGB operation output the entry is about, as `<operation ID>/<assignment type>/<index>`
-    pub opout: String,
-    /// Whether the entry rejects (`true`) or allows (`false`) the opout
-    pub reject: bool,
-}
-
-/// The entries of a reject list kept by an `IRgbRejectList` EVM contract, as read from it, see
-/// [`ResolveRejectList::get_evm_reject_list`](crate::no_wallet::ResolveRejectList::get_evm_reject_list).
-#[derive(Debug, PartialEq, Eq)]
-pub struct EvmRejectList {
-    /// All the entries, in append order, as of the latest block
-    pub entries: Vec<EvmRejectListEntry>,
-    /// How many of the leading entries were appended in finalized blocks
-    pub finalized: usize,
-}
-
 fn abi_error(details: &str) -> Error {
     Error::Network {
         details: format!("invalid ABI data: {details}"),

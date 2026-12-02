@@ -2,12 +2,12 @@
 
 use super::*;
 
-use crate::wallet::online::{
-    PendingClaims, RejectList, check_terminal_opouts, connect_indexer,
-    genesis_reject_list_source_validated, parse_reject_list, pending_claims, prefetch_proven,
-    reject_list_from_evm, resolve_claims,
+use crate::wallet::Wallet;
+#[cfg(feature = "esplora")]
+use crate::wallet::{
+    Indexer,
+    online::{connect_indexer, prefetch_proven},
 };
-use crate::wallet::{Indexer, Wallet};
 
 /// Options for the [`validate_consignment`] and [`validate_consignment_with_resolver`] functions.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -193,6 +193,7 @@ impl From<RejectListLocation> for RejectListSource {
 /// Validate a consignment without a wallet. Check each witness against the chain, except the
 /// [`ValidationOptions::offchain_txid`] one. Confirm mint claims through the EVM RPC of their
 /// chain. Check the terminal operations against the asset's reject list.
+#[cfg(feature = "esplora")]
 pub async fn validate_consignment(
     consignment_bytes: &[u8],
     indexer_config: &IndexerConfig,
@@ -371,6 +372,7 @@ fn validate_start<const TRANSFER: bool>(
     Ok((asset_schema, pending))
 }
 
+#[cfg(feature = "esplora")]
 async fn validate_loaded<const TRANSFER: bool>(
     consignment: &Consignment<TRANSFER>,
     indexer: &Indexer,
@@ -529,6 +531,7 @@ impl ResolveClaim for DynClaimResolver<'_> {
 }
 
 /// Fetch the reject list at `source`. Check that an EVM endpoint is on the list's chain.
+#[cfg(feature = "esplora")]
 async fn fetch_reject_list(
     source: &RejectListSource,
     evm_rpc_urls: &HashMap<u64, String>,
@@ -555,9 +558,297 @@ async fn fetch_reject_list(
     }
 }
 
+/// An entry of a reject list kept by an `IRgbRejectList` EVM contract (`IRgbRejectList.Entry`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvmRejectListEntry {
+    /// RGB operation output the entry is about, as `<operation ID>/<assignment type>/<index>`
+    pub opout: String,
+    /// Whether the entry rejects (`true`) or allows (`false`) the opout
+    pub reject: bool,
+}
+
+/// The entries of a reject list kept by an `IRgbRejectList` EVM contract, as read from it, see
+/// [`ResolveRejectList::get_evm_reject_list`](crate::no_wallet::ResolveRejectList::get_evm_reject_list).
+#[derive(Debug, PartialEq, Eq)]
+pub struct EvmRejectList {
+    /// All the entries, in append order, as of the latest block
+    pub entries: Vec<EvmRejectListEntry>,
+    /// How many of the leading entries were appended in finalized blocks
+    pub finalized: usize,
+}
+
+/// The reject and allow opouts of a reject list.
+pub(crate) type RejectList = (HashSet<RgbOpout>, HashSet<RgbOpout>);
+
+/// Parse a URL list: one opout per line, `!` marks an allow, the last line for an opout wins.
+/// Trim lines, skip empty ones, and count invalid ones.
+pub(crate) fn parse_reject_list(list: &str) -> (RejectList, usize) {
+    let mut opout_map = HashMap::new();
+    let mut invalid = 0;
+    for line in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let (is_allow, opout_str) = line.strip_prefix("!").map_or((false, line), |s| (true, s));
+        match RgbOpout::from_str(opout_str) {
+            Ok(opout) => {
+                opout_map.insert(opout, is_allow);
+            }
+            Err(_) => invalid += 1,
+        }
+    }
+    let (mut reject, mut allow) = (HashSet::new(), HashSet::new());
+    for (opout, allowed) in opout_map {
+        if allowed {
+            allow.insert(opout);
+        } else {
+            reject.insert(opout);
+        }
+    }
+    ((reject, allow), invalid)
+}
+
+/// The latest finalized entry for an opout decides it.
+/// A pending reject also rejects it.
+/// A pending allow does not count until final, as a reorg can drop or reorder it.
+pub(crate) fn reject_list_from_evm(list: &EvmRejectList) -> Result<RejectList, Error> {
+    if list.finalized > list.entries.len() {
+        return Err(Error::InvalidRejectList {
+            details: format!(
+                "{} finalized entries reported out of {}",
+                list.finalized,
+                list.entries.len()
+            ),
+        });
+    }
+    let entries = list
+        .entries
+        .iter()
+        .map(|e| {
+            RgbOpout::from_str(&e.opout)
+                .map(|opout| (opout, e.reject))
+                .map_err(|_| Error::InvalidRejectList {
+                    details: format!("invalid opout {}", e.opout),
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let (finalized, pending) = entries.split_at(list.finalized);
+    let finalized = finalized.iter().copied().collect::<HashMap<_, _>>();
+    let mut reject = pending
+        .iter()
+        .filter(|(_, reject)| *reject)
+        .map(|(opout, _)| *opout)
+        .collect::<HashSet<_>>();
+    let mut allow = HashSet::new();
+    for (opout, rejected) in finalized {
+        if rejected {
+            reject.insert(opout);
+        } else if !reject.contains(&opout) {
+            allow.insert(opout);
+        }
+    }
+    Ok((reject, allow))
+}
+
+/// Return where the reject list of the asset is published, if any.
+/// The genesis is already validated, so an invalid global is an internal error.
+pub(crate) fn genesis_reject_list_source_validated(
+    asset_schema: AssetSchema,
+    genesis: &Genesis,
+) -> Result<Option<RejectListSource>, Error> {
+    let global = |global_type: GlobalStateType| {
+        genesis
+            .globals
+            .get(&global_type)
+            .and_then(|values| values.first())
+            .map(|value| value.to_inner())
+    };
+    let source = match asset_schema {
+        AssetSchema::Bfa => global(GS_REJECT_LIST)
+            .map(RejectListLocation::from_strict_serialized)
+            .transpose()
+            .map(|location| location.map(RejectListSource::from)),
+        AssetSchema::Ifa => global(GS_REJECT_LIST_URL)
+            .map(RejectListUrl::from_strict_serialized)
+            .transpose()
+            .map(|url| url.map(|url| RejectListSource::Url(url.to_string()))),
+        AssetSchema::Nia => Ok(None),
+    };
+    source.map_err(|e| Error::Internal {
+        details: format!("invalid reject list in a validated genesis: {e}"),
+    })
+}
+
+/// The opouts among `check_opouts` with a rejected opout on an unshielded path.
+pub(crate) fn rejected_opouts(
+    ops_dag: &OpsDag,
+    reject_opouts: &HashSet<RgbOpout>,
+    allow_opouts: &HashSet<RgbOpout>,
+    check_opouts: &HashSet<RgbOpout>,
+) -> Result<HashSet<RgbOpout>, Error> {
+    let mut to_reject = HashSet::new();
+    // Shared by the walks: a common history is walked once.
+    let mut rejected = HashMap::new();
+
+    // for each opout we are checking, traverse its ancestor chain
+    for check_opout in check_opouts {
+        // allow shields this path upward: do not traverse this branch further
+        if allow_opouts.contains(check_opout) {
+            continue;
+        }
+        // encountering a reject opout on an unshielded path: reject
+        if reject_opouts.contains(check_opout) {
+            to_reject.insert(*check_opout);
+            continue;
+        }
+        let op_node = ops_dag.op_node(&check_opout.op).ok_or(Error::Internal {
+            details: s!("opout not found in DAG"),
+        })?;
+
+        if history_rejected(ops_dag, reject_opouts, allow_opouts, op_node, &mut rejected) {
+            to_reject.insert(*check_opout);
+        }
+    }
+    Ok(to_reject)
+}
+
+/// Whether an opout the reject list rejects is on an unshielded path, caching each operation.
+pub(crate) fn history_rejected(
+    ops_dag: &OpsDag,
+    reject_opouts: &HashSet<RgbOpout>,
+    allow_opouts: &HashSet<RgbOpout>,
+    start: NodeIndex,
+    rejected: &mut HashMap<NodeIndex, bool>,
+) -> bool {
+    // Depth first. An operation settles after the operations it spends from.
+    let mut stack = vec![start];
+    while let Some(&node) = stack.last() {
+        if rejected.contains_key(&node) {
+            stack.pop();
+            continue;
+        }
+        let base = stack.len();
+        let mut node_rejected = false;
+        for (spent_opout, parent) in ops_dag.spent_opouts(node) {
+            // An allow opout shields this branch.
+            if allow_opouts.contains(&spent_opout) {
+                continue;
+            }
+            if reject_opouts.contains(&spent_opout) || rejected.get(&parent) == Some(&true) {
+                node_rejected = true;
+                break;
+            }
+            if !rejected.contains_key(&parent) {
+                stack.push(parent);
+            }
+        }
+        if node_rejected {
+            stack.truncate(base);
+        } else if stack.len() > base {
+            // Settle the parents first, then come back.
+            continue;
+        }
+        rejected.insert(node, node_rejected);
+        stack.pop();
+    }
+    rejected[&start]
+}
+
+/// The claims (mint locks) of a consignment left to confirm.
+pub(crate) struct PendingClaims {
+    pub(crate) bridge_location: BridgeLocation,
+    pub(crate) claims: Vec<Claim>,
+}
+
+/// The claims of a pending consignment. A schema without mints gives
+/// [`Error::ConsignmentValidationFailed`].
+pub(crate) fn pending_claims<const TRANSFER: bool>(
+    pending: &mut PendingConsignment<TRANSFER>,
+    asset_schema: AssetSchema,
+) -> Result<Option<PendingClaims>, Error> {
+    let claims: Vec<Claim> = pending.pending().unresolved_claims().cloned().collect();
+    if claims.is_empty() {
+        return Ok(None);
+    }
+    if !asset_schema.supports_mint() {
+        return Err(Error::ConsignmentValidationFailed {
+            details: format!("{asset_schema} schema does not support claims"),
+        });
+    }
+    let bridge_location = BridgedFungibleAsset::bridge_location(&pending.consignment().genesis)
+        .map_err(|e| Error::Internal {
+            details: format!("unexpected bridge location error: {e}"),
+        })?;
+    Ok(Some(PendingClaims {
+        bridge_location,
+        claims,
+    }))
+}
+
+/// Confirm the claims. Return the ones not confirmed yet. An expired mint gives
+/// [`Error::MintLockExpired`].
+pub(crate) fn resolve_claims<const TRANSFER: bool, R: ResolveClaim>(
+    pending: &mut PendingConsignment<TRANSFER>,
+    checked: &CheckedClaimResolver<R>,
+    claims: &[Claim],
+    is_expired: impl Fn(&OpId) -> bool,
+) -> Result<Vec<OpId>, Error> {
+    let mut unconfirmed = vec![];
+    for claim in claims {
+        match pending.resolve_claim(checked, claim) {
+            Ok(()) => {}
+            Err(ClaimResolverError::Unconfirmed(opid)) if is_expired(&opid) => {
+                let Claim::Lock { before_block, .. } = claim;
+                return Err(Error::MintLockExpired {
+                    opid: opid.to_string(),
+                    before_block: *before_block,
+                });
+            }
+            Err(ClaimResolverError::Unconfirmed(opid)) => unconfirmed.push(opid),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(unconfirmed)
+}
+
+/// Check the inputs and outputs of the terminal operations against the reject list.
+pub(crate) fn check_terminal_opouts<const TRANSFER: bool>(
+    consignment: &ValidConsignment<TRANSFER>,
+    reject_opouts: &HashSet<RgbOpout>,
+    allow_opouts: &HashSet<RgbOpout>,
+) -> Result<(), Error> {
+    let terminal_ops = consignment.terminal_ops();
+    let mut origins = HashSet::new();
+    for KnownTransition { opid, transition } in consignment
+        .bundles
+        .iter()
+        .flat_map(|wb| wb.bundle.known_transitions.iter())
+        .filter(|kt| terminal_ops.contains(&kt.opid))
+    {
+        origins.extend(transition.inputs.iter().copied());
+        for (ass_type, typed) in transition.assignments.iter() {
+            for no in 0..typed.len_u16() {
+                origins.insert(RgbOpout::new(*opid, *ass_type, no));
+            }
+        }
+    }
+    let ops_dag = consignment
+        .validation_status()
+        .ops_dag
+        .as_ref()
+        .ok_or_else(|| Error::Internal {
+            details: s!("no operations DAG to check against the reject list"),
+        })?;
+    let rejected = rejected_opouts(ops_dag, reject_opouts, allow_opouts, &origins)?;
+    if rejected.is_empty() {
+        return Ok(());
+    }
+    let mut opouts: Vec<String> = rejected.iter().map(|o| o.to_string()).collect();
+    opouts.sort();
+    Err(Error::ConsignmentRejected { opouts })
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod tests {
     use super::*;
+    #[cfg(feature = "esplora")]
     use crate::wallet::online::fake_esplora;
     use bdk_wallet::bitcoin::{CompactTarget, block::Version, consensus::serialize};
     use std::cell::RefCell;
@@ -617,6 +908,7 @@ pub(crate) mod tests {
         transfer
     }
 
+    #[cfg(feature = "esplora")]
     /// A fake esplora at tip 110. It serves the given witnesses and headers, and counts requests.
     pub(crate) fn esplora(
         txs: Vec<(RgbTxid, Chain)>,
@@ -690,6 +982,7 @@ pub(crate) mod tests {
         (terminal[0].witness_id(), history[0].witness_id())
     }
 
+    #[cfg(feature = "esplora")]
     fn validate(
         bytes: &[u8],
         indexer: &IndexerConfig,
@@ -699,6 +992,7 @@ pub(crate) mod tests {
         validate_expecting(bytes, indexer, min_confirmations, offchain_txid, None)
     }
 
+    #[cfg(feature = "esplora")]
     fn validate_expecting(
         bytes: &[u8],
         indexer: &IndexerConfig,
@@ -725,6 +1019,7 @@ pub(crate) mod tests {
         bytes
     }
 
+    #[cfg(feature = "esplora")]
     pub(crate) fn with_proof(height: u32, txid: RgbTxid) -> (Vec<u8>, BlockHeader) {
         let mut transfer = send();
         transfer.modify_bundle(txid, |wb| {
@@ -814,6 +1109,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "esplora")]
     #[test]
     fn validate_consignment_fail() {
         let send_bytes = save(send());
@@ -923,6 +1219,7 @@ pub(crate) mod tests {
         ));
     }
 
+    #[cfg(feature = "esplora")]
     #[test]
     fn validate_consignment_witnesses() {
         let (terminal, history) = witnesses();
@@ -1022,6 +1319,7 @@ pub(crate) mod tests {
         assert!(network(validate(&send_bytes, &indexer, None, None)));
     }
 
+    #[cfg(feature = "esplora")]
     #[test]
     fn validate_consignment_spv() {
         let (terminal, history) = witnesses();
@@ -1086,8 +1384,10 @@ pub(crate) mod tests {
         assert_eq!(requests.lock().unwrap().get("/block-height/8"), Some(&1));
     }
 
+    #[cfg(feature = "esplora")]
     #[test]
     fn validate_consignment_mint() {
+        #[cfg(feature = "esplora")]
         use crate::api::evm::tests::{
             funds_in_call, mock_eth_call_hits, mock_finalized_block, mock_rpc,
         };

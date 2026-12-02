@@ -1,7 +1,6 @@
 //! WASM backup: encrypt/decrypt wallet state to/from bytes.
 
 use amplify::s;
-use base64::{Engine as _, engine::general_purpose};
 use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce, aead::Aead};
 use scrypt::{Params, phc::Salt, scrypt};
 use serde::{Deserialize, Serialize};
@@ -66,7 +65,7 @@ pub(crate) struct WalletBackupPayload {
     /// Artifacts of RGB operations, and the consignments of ended ones, keyed by TXID.
     #[serde(default)]
     pub(crate) transfer_artifacts:
-        std::collections::HashMap<String, super::online::TransferArtifacts>,
+        std::collections::HashMap<String, crate::wallet::TransferArtifacts>,
     pub(crate) received_consignments: std::collections::HashMap<String, Vec<u8>>,
     pub(crate) received_consignment_meta:
         std::collections::HashMap<String, super::ReceivedConsignmentMeta>,
@@ -181,8 +180,6 @@ pub(crate) fn decode_backup(data: &[u8]) -> Result<(BackupPubData, &[u8]), Error
         serde_json::from_slice(pub_json).map_err(|_| Error::InvalidBackup)?;
     Ok((pub_data, ciphertext))
 }
-
-use strict_encoding::{StrictDeserialize, StrictSerialize};
 
 impl super::Wallet {
     /// Create an encrypted backup of the wallet state.
@@ -652,6 +649,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     // Rows of one outgoing transfer after the ACK. `asset_id` is `None` for a sats-only send.
+    #[cfg(feature = "esplora")]
     fn seed_acknowledged_transfer(
         wallet: &mut crate::wallet::Wallet,
         txid: &str,
@@ -730,7 +728,7 @@ mod tests {
             ActiveValue, DbAssetActMod, DbAssetTransferActMod, DbBatchTransferActMod,
             DbTransferActMod,
         };
-        use crate::wallet::online::TransferArtifacts;
+        use crate::wallet::offline::TransferArtifacts;
 
         let batch_idx = wallet
             .database
@@ -825,13 +823,15 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "esplora")]
     #[cfg(not(target_arch = "wasm32"))]
     fn refresh_after_restore_backup_reads_signed_tx_impl(asset_id: Option<&str>) {
         use crate::keys::generate_keys;
         use crate::utils::MemStock;
         use crate::wallet::Online;
+        use crate::wallet::offline::TransferArtifacts;
         use crate::wallet::offline::test_wallet::make_test_wallet_with_keys;
-        use crate::wallet::online::{OnlineData, TransferArtifacts};
+        use crate::wallet::online::OnlineData;
 
         let txid = "1".repeat(64);
         let indexer_url = "http://127.0.0.1:1";
@@ -880,18 +880,21 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "esplora")]
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn refresh_after_restore_backup_reads_signed_tx() {
         refresh_after_restore_backup_reads_signed_tx_impl(None);
     }
 
+    #[cfg(feature = "esplora")]
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn refresh_after_restore_backup_reads_signed_tx_for_rgb_asset() {
         refresh_after_restore_backup_reads_signed_tx_impl(Some("rgb:test-asset"));
     }
 
+    #[cfg(feature = "esplora")]
     #[cfg(not(target_arch = "wasm32"))]
     fn refresh_keeps_transfer_without_signed_tx_impl(asset_id: Option<&str>) {
         use crate::database::enums::TransferStatus;
@@ -951,27 +954,29 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "esplora")]
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn refresh_keeps_transfer_without_signed_tx() {
         refresh_keeps_transfer_without_signed_tx_impl(None);
     }
 
+    #[cfg(feature = "esplora")]
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn refresh_keeps_transfer_without_signed_tx_for_rgb_asset() {
         refresh_keeps_transfer_without_signed_tx_impl(Some("rgb:test-asset"));
     }
 
+    #[cfg(feature = "esplora")]
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn refresh_skips_and_fail_transfers_fails_expired_initiated_sends() {
         use crate::database::enums::TransferStatus;
         use crate::database::memory_db::{ActiveValue, DbBatchTransferActMod};
+        use crate::wallet::offline::TransferArtifacts;
         use crate::wallet::offline::test_wallet::make_test_wallet;
-        use crate::wallet::online::{
-            OnlineData, RefreshFilter, RefreshTransferStatus, TransferArtifacts,
-        };
+        use crate::wallet::online::{OnlineData, RefreshFilter, RefreshTransferStatus};
         use crate::wallet::{Online, Outpoint};
 
         let indexer_url = "http://127.0.0.1:1";
@@ -1058,8 +1063,8 @@ mod tests {
         use crate::keys::generate_keys;
         use crate::utils::MemStock;
         use crate::wallet::offline::ReceivedConsignmentMeta;
+        use crate::wallet::offline::TransferArtifacts;
         use crate::wallet::offline::test_wallet::make_test_wallet_with_keys;
-        use crate::wallet::online::TransferArtifacts;
 
         let txid = "2".repeat(64);
         let keys = generate_keys(
@@ -1110,14 +1115,14 @@ mod tests {
             .restore_from_snapshot(sender.snapshot().unwrap())
             .unwrap();
 
-        assert_eq!(
-            restored
-                .transfer_artifacts
-                .get(&txid)
-                .and_then(|a| a.signed_tx.clone()),
-            Some(vec![1])
-        );
         for restored in [&restored, &from_snapshot] {
+            assert_eq!(
+                restored
+                    .transfer_artifacts
+                    .get(&txid)
+                    .and_then(|a| a.signed_tx.clone()),
+                Some(vec![1])
+            );
             assert_eq!(
                 restored.received_consignments.get("recipient"),
                 Some(&vec![1, 2, 3])
@@ -1136,11 +1141,12 @@ mod tests {
     }
 
     // A wallet with one transfer, its artifacts and received data.
+    #[cfg(feature = "esplora")]
     #[cfg(not(target_arch = "wasm32"))]
     fn wallet_with_transfer(keys: crate::keys::Keys) -> crate::wallet::Wallet {
         use crate::utils::MemStock;
+        use crate::wallet::offline::TransferArtifacts;
         use crate::wallet::offline::test_wallet::make_test_wallet_with_keys;
-        use crate::wallet::online::TransferArtifacts;
 
         let mut wallet = make_test_wallet_with_keys(keys);
         *wallet.rgb_stock.borrow_mut() = Some(MemStock::default());
@@ -1192,6 +1198,7 @@ mod tests {
         err
     }
 
+    #[cfg(feature = "esplora")]
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn failed_restore_with_bad_rgb_store_keeps_wallet() {
@@ -1206,6 +1213,7 @@ mod tests {
         assert_failed_restore_keeps_wallet(&mut wallet, &payload);
     }
 
+    #[cfg(feature = "esplora")]
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn failed_restore_of_other_wallet_keeps_wallet() {
@@ -1230,6 +1238,7 @@ mod tests {
         assert_failed_restore_keeps_wallet(&mut wallet, &payload);
     }
 
+    #[cfg(feature = "esplora")]
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn restore_backup_refuses_changed_settings() {
@@ -1349,7 +1358,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn backup_store_keeps_one_backup_per_network() {
         use crate::BitcoinNetwork::{Regtest, Signet};
-        use crate::api::evm::tests::block_on;
+        use crate::block_on;
 
         let keys = crate::keys::generate_keys(Regtest, crate::WitnessVersion::Taproot);
         let store = MemKvStore::default();
@@ -1391,7 +1400,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn backup_store_refuses_other_network() {
         use crate::BitcoinNetwork::{Regtest, Signet};
-        use crate::api::evm::tests::block_on;
+        use crate::block_on;
 
         let keys = crate::keys::generate_keys(Regtest, crate::WitnessVersion::Taproot);
         let store = MemKvStore::default();
@@ -1424,7 +1433,7 @@ mod tests {
         crate::wallet::Wallet,
         crate::database::memory_db::DbBackupInfo,
     ) {
-        use crate::api::evm::tests::block_on;
+        use crate::block_on;
 
         let keys = crate::keys::generate_keys(
             crate::BitcoinNetwork::Regtest,
@@ -1443,7 +1452,7 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn failed_upload_keeps_last_backup_record() {
-        use crate::api::evm::tests::block_on;
+        use crate::block_on;
 
         let (w, done) = wallet_after_upload();
         assert!(block_on(w.backup_to_store()).is_err());
@@ -1454,7 +1463,7 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn failed_upload_after_change_needs_backup() {
-        use crate::api::evm::tests::block_on;
+        use crate::block_on;
 
         let (w, done) = wallet_after_upload();
         w.update_backup_info(false).unwrap();
@@ -1473,7 +1482,7 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn failed_backup_keeps_last_backup_record() {
-        use crate::api::evm::tests::block_on;
+        use crate::block_on;
         use crate::utils::MemStock;
         use crate::wallet::offline::test_wallet::make_test_wallet;
 

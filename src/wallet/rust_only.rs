@@ -469,6 +469,7 @@ impl Wallet {
     }
 
     /// The consignment bytes of a pending send, for tests.
+    #[cfg(test)]
     pub(crate) fn send_consignment_bytes(&self, txid: &str, asset_id: &str) -> Option<Vec<u8>> {
         self.transfer_artifacts
             .get(txid)
@@ -477,6 +478,7 @@ impl Wallet {
 
     /// Set the consignment bytes of a pending send, for tests. [`Wallet::send_end`] then hashes,
     /// encrypts and posts them.
+    #[cfg(all(test, target_arch = "wasm32"))]
     pub(crate) fn set_send_consignment_bytes(
         &mut self,
         txid: &str,
@@ -498,7 +500,6 @@ impl Wallet {
     ///
     /// <div class="warning">This method is meant for special usage and is normally not needed, use
     /// it only if you know what you're doing</div>
-    #[cfg(feature = "esplora")]
     pub async fn create_consignments(&self, psbt: String) -> Result<(), Error> {
         info!(self.logger, "Creating consignments...");
         let psbt = Psbt::from_str(&psbt)?;
@@ -670,6 +671,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "esplora")]
     #[test]
     fn indexer_protocol_display() {
         assert_eq!(IndexerProtocol::Esplora.to_string(), "Esplora");

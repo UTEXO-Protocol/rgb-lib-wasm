@@ -226,7 +226,6 @@ pub enum RgbRejectListInfo {
     Evm(RgbEvmContractInfo),
 }
 
-#[cfg(feature = "esplora")]
 impl From<RejectListSource> for RgbRejectListInfo {
     fn from(source: RejectListSource) -> Self {
         match source {

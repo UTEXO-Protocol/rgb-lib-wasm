@@ -54,15 +54,6 @@ impl<T> Default for ActiveValue<T> {
     }
 }
 
-impl<T> ActiveValue<T> {
-    pub fn unwrap(self) -> T {
-        match self {
-            ActiveValue::Set(v) | ActiveValue::Unchanged(v) => v,
-            ActiveValue::NotSet => panic!("called unwrap on ActiveValue::NotSet"),
-        }
-    }
-}
-
 /// The value a column takes when it is not set.
 pub(crate) trait ColumnDefault {
     fn column_default() -> Self;
@@ -159,7 +150,6 @@ pub struct DbBackupInfo {
 
 #[derive(Clone, Debug, Default)]
 pub struct DbBackupInfoActMod {
-    pub idx: ActiveValue<i32>,
     pub last_backup_timestamp: ActiveValue<String>,
     pub last_operation_timestamp: ActiveValue<String>,
 }
@@ -242,7 +232,6 @@ pub struct DbColoring {
 
 #[derive(Clone, Debug, Default)]
 pub struct DbColoringActMod {
-    pub idx: ActiveValue<i32>,
     pub txo_idx: ActiveValue<i32>,
     pub asset_transfer_idx: ActiveValue<i32>,
     pub r#type: ActiveValue<ColoringType>,
@@ -258,7 +247,6 @@ pub struct DbMedia {
 
 #[derive(Clone, Debug, Default)]
 pub struct DbMediaActMod {
-    pub idx: ActiveValue<i32>,
     pub digest: ActiveValue<String>,
     pub mime: ActiveValue<String>,
 }
@@ -271,7 +259,6 @@ pub struct DbPendingWitnessScript {
 
 #[derive(Clone, Debug, Default)]
 pub struct DbPendingWitnessScriptActMod {
-    pub idx: ActiveValue<i32>,
     pub script: ActiveValue<String>,
 }
 
@@ -285,7 +272,6 @@ pub struct DbInvoice {
 
 #[derive(Clone, Debug, Default)]
 pub struct DbInvoiceActMod {
-    pub idx: ActiveValue<i32>,
     pub quota: ActiveValue<u32>,
     pub asset_id: ActiveValue<Option<String>>,
     pub deadline: ActiveValue<i64>,
@@ -362,7 +348,6 @@ pub struct DbTransportEndpoint {
 
 #[derive(Clone, Debug, Default)]
 pub struct DbTransportEndpointActMod {
-    pub idx: ActiveValue<i32>,
     pub transport_type: ActiveValue<TransportType>,
     pub endpoint: ActiveValue<String>,
 }
@@ -412,7 +397,6 @@ pub struct DbWalletTransaction {
 
 #[derive(Clone, Debug, Default)]
 pub struct DbWalletTransactionActMod {
-    pub idx: ActiveValue<i32>,
     pub txid: ActiveValue<String>,
     pub r#type: ActiveValue<WalletTransactionType>,
 }
@@ -506,7 +490,6 @@ impl From<DbBatchTransfer> for DbBatchTransferActMod {
 impl From<DbBackupInfo> for DbBackupInfoActMod {
     fn from(m: DbBackupInfo) -> Self {
         Self {
-            idx: ActiveValue::Unchanged(m.idx),
             last_backup_timestamp: ActiveValue::Unchanged(m.last_backup_timestamp),
             last_operation_timestamp: ActiveValue::Unchanged(m.last_operation_timestamp),
         }
@@ -1231,11 +1214,6 @@ impl InMemoryDb {
         if let ActiveValue::Set(v) = t.pending_witness {
             row.pending_witness = v;
         }
-        Ok(())
-    }
-
-    pub(crate) fn del_backup_info(&self) -> Result<(), InternalError> {
-        *self.backup_info.borrow_mut() = None;
         Ok(())
     }
 
@@ -2816,10 +2794,6 @@ mod tests {
         assert_eq!(updated.last_backup_timestamp, "2026-02-01");
         // Unchanged field preserved
         assert_eq!(updated.last_operation_timestamp, "2026-01-01");
-
-        // Delete
-        db.del_backup_info().unwrap();
-        assert!(db.get_backup_info().unwrap().is_none());
     }
 
     #[test]

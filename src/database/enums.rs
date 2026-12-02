@@ -314,7 +314,6 @@ pub enum Assignment {
 }
 
 impl Assignment {
-    #[cfg(feature = "esplora")]
     pub(crate) fn from_opout_and_state(opout: Opout, state: &AllocatedState) -> Self {
         match state {
             AllocatedState::Amount(amt) if opout.ty == OS_ASSET => Self::Fungible(amt.as_u64()),
