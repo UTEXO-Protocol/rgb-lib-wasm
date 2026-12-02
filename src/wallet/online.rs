@@ -6164,7 +6164,8 @@ impl Wallet {
     }
 
     /// Decrypt a discovered consignment. Return its data and bytes if it can pay `first`:
-    /// one destination, the expected seal blinding, a supported schema and the invoice asset.
+    /// one destination that no other transfer has received (so a copy of a received transfer is
+    /// refused), the expected seal blinding, a supported schema and the invoice asset.
     /// This rejects spam. Processing validates the consignment later.
     fn check_discovered_transfer(
         &self,
@@ -6223,8 +6224,8 @@ impl Wallet {
             return Ok(None);
         };
         let matcher = first.receive_matcher(blinding)?;
-        let spent = Self::known_spent_opouts(&consignment);
-        if self.find_payments(&consignment, &matcher, &spent).count() != 1 {
+        let (payments, _) = self.new_payments(&consignment, &matcher, first, None)?;
+        if payments.len() != 1 {
             error!(
                 self.logger,
                 "Consignment does not pay the invoice at a single destination"
@@ -6234,34 +6235,45 @@ impl Wallet {
         Ok(Some((data, bytes)))
     }
 
-    /// Whether another incoming transfer, not failed, already has the payment of `txid`.
-    /// A witness receive also matches `vout`.
-    fn payment_already_received(
+    /// The payments to `transfer` that no transfer other than `except` has received yet, and
+    /// whether any was dropped. An incoming, not failed transfer with the same recipient ID has
+    /// received a payment when it holds its TXID (and vout, for a witness receive). A repeat payer
+    /// carries its earlier payments in the consignment history.
+    fn new_payments<'c>(
         &self,
+        consignment: &'c RgbTransfer,
+        matcher: &ReceiveMatcher,
         transfer: &DbTransfer,
-        txid: &str,
-        vout: Option<u32>,
-    ) -> Result<bool, Error> {
+        except: Option<i32>,
+    ) -> Result<(Vec<ConsignmentPayment<'c>>, bool), Error> {
+        let spent = Self::known_spent_opouts(consignment);
+        let payments: Vec<_> = self.find_payments(consignment, matcher, &spent).collect();
+        if payments.is_empty() {
+            return Ok((payments, false));
+        }
         let asset_transfers = self.database.iter_asset_transfers()?;
         let batch_transfers = self.database.iter_batch_transfers()?;
-        for other in self.database.iter_transfers()? {
-            if other.idx == transfer.idx || other.recipient_id != transfer.recipient_id {
+        let mut received = vec![];
+        for t in self.database.iter_transfers()? {
+            if !t.incoming || Some(t.idx) == except || t.recipient_id != transfer.recipient_id {
                 continue;
             }
-            let (_, other_batch) = other.related_transfers(&asset_transfers, &batch_transfers)?;
-            if !other.incoming || other_batch.failed() || other_batch.txid.as_deref() != Some(txid)
-            {
-                continue;
-            }
-            let same_output = match other.recipient_type {
-                Some(RecipientTypeFull::Witness { vout: other_vout }) => other_vout == vout,
-                _ => true,
-            };
-            if same_output {
-                return Ok(true);
+            let (_, batch) = t.related_transfers(&asset_transfers, &batch_transfers)?;
+            if !batch.failed() {
+                received.push((batch.txid, t.recipient_type));
             }
         }
-        Ok(false)
+        let (already, payments): (Vec<_>, Vec<_>) = payments.into_iter().partition(|p| {
+            let txid = p.bundle.witness_id().to_string();
+            received.iter().any(|(t_txid, rtype)| {
+                t_txid.as_deref() == Some(txid.as_str())
+                    && match rtype {
+                        Some(RecipientTypeFull::Witness { vout }) => *vout == p.vout,
+                        _ => true,
+                    }
+            })
+        });
+        Ok((payments, !already.is_empty()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6412,10 +6424,15 @@ impl Wallet {
             }
             Err(e) => return Err(e),
         };
-        let spent = Self::known_spent_opouts(&consignment);
-        let mut payments: Vec<_> = self.find_payments(&consignment, &matcher, &spent).collect();
+        let (mut payments, any_received) =
+            self.new_payments(&consignment, &matcher, transfer, Some(transfer.idx))?;
         if payments.len() != 1 {
-            if payments.is_empty() {
+            if payments.is_empty() && any_received {
+                error!(
+                    self.logger,
+                    "The payment has already been received by another transfer"
+                );
+            } else if payments.is_empty() {
                 error!(
                     self.logger,
                     "Cannot find any unspent assignment paying this recipient"
@@ -6444,24 +6461,6 @@ impl Wallet {
         } = payments.remove(0);
         let witness_id = paying_bundle.witness_id();
         let txid = witness_id.to_string();
-
-        // Credit an output to one transfer only, for reusable invoices and shared addresses.
-        // A sender can post a copy of a transfer with a different key.
-        if self.payment_already_received(transfer, &txid, vout)? {
-            error!(
-                self.logger,
-                "The payment has already been received by another transfer"
-            );
-            return self
-                ._refuse_consignment_async(
-                    data,
-                    transfer,
-                    recipient_seed,
-                    updated_batch_transfer,
-                    mint_known,
-                )
-                .await;
-        }
 
         let single_allocation = receiving.len() == 1;
         #[cfg(test)]
@@ -16187,31 +16186,114 @@ pub(crate) mod send_end_tests {
     }
 
     #[test]
-    fn payment_already_received_checks_other_transfers() {
-        let (mut wallet, _) = setup();
-        let script = new_script(&mut wallet);
-        let (txid, other_txid) = ("33".repeat(32), "44".repeat(32));
-        let status = TransferStatus::WaitingConfirmations;
-        let other = seed_witness_receive(&wallet, &txid, status, Some(1), &script);
+    fn new_payments_drops_received_payments() {
+        let (wallet, _) = setup();
+        let consignment =
+            RgbTransfer::load(&include_bytes!("../../tests/fixtures/inspection/send.rgbc")[..])
+                .unwrap();
+        let matcher = consignment
+            .bundles
+            .iter()
+            .flat_map(|wb| wb.bundle.known_transitions.iter())
+            .flat_map(|kt| kt.transition.assignments.values())
+            .flat_map(|ta| ta.seals())
+            .find_map(|seal| match *seal {
+                BuilderSeal::Concealed(s) => Some(ReceiveMatcher::Blind(s)),
+                BuilderSeal::Revealed(_) => None,
+            })
+            .expect("fixture pays a concealed seal");
         let status = TransferStatus::WaitingCounterparty;
-        let idx = seed_witness_receive(&wallet, "", status, None, &script);
-        let transfer = batch_transfer_row(&wallet, idx);
-        let received = |txid: &str, vout: u32| {
-            wallet
-                .payment_already_received(&transfer, txid, Some(vout))
-                .unwrap()
+        let transfer = batch_transfer_row(&wallet, seed_batch(&wallet, "", status, true, None));
+        let new = |except: Option<i32>| {
+            let (payments, dropped) = wallet
+                .new_payments(&consignment, &matcher, &transfer, except)
+                .unwrap();
+            let txids: Vec<_> = payments
+                .iter()
+                .map(|p| p.bundle.witness_id().to_string())
+                .collect();
+            (txids, dropped)
         };
-        assert!(received(&txid, 1));
-        assert!(!received(&txid, 2));
-        assert!(!received(&other_txid, 1));
+        let set_transfer = |batch_idx: i32, f: &dyn Fn(&mut DbTransferActMod)| {
+            let mut t: DbTransferActMod = batch_transfer_row(&wallet, batch_idx).into();
+            f(&mut t);
+            wallet.database.update_transfer(&mut t).unwrap();
+        };
+        let witness = |vout| Some(RecipientTypeFull::Witness { vout });
+        let waiting = TransferStatus::WaitingConfirmations;
 
-        let mut batch = DbBatchTransferActMod {
-            idx: ActiveValue::Set(other),
-            status: ActiveValue::Set(TransferStatus::Failed),
-            ..Default::default()
+        let (txids, dropped) = new(None);
+        assert_eq!(txids.len(), 1);
+        assert!(!dropped);
+        let txid = txids[0].clone();
+
+        // these transfers do not hold the payment
+        seed_batch(&wallet, &txid, waiting, false, None);
+        seed_batch(&wallet, &txid, TransferStatus::Failed, true, None);
+        let other = seed_batch(&wallet, &txid, waiting, true, None);
+        set_transfer(other, &|t| {
+            t.recipient_id = ActiveValue::Set(Some(s!("other")))
+        });
+        let other_vout = seed_batch(&wallet, &txid, waiting, true, None);
+        set_transfer(other_vout, &|t| {
+            t.recipient_type = ActiveValue::Set(witness(Some(1)))
+        });
+        assert_eq!(new(None), (vec![txid.clone()], false));
+
+        // a witness receive with the same vout holds the payment
+        let holder = seed_batch(&wallet, &txid, waiting, true, None);
+        set_transfer(holder, &|t| {
+            t.recipient_type = ActiveValue::Set(witness(None))
+        });
+        assert_eq!(new(None), (vec![], true));
+        let holder_idx = batch_transfer_row(&wallet, holder).idx;
+        assert_eq!(new(Some(holder_idx)), (vec![txid.clone()], false));
+
+        // a blind receive holds the payment
+        set_transfer(holder, &|t| t.recipient_type = ActiveValue::Set(None));
+        assert_eq!(new(None), (vec![], true));
+
+        // a witness receive holds a witness payment at its vout only
+        let w_vouts = |m: &ReceiveMatcher| {
+            let (payments, dropped) = wallet
+                .new_payments(&consignment, m, &transfer, None)
+                .unwrap();
+            (payments.iter().map(|p| p.vout).collect::<Vec<_>>(), dropped)
         };
-        wallet.database.update_batch_transfer(&mut batch).unwrap();
-        assert!(!received(&txid, 1));
+        let (w_matcher, w_txid, vout) = consignment
+            .bundles
+            .iter()
+            .flat_map(|wb| {
+                wb.bundle
+                    .known_transitions
+                    .iter()
+                    .flat_map(|kt| kt.transition.assignments.values())
+                    .flat_map(|ta| ta.seals())
+                    .filter_map(move |seal| match *seal {
+                        BuilderSeal::Revealed(s) if s.txid == TxPtr::WitnessTx => {
+                            let vout = s.vout.into_u32();
+                            let script = wb.tx.output[vout as usize].script_pubkey.clone();
+                            Some((
+                                ReceiveMatcher::Witness(script, s.blinding),
+                                wb.witness_id().to_string(),
+                                vout,
+                            ))
+                        }
+                        _ => None,
+                    })
+            })
+            .find(|(m, _, _)| !w_vouts(m).0.is_empty())
+            .expect("fixture pays an unspent witness seal");
+        assert_eq!(w_vouts(&w_matcher), (vec![Some(vout)], false));
+        let w_holder = seed_batch(&wallet, &w_txid, waiting, true, None);
+        set_transfer(w_holder, &|t| {
+            t.recipient_type = ActiveValue::Set(witness(Some(vout + 1)))
+        });
+        assert_eq!(w_vouts(&w_matcher), (vec![Some(vout)], false));
+        set_transfer(w_holder, &|t| {
+            t.recipient_type = ActiveValue::Set(witness(Some(vout)))
+        });
+        assert_eq!(w_vouts(&w_matcher), (vec![], true));
     }
 
     #[test]
