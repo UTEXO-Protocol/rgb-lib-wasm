@@ -5736,6 +5736,20 @@ pub(crate) mod test_wallet {
             async |w| w.get_address(),
         ));
         assert_ne!(revealed(&wallet), before);
+        // the stored BDK changeset alone keeps the reveal
+        assert!(wallet.bdk_wallet.staged().is_none());
+        let changeset = wallet.bdk_database.get_data().clone().unwrap();
+        let (_, reloaded) = wallet.load_bdk(changeset).unwrap();
+        assert_eq!(
+            revealed(&wallet),
+            reloaded.spk_index().last_revealed_indices()
+        );
+        for (k, i) in revealed(&wallet) {
+            assert_eq!(
+                reloaded.peek_address(k, i).address,
+                wallet.bdk_wallet.peek_address(k, i).address
+            );
+        }
     }
 }
 
@@ -6169,6 +6183,7 @@ mod keys_and_settings_tests {
 mod receive_expiration_tests {
     use super::test_wallet::{add_fake_txos, make_test_wallet};
     use super::*;
+    use crate::wallet::online::send_end_tests::{confirm, pending_send_on, seed_txo};
 
     const INDEXER_URL: &str = "http://127.0.0.1:1";
 
@@ -6599,6 +6614,176 @@ mod receive_expiration_tests {
         ));
         blind_receive(&mut wallet, 1).unwrap();
     }
+    fn receive(
+        wallet: &mut Wallet,
+        online: Online,
+        server: &mockito::ServerGuard,
+        blind: bool,
+        asset_id: Option<String>,
+        assignment: Assignment,
+    ) -> Result<ReceiveData, Error> {
+        let exp = now().unix_timestamp() as u64 + 100_000;
+        let endpoints = vec![format!("rpc://{}", server.host_with_port())];
+        if blind {
+            crate::block_on(wallet.blind_receive(
+                Some(online),
+                asset_id,
+                assignment,
+                exp,
+                endpoints,
+                1,
+                None,
+                None,
+            ))
+        } else {
+            crate::block_on(wallet.witness_receive(
+                Some(online),
+                asset_id,
+                assignment,
+                exp,
+                endpoints,
+                1,
+                None,
+                None,
+                None,
+            ))
+        }
+    }
+
+    // a blind receive does not use the UTXO of a pending send
+    #[test]
+    fn receive_skips_utxo_of_pending_send() {
+        let mut wallet = make_test_wallet();
+        let online = online(&mut wallet);
+        let (server, _mocks) = proxy_with_quota(1, 100);
+        let input = seed_txo(&wallet, &"22".repeat(32), 0);
+        let batch = pending_send_on(&wallet, &[(input, Assignment::Fungible(1000))]);
+        let blind =
+            |wallet: &mut Wallet| receive(wallet, online, &server, true, None, Assignment::Any);
+        assert!(matches!(
+            blind(&mut wallet),
+            Err(Error::InsufficientAllocationSlots)
+        ));
+
+        confirm(&wallet, batch, &[input]);
+        assert!(matches!(
+            blind(&mut wallet),
+            Err(Error::InsufficientAllocationSlots)
+        ));
+
+        seed_txo(&wallet, &"22".repeat(32), 1);
+        let data = blind(&mut wallet).unwrap();
+        let transfer = wallet
+            .database
+            .iter_transfers()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.recipient_id.as_deref() == Some(data.recipient_id.as_str()))
+            .unwrap();
+        assert_eq!(
+            transfer.recipient_type,
+            Some(RecipientTypeFull::Blind {
+                unblinded_utxo: Outpoint {
+                    txid: "22".repeat(32),
+                    vout: 1,
+                }
+            })
+        );
+    }
+
+    // the assignment a receive asks for depends on the schema of the asset
+    #[cfg(feature = "esplora")]
+    #[test]
+    fn receive_schema_assignment_combinations() {
+        let mut wallet = super::export_contract_tests::exporting_wallet();
+        let online = online(&mut wallet);
+        let (server, _mocks) = proxy_with_quota(1, 100);
+        for vout in 0..12 {
+            seed_txo(&wallet, &"22".repeat(32), vout);
+        }
+        let nia = wallet
+            .issue_asset_nia(s!("NIA"), s!("Nia"), 0, vec![100])
+            .unwrap()
+            .asset_id;
+        let ifa = wallet
+            .issue_asset_ifa(
+                s!("IFA"),
+                s!("Ifa"),
+                0,
+                vec![100],
+                vec![100],
+                None,
+                false,
+                None,
+                false,
+            )
+            .unwrap()
+            .asset_id;
+        let bfa = wallet
+            .issue_asset_bfa(
+                s!("BFA"),
+                s!("Bfa"),
+                0,
+                1,
+                31337,
+                s!("0x5FbDB2315678afecb367f032d93F642f64180aa3"),
+                None,
+                false,
+                None,
+                false,
+            )
+            .unwrap()
+            .asset_id;
+        let assets = [None, Some(nia), Some(ifa), Some(bfa)];
+        use Assignment::*;
+        let fungible = Fungible(66);
+        let ok = |a: &Assignment| Some(a.clone());
+        // the expected assignment for no asset, NIA, IFA and BFA; `None` is refused
+        let table = [
+            (
+                fungible.clone(),
+                [ok(&fungible), ok(&fungible), ok(&fungible), ok(&fungible)],
+            ),
+            (Any, [ok(&Any), ok(&Fungible(0)), ok(&Any), ok(&Any)]),
+            (
+                InflationRight(66),
+                [None, None, ok(&InflationRight(66)), None],
+            ),
+            (LinkRight, [None, None, ok(&LinkRight), ok(&LinkRight)]),
+            (MintRight, [None, None, None, ok(&MintRight)]),
+            (NonFungible, [None, None, None, None]),
+        ];
+        for (request, expected) in table {
+            for (asset_id, expected) in assets.iter().zip(expected) {
+                for blind in [true, false] {
+                    let res = receive(
+                        &mut wallet,
+                        online,
+                        &server,
+                        blind,
+                        asset_id.clone(),
+                        request.clone(),
+                    );
+                    let case = format!("{request:?} {asset_id:?} blind {blind}");
+                    let Some(expected) = expected.clone() else {
+                        assert!(matches!(res, Err(Error::InvalidAssignment)), "{case}");
+                        continue;
+                    };
+                    let data = res.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                    let invoice = Invoice::new(data.invoice).unwrap();
+                    assert_eq!(invoice.invoice_data().assignment, expected, "{case}");
+                    let transfer = wallet
+                        .database
+                        .iter_transfers()
+                        .unwrap()
+                        .into_iter()
+                        .find(|t| t.recipient_id.as_deref() == Some(data.recipient_id.as_str()))
+                        .unwrap();
+                    assert_eq!(transfer.requested_assignment, Some(expected), "{case}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6631,6 +6816,19 @@ mod available_allocations_tests {
         }
     }
 
+    fn available(
+        wallet: &Wallet,
+        unspents: &[LocalUnspent],
+        max_allocations: Option<u32>,
+    ) -> Vec<u32> {
+        wallet
+            .get_available_allocations(unspents.to_vec(), &[], max_allocations)
+            .unwrap()
+            .iter()
+            .map(|u| u.utxo.vout)
+            .collect()
+    }
+
     #[test]
     fn available_allocations_capped_by_the_bundle_limit() {
         let mut wallet = make_test_wallet();
@@ -6641,14 +6839,6 @@ mod available_allocations_tests {
             unspent(1, max, 0),
             unspent(2, max - 1, 1),
         ];
-        let available = |wallet: &Wallet, unspents: &[LocalUnspent], max_allocations| {
-            wallet
-                .get_available_allocations(unspents.to_vec(), &[], max_allocations)
-                .unwrap()
-                .iter()
-                .map(|u| u.utxo.vout)
-                .collect::<Vec<_>>()
-        };
         assert_eq!(available(&wallet, &unspents, None), vec![0]);
         // an explicit maximum is not capped
         assert_eq!(available(&wallet, &unspents, Some(u32::MAX)), vec![0, 1, 2]);
@@ -6656,6 +6846,30 @@ mod available_allocations_tests {
         wallet.wallet_data.max_allocations_per_utxo = 5;
         unspents.push(unspent(3, 4, 0));
         assert_eq!(available(&wallet, &unspents, None), vec![3]);
+    }
+
+    #[test]
+    fn available_allocations_by_status() {
+        let wallet = make_test_wallet();
+        let with = |vout, allocations: usize, status, incoming| {
+            let mut u = unspent(vout, allocations, 0);
+            for a in u.rgb_allocations.iter_mut() {
+                a.status = status;
+                a.incoming = incoming;
+            }
+            u
+        };
+        let mut missing = unspent(5, 0, 0);
+        missing.utxo.exists = false;
+        let unspents = vec![
+            with(0, 5, TransferStatus::Failed, true),
+            unspent(1, 0, 5),
+            with(2, 1, TransferStatus::WaitingConfirmations, true),
+            with(3, 1, TransferStatus::Initiated, false),
+            with(4, 1, TransferStatus::WaitingCounterparty, false),
+            missing,
+        ];
+        assert_eq!(available(&wallet, &unspents, None), vec![0, 2]);
     }
 }
 
@@ -6762,6 +6976,8 @@ pub(crate) mod export_contract_tests {
     use super::test_wallet::{add_fake_txos, media_attachment, set_media, state};
     use super::*;
     use crate::keys::generate_keys;
+    #[cfg(feature = "esplora")]
+    use crate::wallet::online::send_end_tests::seed_txo;
 
     #[cfg(feature = "esplora")]
     pub(crate) fn exporting_wallet() -> Wallet {
@@ -6799,6 +7015,159 @@ pub(crate) mod export_contract_tests {
             contract.genesis.timestamp
         );
         exported
+    }
+
+    /// The (TXO, assignment) pairs of the colorings of `asset_id`.
+    pub(crate) fn asset_colorings(wallet: &Wallet, asset_id: &str) -> Vec<(i32, Assignment)> {
+        let ats = wallet.database.iter_asset_transfers().unwrap();
+        wallet
+            .database
+            .iter_colorings()
+            .unwrap()
+            .into_iter()
+            .filter(|c| {
+                ats.iter().any(|at| {
+                    at.idx == c.asset_transfer_idx && at.asset_id.as_deref() == Some(asset_id)
+                })
+            })
+            .map(|c| (c.txo_idx, c.assignment))
+            .collect()
+    }
+
+    #[cfg(feature = "esplora")]
+    fn six_txo_wallet() -> Wallet {
+        let wallet = exporting_wallet();
+        for vout in 0..3 {
+            seed_txo(&wallet, &"22".repeat(32), vout);
+        }
+        wallet
+    }
+
+    #[cfg(feature = "esplora")]
+    #[test]
+    fn issue_multi_amounts() {
+        let amounts = vec![111, 222, 333, 444, 555];
+        let settled = |b: &Balance| (b.settled, b.future, b.spendable);
+        let wallet = six_txo_wallet();
+        let nia = wallet
+            .issue_asset_nia(s!("NIA"), s!("Nia"), 0, amounts.clone())
+            .unwrap();
+        assert_eq!(settled(&nia.balance), (1665, 1665, 1665));
+        let colorings = asset_colorings(&wallet, &nia.asset_id);
+        let txos: HashSet<i32> = colorings.iter().map(|(t, _)| *t).collect();
+        assert_eq!(txos.len(), 5);
+        let mut issued: Vec<Assignment> = colorings.into_iter().map(|(_, a)| a).collect();
+        issued.sort_by_key(|a| a.main_amount());
+        assert_eq!(
+            issued,
+            amounts
+                .iter()
+                .map(|a| Assignment::Fungible(*a))
+                .collect::<Vec<_>>()
+        );
+
+        let wallet = six_txo_wallet();
+        let ifa = wallet
+            .issue_asset_ifa(
+                s!("IFA"),
+                s!("Ifa"),
+                0,
+                amounts.clone(),
+                vec![1000],
+                None,
+                false,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(settled(&ifa.balance), (1665, 1665, 1665));
+        let colorings = asset_colorings(&wallet, &ifa.asset_id);
+        let txos: HashSet<i32> = colorings.iter().map(|(t, _)| *t).collect();
+        assert_eq!((colorings.len(), txos.len()), (6, 6));
+        let fungible = colorings
+            .iter()
+            .filter(|(_, a)| matches!(a, Assignment::Fungible(_)))
+            .count();
+        assert_eq!(fungible, 5);
+        assert!(
+            colorings
+                .iter()
+                .any(|(_, a)| *a == Assignment::InflationRight(1000))
+        );
+    }
+
+    #[cfg(feature = "esplora")]
+    #[test]
+    fn issue_inflation_only() {
+        let wallet = exporting_wallet();
+        let ifa = wallet
+            .issue_asset_ifa(
+                s!("IFA"),
+                s!("Ifa"),
+                0,
+                vec![],
+                vec![1000],
+                None,
+                false,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(ifa.initial_supply, 0);
+        let b = ifa.balance;
+        assert_eq!((b.settled, b.future, b.spendable), (0, 0, 0));
+        let colorings = asset_colorings(&wallet, &ifa.asset_id);
+        assert_eq!(colorings.len(), 1);
+        assert_eq!(colorings[0].1, Assignment::InflationRight(1000));
+    }
+
+    // an imported contract keeps the details of its genesis
+    #[cfg(feature = "esplora")]
+    #[test]
+    fn import_keeps_contract_details() {
+        let wallet = exporting_wallet();
+        let txo = wallet.database.iter_txos().unwrap().pop().unwrap();
+        let spec = AssetSpec {
+            ticker: wallet._check_ticker(s!("NIA")).unwrap(),
+            name: wallet._check_name(s!("Nia")).unwrap(),
+            details: Some(Details::from_str("mocked details").unwrap()),
+            precision: wallet._check_precision(0).unwrap(),
+        };
+        let contract = ContractBuilder::with(
+            Identity::default(),
+            NonInflatableAsset::schema_rules(),
+            wallet.chain_net(),
+        )
+        .add_global_state("spec", spec)
+        .unwrap()
+        .add_global_state(
+            "terms",
+            wallet.new_asset_terms(RicardianContract::default(), None),
+        )
+        .unwrap()
+        .add_global_state(RGB_GLOBAL_ISSUED_SUPPLY, Amount::from(100u64))
+        .unwrap()
+        .add_fungible_state(
+            RGB_STATE_ASSET_OWNER,
+            wallet.get_builder_seal(txo.outpoint()),
+            100u64,
+        )
+        .unwrap()
+        .issue_contract()
+        .unwrap()
+        .into_consignment();
+        let mut bytes = vec![];
+        contract.save(&mut bytes).unwrap();
+
+        wallet.import_contract(&bytes, vec![]).unwrap();
+
+        let nia = wallet
+            .list_assets(vec![AssetSchema::Nia])
+            .unwrap()
+            .nia
+            .unwrap();
+        assert_eq!(nia.len(), 1);
+        assert_eq!(nia[0].details, Some(s!("mocked details")));
     }
 
     #[cfg(feature = "esplora")]

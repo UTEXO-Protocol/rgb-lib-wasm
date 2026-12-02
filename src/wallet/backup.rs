@@ -883,6 +883,34 @@ mod tests {
     #[cfg(feature = "esplora")]
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
+    fn issue_after_restore() {
+        use crate::wallet::offline::export_contract_tests::exporting_wallet;
+
+        let password = "password";
+        let wallet = exporting_wallet();
+        let asset = wallet
+            .issue_asset_nia(s!("NIA"), s!("Nia"), 0, vec![100])
+            .unwrap();
+        let backup_bytes = wallet.backup(password).unwrap();
+        drop(wallet);
+
+        let restored =
+            wallet_from_payload(open_backup(&backup_bytes, password).unwrap(), ":memory:").unwrap();
+        let balance = restored.get_asset_balance(asset.asset_id).unwrap();
+        assert_eq!(
+            (balance.settled, balance.future, balance.spendable),
+            (100, 100, 100)
+        );
+        restored
+            .issue_asset_nia(s!("NIA2"), s!("Nia 2"), 0, vec![200])
+            .unwrap();
+        let assets = restored.list_assets(vec![]).unwrap();
+        assert_eq!(assets.nia.unwrap().len(), 2);
+    }
+
+    #[cfg(feature = "esplora")]
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
     fn refresh_after_restore_backup_reads_signed_tx() {
         refresh_after_restore_backup_reads_signed_tx_impl(None);
     }
