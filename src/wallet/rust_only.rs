@@ -502,10 +502,13 @@ impl Wallet {
     pub async fn create_consignments(&self, psbt: String) -> Result<(), Error> {
         info!(self.logger, "Creating consignments...");
         let psbt = Psbt::from_str(&psbt)?;
-        let txid = psbt.unsigned_tx.compute_txid().to_string();
-        let tx = psbt.extract_tx().map_err(InternalError::from)?;
+        let txid = psbt
+            .extract_tx()
+            .map_err(InternalError::from)?
+            .compute_txid()
+            .to_string();
         let cp = self.shared_checkpoint("create_consignments");
-        if let Err(e) = self._build_send_consignments(&txid, &tx).await {
+        if let Err(e) = self._build_send_consignments(&txid, None).await {
             self.rollback_shared(cp);
             return Err(e);
         }
