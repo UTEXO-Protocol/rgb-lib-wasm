@@ -271,6 +271,7 @@ use crate::{
         verify_ed25519, verifying_key_from_bytes,
     },
     error::IndexerError,
+    no_wallet::RejectListSource,
     utils::{INDEXER_STOP_GAP, proxy_max_media},
     wallet::{AssignmentsCollection, Indexer},
 };

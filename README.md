@@ -485,7 +485,7 @@ To protect a wallet:
 | `inspectFascia(psbt, fascia, entropy?, maxFasciaSize, maxBundles, network)` | Check that a PSBT commits to the fascia of its RGB operation and inspect the operation, without a wallet. Refuses a fascia larger than `maxFasciaSize` bytes (`bigint \| number`) or with more than `maxBundles` bundles |
 | `fillSpvProofs(bytes, indexerConfig, signal?)` | Fill in the SPV proofs a transfer consignment misses, from an esplora indexer. `indexerConfig` is `{ Esplora: { url } }`. Returns `{ withoutProof, rewritten, consignment }` |
 
-rgb-lib's `validate_consignment_with_resolver` is not available. Its resolvers block on network I/O, and a browser cannot block. `validateConsignment` does this I/O itself, with async calls. UDA and CFA consignments give `UnknownRgbSchema`, because this library does not support these schemas.
+Rust callers can use `no_wallet::validate_consignment_with_resolver`, with their own synchronous witness, claim and reject list resolvers. It takes the consignment bytes in place of a path, because a browser has no files. A resolver cannot block on network I/O in a browser, so it must already hold its data. JavaScript does not export it, as the rgb-lib bindings do not. UDA and CFA consignments give `UnknownRgbSchema`, because this library does not support these schemas.
 
 Network and witness version arguments take the exact names: `'Mainnet'`, `'Testnet'`, `'Testnet4'`, `'Signet'`, `'Regtest'`, `'SignetCustom'`; `'Taproot'`, `'SegWitV0'`.
 

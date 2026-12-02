@@ -3,13 +3,13 @@
 use super::*;
 
 use crate::wallet::online::{
-    PendingClaims, RejectList, RejectListSource, check_terminal_opouts, connect_indexer,
+    PendingClaims, RejectList, check_terminal_opouts, connect_indexer,
     genesis_reject_list_source_validated, parse_reject_list, pending_claims, prefetch_proven,
     reject_list_from_evm, resolve_claims,
 };
 use crate::wallet::{Indexer, Wallet};
 
-/// Options for the [`validate_consignment`] function.
+/// Options for the [`validate_consignment`] and [`validate_consignment_with_resolver`] functions.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct ValidationOptions {
@@ -23,7 +23,8 @@ pub struct ValidationOptions {
     pub expected_asset_id: Option<String>,
 }
 
-/// Result of validating a valid RGB consignment, see [`validate_consignment`].
+/// Result of validating a valid RGB consignment, see [`validate_consignment`] and
+/// [`validate_consignment_with_resolver`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct ConsignmentValidation {
@@ -137,6 +138,58 @@ impl From<&Warning> for ValidationWarning {
     }
 }
 
+impl ConsignmentValidation {
+    fn new<const TRANSFER: bool>(
+        valid: &ValidConsignment<TRANSFER>,
+        asset_schema: AssetSchema,
+        safe_height: Option<NonZeroU32>,
+        offchain_id: Option<RgbTxid>,
+    ) -> Self {
+        let status = valid.validation_status();
+        let mut witnesses: Vec<ValidatedWitness> = status
+            .tx_ord_map
+            .iter()
+            .map(|(txid, ord)| ValidatedWitness {
+                txid: txid.to_string(),
+                status: (*ord).into(),
+                from_consignment: offchain_id == Some(*txid),
+            })
+            .collect();
+        witnesses.sort_by(|a, b| a.txid.cmp(&b.txid));
+        Self {
+            consignment_id: valid.consignment_id().to_string(),
+            is_transfer: TRANSFER,
+            asset_id: valid.contract_id().to_string(),
+            asset_schema,
+            safe_height: safe_height.map(NonZeroU32::get),
+            witnesses,
+            warnings: status
+                .warnings
+                .iter()
+                .map(ValidationWarning::from)
+                .collect(),
+        }
+    }
+}
+
+/// Where a contract's reject list is published, see [`ResolveRejectList`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RejectListSource {
+    /// A list of opouts served at a URL
+    Url(String),
+    /// A list of opouts kept by an `IRgbRejectList` EVM contract
+    Evm(EvmContract),
+}
+
+impl From<RejectListLocation> for RejectListSource {
+    fn from(location: RejectListLocation) -> Self {
+        match location {
+            RejectListLocation::Url(url) => Self::Url(url.to_string()),
+            RejectListLocation::Evm(contract) => Self::Evm(contract),
+        }
+    }
+}
+
 /// Validate a consignment without a wallet. Check each witness against the chain, except the
 /// [`ValidationOptions::offchain_txid`] one. Confirm mint claims through the EVM RPC of their
 /// chain. Check the terminal operations against the asset's reject list.
@@ -166,20 +219,7 @@ pub async fn validate_consignment(
         ),
         None => None,
     };
-    let offchain_id = options
-        .offchain_txid
-        .as_deref()
-        .map(|txid| RgbTxid::from_str(txid).map_err(|_| Error::InvalidTxid))
-        .transpose()?;
-    let expected_asset_id = options
-        .expected_asset_id
-        .as_deref()
-        .map(|asset_id| {
-            ContractId::from_str(asset_id).map_err(|_| Error::InvalidContractId {
-                contract_id: asset_id.to_string(),
-            })
-        })
-        .transpose()?;
+    let (offchain_id, expected_asset_id) = parse_options(options)?;
     match UniversalFile::load(consignment_bytes) {
         Ok(UniversalFile::Transfer(c)) => {
             validate_loaded(
@@ -209,15 +249,97 @@ pub async fn validate_consignment(
     }
 }
 
-async fn validate_loaded<const TRANSFER: bool>(
-    consignment: &Consignment<TRANSFER>,
-    indexer: &Indexer,
-    evm_rpc_urls: &HashMap<u64, String>,
+/// Trait to fetch the reject list of an asset, see [`validate_consignment_with_resolver`].
+///
+/// Return the list as published. The genesis sets the location, so limit the size and the fetch
+/// time.
+pub trait ResolveRejectList {
+    /// Return the body of the list at `url`: one opout per line, `!` marks an allow.
+    fn get_url_reject_list(&self, url: &str) -> Result<String, Error>;
+
+    /// Return all entries of the `IRgbRejectList` contract as of the latest block.
+    /// [`EvmRejectList::finalized`] counts the leading entries in finalized blocks. A count above
+    /// the number of entries, or an invalid opout, gives [`Error::InvalidRejectList`].
+    fn get_evm_reject_list(&self, contract: &EvmContract) -> Result<EvmRejectList, Error>;
+}
+
+/// Validate the consignment in `consignment_bytes` without a wallet, with caller-supplied resolvers.
+/// The witness resolver must be for [`ValidationOptions::bitcoin_network`]. The claim resolver
+/// must be for the chain of the asset's bridge. The consignment supplies the witness with
+/// [`ValidationOptions::offchain_txid`], because it may not be broadcast yet.
+///
+/// The claim resolver is needed only if the consignment has claims. The reject list resolver is
+/// needed only if the asset has a reject list. A missing one gives [`Error::NoClaimResolver`] or
+/// [`Error::NoRejectListResolver`].
+///
+/// The claim resolver confirms a mint only when its lock is final, made for the claim's
+/// [`LockId`] and amount, and included before the block that the mint commits to. Otherwise the
+/// call gives [`Error::MintLockNotFound`].
+///
+/// When `safe_height` is set, a witness mined above it, or not mined, gives a warning.
+pub fn validate_consignment_with_resolver(
+    consignment_bytes: &[u8],
+    resolver: &dyn ResolveWitness,
+    claim_resolver: Option<&dyn ResolveClaim>,
+    reject_list_resolver: Option<&dyn ResolveRejectList>,
     safe_height: Option<NonZeroU32>,
-    offchain_id: Option<RgbTxid>,
-    expected_asset_id: Option<ContractId>,
     options: &ValidationOptions,
 ) -> Result<ConsignmentValidation, Error> {
+    let (offchain_id, expected_asset_id) = parse_options(options)?;
+    match UniversalFile::load(consignment_bytes) {
+        Ok(UniversalFile::Transfer(c)) => validate_loaded_with_resolver(
+            &c,
+            resolver,
+            claim_resolver,
+            reject_list_resolver,
+            safe_height,
+            offchain_id,
+            expected_asset_id,
+            options,
+        ),
+        Ok(UniversalFile::Contract(c)) => validate_loaded_with_resolver(
+            &c,
+            resolver,
+            claim_resolver,
+            reject_list_resolver,
+            safe_height,
+            offchain_id,
+            expected_asset_id,
+            options,
+        ),
+        _ => Err(Error::InvalidConsignment),
+    }
+}
+
+/// Parse the offchain TXID, then the expected asset ID.
+fn parse_options(
+    options: &ValidationOptions,
+) -> Result<(Option<RgbTxid>, Option<ContractId>), Error> {
+    let offchain_id = options
+        .offchain_txid
+        .as_deref()
+        .map(|txid| RgbTxid::from_str(txid).map_err(|_| Error::InvalidTxid))
+        .transpose()?;
+    let expected_asset_id = options
+        .expected_asset_id
+        .as_deref()
+        .map(|asset_id| {
+            ContractId::from_str(asset_id).map_err(|_| Error::InvalidContractId {
+                contract_id: asset_id.to_string(),
+            })
+        })
+        .transpose()?;
+    Ok((offchain_id, expected_asset_id))
+}
+
+/// Check the asset ID and the offchain TXID, then run the deterministic validation.
+fn validate_start<const TRANSFER: bool>(
+    consignment: &Consignment<TRANSFER>,
+    offchain_id: Option<RgbTxid>,
+    expected_asset_id: Option<ContractId>,
+    safe_height: Option<NonZeroU32>,
+    options: &ValidationOptions,
+) -> Result<(AssetSchema, PendingConsignment<TRANSFER>), Error> {
     if let Some(expected) = expected_asset_id
         && consignment.contract_id() != expected
     {
@@ -237,16 +359,34 @@ async fn validate_loaded<const TRANSFER: bool>(
     }
 
     let asset_schema = AssetSchema::try_from(consignment.schema_id())?;
-    let chain_net: ChainNet = options.bitcoin_network.into();
     let config = ValidationConfig {
-        chain_net,
+        chain_net: options.bitcoin_network.into(),
         build_ops_dag: asset_schema.supports_reject_list(),
         safe_height,
     };
-    let mut pending = consignment
+    let pending = consignment
         .clone()
         .validate_deterministic(&asset_schema.schema_rules(), &config)
         .map_err(Wallet::validation_error)?;
+    Ok((asset_schema, pending))
+}
+
+async fn validate_loaded<const TRANSFER: bool>(
+    consignment: &Consignment<TRANSFER>,
+    indexer: &Indexer,
+    evm_rpc_urls: &HashMap<u64, String>,
+    safe_height: Option<NonZeroU32>,
+    offchain_id: Option<RgbTxid>,
+    expected_asset_id: Option<ContractId>,
+    options: &ValidationOptions,
+) -> Result<ConsignmentValidation, Error> {
+    let (asset_schema, mut pending) = validate_start(
+        consignment,
+        offchain_id,
+        expected_asset_id,
+        safe_height,
+        options,
+    )?;
 
     if let Some(PendingClaims {
         bridge_location,
@@ -260,7 +400,9 @@ async fn validate_loaded<const TRANSFER: bool>(
         let resolver =
             MintClaimResolver::fetch(&EvmClient::new(url), &bridge_location, &claims).await?;
         let checked = CheckedClaimResolver::with(&resolver, bridge_location)?;
-        let unconfirmed = resolve_claims(&mut pending, &resolver, &checked, &claims)?;
+        let unconfirmed = resolve_claims(&mut pending, &checked, &claims, |opid| {
+            resolver.is_expired(opid)
+        })?;
         if let Some(opid) = unconfirmed.first() {
             return Err(Error::MintLockNotFound {
                 opid: opid.to_string(),
@@ -270,7 +412,7 @@ async fn validate_loaded<const TRANSFER: bool>(
 
     let chain = prefetch_proven(
         indexer,
-        chain_net,
+        options.bitcoin_network.into(),
         consignment
             .bundled_witnesses()
             .map(|bw| (bw.witness_id(), bw.spv_proof.clone())),
@@ -293,30 +435,97 @@ async fn validate_loaded<const TRANSFER: bool>(
         check_terminal_opouts(&valid, &reject, &allow)?;
     }
 
-    let status = valid.validation_status();
-    let mut witnesses: Vec<ValidatedWitness> = status
-        .tx_ord_map
-        .iter()
-        .map(|(txid, ord)| ValidatedWitness {
-            txid: txid.to_string(),
-            status: (*ord).into(),
-            from_consignment: offchain_id == Some(*txid),
-        })
-        .collect();
-    witnesses.sort_by(|a, b| a.txid.cmp(&b.txid));
-    Ok(ConsignmentValidation {
-        consignment_id: valid.consignment_id().to_string(),
-        is_transfer: TRANSFER,
-        asset_id: valid.contract_id().to_string(),
+    Ok(ConsignmentValidation::new(
+        &valid,
         asset_schema,
-        safe_height: safe_height.map(NonZeroU32::get),
-        witnesses,
-        warnings: status
-            .warnings
-            .iter()
-            .map(ValidationWarning::from)
-            .collect(),
-    })
+        safe_height,
+        offchain_id,
+    ))
+}
+
+/// Validate the loaded consignment, see [`validate_consignment_with_resolver`].
+#[allow(clippy::too_many_arguments)]
+fn validate_loaded_with_resolver<const TRANSFER: bool>(
+    consignment: &Consignment<TRANSFER>,
+    resolver: &dyn ResolveWitness,
+    claim_resolver: Option<&dyn ResolveClaim>,
+    reject_list_resolver: Option<&dyn ResolveRejectList>,
+    safe_height: Option<NonZeroU32>,
+    offchain_id: Option<RgbTxid>,
+    expected_asset_id: Option<ContractId>,
+    options: &ValidationOptions,
+) -> Result<ConsignmentValidation, Error> {
+    let (asset_schema, mut pending) = validate_start(
+        consignment,
+        offchain_id,
+        expected_asset_id,
+        safe_height,
+        options,
+    )?;
+
+    if let Some(PendingClaims {
+        bridge_location,
+        claims,
+    }) = pending_claims(&mut pending, asset_schema)?
+    {
+        let claim_resolver = claim_resolver.ok_or(Error::NoClaimResolver)?;
+        let checked =
+            CheckedClaimResolver::with(DynClaimResolver(claim_resolver), bridge_location)?;
+        // a caller resolver cannot report an expired mint
+        let unconfirmed = resolve_claims(&mut pending, &checked, &claims, |_| false)?;
+        if let Some(opid) = unconfirmed.first() {
+            return Err(Error::MintLockNotFound {
+                opid: opid.to_string(),
+            });
+        }
+    }
+
+    pending
+        .pending()
+        .resolve_all(&OffchainResolverWasm {
+            witness_id: offchain_id,
+            consignment,
+            fallback: resolver,
+        })
+        .map_err(Wallet::validation_error)?;
+    let valid = pending.finalize();
+
+    if let Some(source) = genesis_reject_list_source_validated(asset_schema, &consignment.genesis)?
+    {
+        let reject_list_resolver = reject_list_resolver.ok_or(Error::NoRejectListResolver)?;
+        let (reject, allow) = match &source {
+            RejectListSource::Url(url) => {
+                parse_reject_list(&reject_list_resolver.get_url_reject_list(url)?).0
+            }
+            RejectListSource::Evm(contract) => {
+                reject_list_from_evm(&reject_list_resolver.get_evm_reject_list(contract)?)?
+            }
+        };
+        check_terminal_opouts(&valid, &reject, &allow)?;
+    }
+
+    Ok(ConsignmentValidation::new(
+        &valid,
+        asset_schema,
+        safe_height,
+        offchain_id,
+    ))
+}
+
+/// rgb-ops implements [`ResolveClaim`] for `&T` with a sized `T` only.
+struct DynClaimResolver<'a>(&'a dyn ResolveClaim);
+
+impl ResolveClaim for DynClaimResolver<'_> {
+    fn evm_chain_id(&self) -> Result<u64, ClaimResolverError> {
+        self.0.evm_chain_id()
+    }
+    fn is_confirmed(
+        &self,
+        location: &BridgeLocation,
+        claim: &Claim,
+    ) -> Result<bool, ClaimResolverError> {
+        self.0.is_confirmed(location, claim)
+    }
 }
 
 /// Fetch the reject list at `source`. Check that an EVM endpoint is on the list's chain.
@@ -351,6 +560,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::wallet::online::fake_esplora;
     use bdk_wallet::bitcoin::{CompactTarget, block::Version, consensus::serialize};
+    use std::cell::RefCell;
     use std::sync::Mutex;
 
     const SEND_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/inspection/send.rgbc");
@@ -536,6 +746,51 @@ pub(crate) mod tests {
 
     fn network(result: Result<ConsignmentValidation, Error>) -> bool {
         matches!(result, Err(Error::Network { .. }))
+    }
+
+    /// A witness resolver that knows the given TXs.
+    struct Witnesses {
+        txs: HashMap<RgbTxid, (bitcoin::Transaction, WitnessOrd)>,
+        chain_net_ok: bool,
+    }
+
+    impl ResolveWitness for Witnesses {
+        fn resolve_witness(&self, id: RgbTxid) -> Result<WitnessStatus, WitnessResolverError> {
+            Ok(self
+                .txs
+                .get(&id)
+                .map_or(WitnessStatus::Unresolved, |(tx, ord)| {
+                    WitnessStatus::Resolved(tx.clone(), *ord)
+                }))
+        }
+        fn check_chain_net(&self, _: ChainNet) -> Result<(), WitnessResolverError> {
+            if self.chain_net_ok {
+                Ok(())
+            } else {
+                Err(WitnessResolverError::WrongChainNet)
+            }
+        }
+    }
+
+    /// The witnesses of `transfer` in `mined`, mined at the given heights.
+    fn chain(transfer: &RgbTransfer, mined: &[(RgbTxid, u32)], chain_net_ok: bool) -> Witnesses {
+        let txs = transfer
+            .bundled_witnesses()
+            .filter_map(|bw| {
+                let (_, h) = mined.iter().find(|(id, _)| *id == bw.witness_id())?;
+                let pos = WitnessPos::bitcoin(NonZeroU32::new(*h).unwrap(), TIME as i64).unwrap();
+                Some((bw.witness_id(), (bw.tx.clone(), WitnessOrd::Mined(pos))))
+            })
+            .collect();
+        Witnesses { txs, chain_net_ok }
+    }
+
+    fn regtest(offchain_txid: Option<String>) -> ValidationOptions {
+        ValidationOptions {
+            bitcoin_network: BitcoinNetwork::Regtest,
+            offchain_txid,
+            expected_asset_id: None,
+        }
     }
 
     #[test]
@@ -910,5 +1165,226 @@ pub(crate) mod tests {
         assert_eq!(valid.asset_schema, AssetSchema::Bfa);
         assert_eq!(valid.asset_id, mint.contract_id().to_string());
         assert_eq!(valid.witnesses, vec![mined(witness_id, 100)]);
+
+        // caller-supplied resolvers
+        struct Claims {
+            chain_id: u64,
+            confirmed: bool,
+        }
+        impl ResolveClaim for Claims {
+            fn evm_chain_id(&self) -> Result<u64, ClaimResolverError> {
+                Ok(self.chain_id)
+            }
+            fn is_confirmed(
+                &self,
+                _: &BridgeLocation,
+                _: &Claim,
+            ) -> Result<bool, ClaimResolverError> {
+                Ok(self.confirmed)
+            }
+        }
+        let witnesses = chain(&mint, &[(witness_id, 100)], true);
+        let run = |claims: Option<&dyn ResolveClaim>| {
+            validate_consignment_with_resolver(
+                &bytes,
+                &witnesses,
+                claims,
+                None,
+                None,
+                &regtest(None),
+            )
+        };
+        assert_eq!(run(None), Err(Error::NoClaimResolver));
+        let valid = run(Some(&Claims {
+            chain_id: 31337,
+            confirmed: true,
+        }))
+        .unwrap();
+        assert_eq!(valid.asset_schema, AssetSchema::Bfa);
+        assert_eq!(valid.witnesses, vec![mined(witness_id, 100)]);
+        assert_eq!(
+            run(Some(&Claims {
+                chain_id: 31337,
+                confirmed: false,
+            })),
+            Err(Error::MintLockNotFound {
+                opid: opid.to_string()
+            })
+        );
+        assert_eq!(
+            run(Some(&Claims {
+                chain_id: 31338,
+                confirmed: true,
+            })),
+            Err(Error::EvmChainIdMismatch {
+                expected: 31337,
+                actual: 31338
+            })
+        );
+    }
+
+    #[test]
+    fn validate_consignment_with_resolver_witnesses() {
+        let send = send();
+        let bytes = save(send.clone());
+        let (terminal, history) = witnesses();
+        let run = |witnesses: &Witnesses, safe_height: Option<u32>, options: &ValidationOptions| {
+            validate_consignment_with_resolver(
+                &bytes,
+                witnesses,
+                None,
+                None,
+                safe_height.and_then(NonZeroU32::new),
+                options,
+            )
+        };
+
+        assert!(failed(run(&chain(&send, &[], true), None, &regtest(None))));
+
+        // the offchain witness is taken from the consignment, with no warning
+        let offchain = regtest(Some(terminal.to_string()));
+        let valid = run(&chain(&send, &[(history, 100)], true), None, &offchain).unwrap();
+        let tentative = ValidatedWitness {
+            txid: terminal.to_string(),
+            status: WitnessValidationStatus::Tentative,
+            from_consignment: true,
+        };
+        assert_eq!(
+            valid,
+            ConsignmentValidation {
+                consignment_id: send.consignment_id().to_string(),
+                is_transfer: true,
+                asset_id: send.contract_id().to_string(),
+                asset_schema: AssetSchema::Nia,
+                safe_height: None,
+                witnesses: sorted(vec![tentative, mined(history, 100)]),
+                warnings: vec![],
+            }
+        );
+
+        let both = chain(&send, &[(terminal, 110), (history, 100)], true);
+        let valid = run(&both, Some(110), &regtest(None)).unwrap();
+        assert_eq!(valid.safe_height, Some(110));
+        assert_eq!(
+            valid.witnesses,
+            sorted(vec![mined(terminal, 110), mined(history, 100)])
+        );
+        assert!(valid.warnings.is_empty());
+        assert_eq!(
+            run(&both, Some(109), &regtest(None)).unwrap().warnings,
+            vec![ValidationWarning::UnsafeHistory {
+                txids: vec![terminal.to_string()]
+            }]
+        );
+
+        let expected = mint().contract_id().to_string();
+        let mut options = regtest(None);
+        options.expected_asset_id = Some(expected.clone());
+        assert_eq!(
+            run(&both, None, &options),
+            Err(Error::AssetIdMismatch {
+                expected,
+                actual: send.contract_id().to_string()
+            })
+        );
+        let mut options = offchain.clone();
+        options.bitcoin_network = BitcoinNetwork::Testnet;
+        assert!(failed(run(&both, None, &options)));
+        let wrong_net = chain(&send, &[(terminal, 110), (history, 100)], false);
+        assert!(network(run(&wrong_net, None, &regtest(None))));
+        assert_eq!(
+            validate_consignment_with_resolver(
+                b"not a consignment",
+                &both,
+                None,
+                None,
+                None,
+                &regtest(None)
+            ),
+            Err(Error::InvalidConsignment)
+        );
+    }
+
+    #[test]
+    fn validate_consignment_with_resolver_reject_list() {
+        struct Lists {
+            url_list: Result<String, Error>,
+            evm_list: (Vec<EvmRejectListEntry>, usize),
+            read: RefCell<Vec<RejectListSource>>,
+        }
+        impl ResolveRejectList for Lists {
+            fn get_url_reject_list(&self, url: &str) -> Result<String, Error> {
+                self.read
+                    .borrow_mut()
+                    .push(RejectListSource::Url(url.to_string()));
+                self.url_list.clone()
+            }
+            fn get_evm_reject_list(&self, contract: &EvmContract) -> Result<EvmRejectList, Error> {
+                self.read
+                    .borrow_mut()
+                    .push(RejectListSource::Evm(*contract));
+                Ok(EvmRejectList {
+                    entries: self.evm_list.0.clone(),
+                    finalized: self.evm_list.1,
+                })
+            }
+        }
+        let lists = |url_list: Result<String, Error>, finalized: usize| Lists {
+            url_list,
+            evm_list: (vec![], finalized),
+            read: RefCell::new(vec![]),
+        };
+        // the fixtures are validated contracts, save them as plain ones
+        let contract = |validated: &[u8]| {
+            save(crate::no_wallet::inspection::valid_consignment::<false>(validated).unwrap())
+        };
+        let run = |bytes: &[u8], lists: Option<&dyn ResolveRejectList>| {
+            validate_consignment_with_resolver(
+                bytes,
+                &DumbResolver,
+                None,
+                lists,
+                None,
+                &regtest(None),
+            )
+        };
+
+        let ifa = &contract(include_bytes!(
+            "../../tests/fixtures/inspection/issuance_ifa.rgbc"
+        ));
+        assert_eq!(run(ifa, None), Err(Error::NoRejectListResolver));
+        let url = lists(Ok(s!("")), 0);
+        assert!(run(ifa, Some(&url)).is_ok());
+        let read = url.read.borrow().clone();
+        let source = s!("http://example.com/reject-list");
+        assert_eq!(read, vec![RejectListSource::Url(source.clone())]);
+        assert_eq!(
+            RgbRejectListInfo::from(read[0].clone()),
+            RgbRejectListInfo::Url(source)
+        );
+        let down = Error::Network {
+            details: s!("down"),
+        };
+        assert_eq!(run(ifa, Some(&lists(Err(down.clone()), 0))), Err(down));
+
+        let bfa = &contract(include_bytes!(
+            "../../tests/fixtures/inspection/issuance_bfa.rgbc"
+        ));
+        let evm = lists(Ok(s!("")), 0);
+        assert!(run(bfa, Some(&evm)).is_ok());
+        let read = evm.read.borrow().clone();
+        assert!(matches!(
+            read.as_slice(),
+            [source] if matches!(
+                RgbRejectListInfo::from(source.clone()),
+                RgbRejectListInfo::Evm(RgbEvmContractInfo { chain_id: 31337, .. })
+            )
+        ));
+        assert_eq!(
+            run(bfa, Some(&lists(Ok(s!("")), 1))),
+            Err(Error::InvalidRejectList {
+                details: s!("1 finalized entries reported out of 0")
+            })
+        );
     }
 }

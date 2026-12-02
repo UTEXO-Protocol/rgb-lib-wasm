@@ -608,24 +608,6 @@ impl std::fmt::Debug for InfoBatchTransfer {
     }
 }
 
-/// Where the reject list of an asset is kept.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) enum RejectListSource {
-    /// A list of opouts served at a URL
-    Url(String),
-    /// A list kept by an `IRgbRejectList` EVM contract
-    Evm(EvmContract),
-}
-
-impl From<RejectListLocation> for RejectListSource {
-    fn from(location: RejectListLocation) -> Self {
-        match location {
-            RejectListLocation::Url(url) => Self::Url(url.to_string()),
-            RejectListLocation::Evm(contract) => Self::Evm(contract),
-        }
-    }
-}
-
 /// The reject and allow opouts of a reject list.
 pub(crate) type RejectList = (HashSet<Opout>, HashSet<Opout>);
 
@@ -1007,17 +989,17 @@ pub(crate) fn pending_claims<const TRANSFER: bool>(
 
 /// Confirm the claims. Return the ones not confirmed yet. An expired mint gives
 /// [`Error::MintLockExpired`].
-pub(crate) fn resolve_claims<const TRANSFER: bool>(
+pub(crate) fn resolve_claims<const TRANSFER: bool, R: ResolveClaim>(
     pending: &mut PendingConsignment<TRANSFER>,
-    resolver: &MintClaimResolver,
-    checked: &CheckedClaimResolver<&MintClaimResolver>,
+    checked: &CheckedClaimResolver<R>,
     claims: &[Claim],
+    is_expired: impl Fn(&OpId) -> bool,
 ) -> Result<Vec<OpId>, Error> {
     let mut unconfirmed = vec![];
     for claim in claims {
         match pending.resolve_claim(checked, claim) {
             Ok(()) => {}
-            Err(ClaimResolverError::Unconfirmed(opid)) if resolver.is_expired(&opid) => {
+            Err(ClaimResolverError::Unconfirmed(opid)) if is_expired(&opid) => {
                 let Claim::Lock { before_block, .. } = claim;
                 return Err(Error::MintLockExpired {
                     opid: opid.to_string(),
@@ -5064,7 +5046,8 @@ impl Wallet {
             }
             Err(e) => return Err(e.into()),
         };
-        let unconfirmed = resolve_claims(pending, &resolver, &checked, claims)?;
+        let unconfirmed =
+            resolve_claims(pending, &checked, claims, |opid| resolver.is_expired(opid))?;
         Ok(ClaimsResolution::Resolved {
             evm_client,
             chain_id,

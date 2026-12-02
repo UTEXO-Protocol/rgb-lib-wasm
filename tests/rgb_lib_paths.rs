@@ -21,13 +21,14 @@ mod keys {
 
 mod no_wallet {
     use rgb_lib_wasm::no_wallet::{
-        BitcoinNetwork, BundleFilter, ConsignmentInspection, IndexerConfig, IndexerProtocol,
-        Invoice, InvoiceData, Opout, Outpoint, RecipientInfo, RecipientType, RgbBridgeLocationInfo,
+        BitcoinNetwork, BundleFilter, ConsignmentInspection, EvmRejectList, EvmRejectListEntry,
+        IndexerConfig, IndexerProtocol, Invoice, InvoiceData, Opout, Outpoint, RecipientInfo,
+        RecipientType, RejectListSource, ResolveRejectList, RgbBridgeLocationInfo,
         RgbEvmContractInfo, RgbGenesisInfo, RgbInputInfo, RgbInspection, RgbMediaInfo,
         RgbOperationInfo, RgbOutputInfo, RgbRejectListInfo, RgbTransitionInfo, SpvProofFill,
         TransitionGlobal, TransitionMetadata, TransportEndpoint, WitnessWithoutProof,
         fill_spv_proofs, inspect_consignment, inspect_fascia, recipient_id_from_script_buf,
-        script_buf_from_recipient_id,
+        script_buf_from_recipient_id, validate_consignment_with_resolver,
     };
 }
 

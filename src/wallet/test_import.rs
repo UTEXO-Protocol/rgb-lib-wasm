@@ -10,7 +10,10 @@ use super::test_burn::inflate_and_settle;
 use super::test_send::esplora_config;
 use crate::encryption::sha256_digest;
 use crate::no_wallet::inspection::tests::bump_nonce;
-use crate::no_wallet::{RgbRejectListInfo, ValidationOptions, validate_consignment};
+use crate::no_wallet::{
+    EvmRejectList, ResolveRejectList, RgbRejectListInfo, ValidationOptions, validate_consignment,
+    validate_consignment_with_resolver,
+};
 use crate::wallet::idb_store::{load_snapshot, save_snapshot};
 use crate::wallet::offline::test_wallet::{
     add_fake_txos, assert_no_partial_change, set_media, state,
@@ -19,8 +22,8 @@ use crate::wallet::{
     AssetFilter, Balance, Invoice, Online, SinglesigKeys, TransferScope, Wallet, WalletData,
 };
 use crate::{
-    AssetSchema, Assignment, BitcoinNetwork, Error, FileContent, OS_ASSET, Operation, RgbTransfer,
-    TransferStatus, WitnessVersion, generate_keys,
+    AssetSchema, Assignment, BitcoinNetwork, DumbResolver, Error, EvmContract, FileContent,
+    OS_ASSET, Operation, RgbTransfer, TransferStatus, WitnessVersion, generate_keys,
 };
 use rgbstd::containers::Contract;
 use rgbstd::{Opout, Txid as RgbTxid};
@@ -338,6 +341,33 @@ async fn import_contract_reject_list() {
     assert_eq!(validate(std::slice::from_ref(&input)).await, refused(all));
     // an allowed terminal shields itself only
     assert_eq!(validate(&[input, allow]).await, refused(shielded));
+
+    // caller-supplied resolvers
+    struct List(String);
+    impl ResolveRejectList for List {
+        fn get_url_reject_list(&self, _: &str) -> Result<String, Error> {
+            Ok(self.0.clone())
+        }
+        fn get_evm_reject_list(&self, _: &EvmContract) -> Result<EvmRejectList, Error> {
+            unreachable!()
+        }
+    }
+    let options = ValidationOptions {
+        bitcoin_network: BitcoinNetwork::Regtest,
+        offchain_txid: Some(txid),
+        expected_asset_id: None,
+    };
+    assert_eq!(
+        validate_consignment_with_resolver(
+            &bytes,
+            &DumbResolver,
+            None,
+            Some(&List(rejected.clone())),
+            None,
+            &options
+        ),
+        refused(vec![rejected])
+    );
 }
 
 /// A wallet that issues with no indexer.
