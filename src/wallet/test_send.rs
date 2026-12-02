@@ -2967,7 +2967,9 @@ async fn spend_double_receive() {
     }
 }
 
-// two pending sends of different assets spend disjoint inputs and keep them reserved until each fails or its TX is broadcast
+// two pending sends of different assets spend disjoint inputs
+// the first send releases its inputs when it fails
+// the second send keeps its inputs reserved after send_end and releases them when refresh broadcasts its TX
 #[wasm_bindgen_test]
 async fn pending_sends_no_shared_inputs() {
     let (mut s, s_on) = noutxo_wallet(wallet_data(vec![AssetSchema::Nia])).await;

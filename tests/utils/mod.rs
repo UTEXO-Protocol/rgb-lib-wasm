@@ -207,24 +207,21 @@ pub async fn get_block_height() -> u64 {
 pub async fn wait_for_esplora_sync() {
     let target = get_block_height().await;
     let client = reqwest::Client::new();
-    // 120 iterations × 500ms = 60s timeout
-    for _ in 0..120 {
+    let synced = poll_until(60_000, || async {
         let request = client.get(format!("{}/blocks/tip/height", ESPLORA_URL));
         // Never use the browser HTTP cache.
         #[cfg(target_arch = "wasm32")]
         let request = request.fetch_cache_no_store();
-        if let Ok(resp) = request.send().await {
-            if let Ok(text) = resp.text().await {
-                if let Ok(h) = text.trim().parse::<u64>() {
-                    if h >= target {
-                        return;
-                    }
-                }
-            }
-        }
-        sleep_ms(500).await;
-    }
-    panic!("Esplora did not sync to height {} within 60s", target);
+        let Ok(resp) = request.send().await else {
+            return false;
+        };
+        let Ok(text) = resp.text().await else {
+            return false;
+        };
+        text.trim().parse::<u64>().is_ok_and(|h| h >= target)
+    })
+    .await;
+    assert!(synced, "Esplora did not sync to height {target} within 60s");
 }
 
 pub async fn sleep_ms(ms: u32) {
@@ -297,6 +294,22 @@ pub async fn within<F: std::future::Future>(ms: u32, fut: F) -> Option<F::Output
         timer.as_mut().poll(cx).map(|()| None)
     })
     .await
+}
+
+/// Poll `done` every 100 ms until it gives true. Return false when `ms` pass first.
+#[allow(dead_code)]
+pub async fn poll_until<F, Fut>(ms: u32, mut done: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    within(ms, async {
+        while !done().await {
+            sleep_ms(100).await;
+        }
+    })
+    .await
+    .is_some()
 }
 
 thread_local! {

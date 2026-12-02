@@ -121,3 +121,9 @@ overflow-checks = true
 [profile.reldebug]
 inherits = "release"
 debug = 1
+
+[profile.test.package.scrypt]
+opt-level = 3
+
+[profile.test.package.salsa20]
+opt-level = 3

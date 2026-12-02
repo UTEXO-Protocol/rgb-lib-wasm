@@ -202,7 +202,18 @@ pub(super) async fn send_recipients(
         .txid
 }
 
-/// Refresh both wallets and mine, three times. Return the new transfer statuses of the receiver.
+/// Whether no batch transfer of the wallet can still change status.
+pub(super) fn none_pending(wallet: &Wallet) -> bool {
+    !wallet
+        .database
+        .iter_batch_transfers()
+        .unwrap()
+        .iter()
+        .any(|b| b.status.pending())
+}
+
+/// Refresh both wallets and mine, up to three times. Stop when no transfer is pending. Return the
+/// new transfer statuses of the receiver.
 pub(super) async fn settle_both(
     sender: &mut Wallet,
     sender_online: &Online,
@@ -210,7 +221,7 @@ pub(super) async fn settle_both(
     receiver_online: &Online,
 ) -> Vec<TransferStatus> {
     let mut statuses = vec![];
-    for _ in 0..3 {
+    for round in 0..3 {
         for (i, (wallet, online)) in [
             (&mut *receiver, receiver_online),
             (&mut *sender, sender_online),
@@ -233,6 +244,9 @@ pub(super) async fn settle_both(
                     statuses.extend(refreshed.updated_status);
                 }
             }
+        }
+        if round > 0 && none_pending(receiver) && none_pending(sender) {
+            break;
         }
         mine_blocks(1).await;
         wait_for_esplora_sync().await;

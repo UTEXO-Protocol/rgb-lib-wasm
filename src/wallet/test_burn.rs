@@ -33,7 +33,7 @@ fn reason() -> String {
     "ab".repeat(32)
 }
 
-/// Mine and refresh three times, so that the miner gets the broadcast transaction.
+/// Mine and refresh up to three times, until no transfer is pending.
 pub(super) async fn mine_and_refresh(wallet: &mut Wallet, online: &Online) {
     for _ in 0..3 {
         mine_blocks(1).await;
@@ -43,6 +43,9 @@ pub(super) async fn mine_and_refresh(wallet: &mut Wallet, online: &Online) {
             .refresh(online.clone(), None, vec![], false)
             .await
             .unwrap();
+        if none_pending(wallet) {
+            break;
+        }
     }
 }
 
@@ -507,7 +510,15 @@ async fn burn_end_refuses_failed_ended_and_other_operations() {
         wallet.burn_end(online.clone(), signed).await,
         Err(Error::CannotEndTransfer { .. })
     ));
-    mine_and_refresh(&mut wallet, &online).await;
+    // run all three rounds: nothing may broadcast the failed burn later
+    for _ in 0..3 {
+        mine_blocks(1).await;
+        wallet.full_sync(online.clone()).await.unwrap();
+        wallet
+            .refresh(online.clone(), None, vec![], false)
+            .await
+            .unwrap();
+    }
     assert_eq!(
         transfer(&wallet, &asset_id, idx).status,
         TransferStatus::Failed
