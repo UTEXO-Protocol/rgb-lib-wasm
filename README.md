@@ -167,6 +167,13 @@ is queued again. Await `flush()` to know that the state is stored.
 `backup` returns its bytes also when a save failed. `lastSaveError()` returns
 the error of the last failed save, until a save commits.
 
+A call that fails keeps the addresses it revealed and the TXs it broadcast, as
+rgb-lib does. An async call saves them before it returns. When that save fails,
+it returns a `Database` error that holds the call's error. A sync call queues the
+save. rgb-lib writes a broadcast TX to disk at once, while the call runs. Here it
+is saved when the call returns, because each save stores one snapshot of the
+whole wallet.
+
 `color_psbt_and_consume`, `consume_fascia` and `upsert_witness` await their
 save. When it fails, they return the `Database` error and put the RGB stock back
 as it was before the call.

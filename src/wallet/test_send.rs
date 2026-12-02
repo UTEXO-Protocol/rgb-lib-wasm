@@ -102,7 +102,7 @@ pub(super) fn esplora_config() -> crate::no_wallet::IndexerConfig {
     }
 }
 
-async fn invoice(
+pub(super) async fn invoice(
     wallet: &mut Wallet,
     online: &Online,
     assignment: Assignment,
@@ -2270,6 +2270,50 @@ async fn send_and_refresh_are_atomic() {
     assert_eq!(sent(&a, &txid).status, TransferStatus::WaitingCounterparty);
     settle_both(&mut a, &a_on, &mut b, &b_on).await;
     assert_eq!(transfer_of(&b, &witness).status, TransferStatus::Settled);
+}
+
+#[wasm_bindgen_test]
+async fn failed_receive_saves_revealed_addresses() {
+    let (mut b, b_on) = nia_wallet(1).await;
+    let revealed = |w: &Wallet| w.bdk_wallet.spk_index().last_revealed_indices();
+    let endpoints = vec![transport_endpoint(PROXY_URL)];
+    let fail = async |w: &mut Wallet| {
+        crate::utils::FAULT.with(|f| f.set(Some("witness_receive")));
+        let exp = default_rcv_expiration();
+        let res = witness_rcv(w, &b_on, None, Assignment::Any, exp, endpoints.clone()).await;
+        crate::utils::FAULT.with(|f| f.set(None));
+        res.err()
+    };
+    let before = revealed(&b);
+    assert_eq!(
+        fail(&mut b).await,
+        Some(Error::Internal {
+            details: s("fault injected in witness_receive")
+        })
+    );
+    assert_ne!(revealed(&b), before);
+    // a reload at once finds the revealed address
+    let copy = Wallet::new(b.get_wallet_data(), b.get_keys())
+        .await
+        .unwrap();
+    assert_eq!(revealed(&copy), revealed(&b));
+    // another wallet saves, so IndexedDB refuses the writes of `b`
+    copy.flush().await.unwrap();
+    let res = fail(&mut b).await;
+    assert!(
+        matches!(&res, Some(Error::Database { details })
+            if details.contains("IndexedDB keeps snapshot")
+                && details.contains("fault injected in witness_receive")),
+        "{res:?}"
+    );
+    crate::utils::FAULT.with(|f| f.set(Some("get_address")));
+    let res = b.get_address();
+    assert!(
+        matches!(&res, Err(Error::Database { details })
+            if details.contains("IndexedDB keeps snapshot")
+                && details.contains("fault injected in get_address")),
+        "{res:?}"
+    );
 }
 
 // a send_end whose save fails does not save the end later in the call

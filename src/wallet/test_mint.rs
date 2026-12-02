@@ -16,7 +16,7 @@ use crate::no_wallet::{
     ValidatedWitness, ValidationOptions, WitnessValidationStatus, validate_consignment,
 };
 use crate::wallet::offline::MOCK_ISSUE_MEDIA;
-use crate::wallet::offline::test_wallet::{assert_no_partial_change, state};
+use crate::wallet::offline::test_wallet::{assert_no_partial_change, state_but_bdk};
 use crate::wallet::online::assert_aborted_restores;
 use crate::wallet::online::{
     MOCK_MINT_KEPT_AMOUNT, RECEIVED_CONSIGNMENT_VALIDATIONS, paying_mint_opid, pending_claims,
@@ -306,6 +306,26 @@ async fn bfa_mint_settles_and_is_spendable() {
 
     let txid = psbt.unsigned_tx.compute_txid().to_string();
     let bytes = a.send_consignment_bytes(&txid, &asset_id).unwrap();
+    // the stored hash and the used flags of the outgoing row
+    let stored = |w: &Wallet| {
+        let t = transfer_of(w, &receive.recipient_id);
+        let hash = w
+            .database
+            .get_transfer(t.idx)
+            .unwrap()
+            .unwrap()
+            .consignment_hash;
+        (
+            hash,
+            t.transport_endpoints
+                .iter()
+                .map(|e| e.used)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let (hash, used) = stored(&a);
+    assert_eq!(hash, None);
+    assert!(!used.is_empty() && used.iter().all(|u| !u));
 
     // the mint consignment shows what is minted before the lock
     let inspection = inspect_consignment(&bytes, BundleFilter::Terminals).unwrap();
@@ -537,6 +557,9 @@ async fn bfa_mint_settles_and_is_spendable() {
     );
     assert!(validation.warnings.is_empty());
     let minted = mint_end(&mut a, &a_online, &res).await.unwrap();
+    let (hash, used) = stored(&a);
+    assert_eq!(hash, Some(hex::encode(sha256_digest(&bytes))));
+    assert!(!used.is_empty() && used.iter().all(|u| !u));
     assert!(witness_ord(&a, &txid).is_some());
     assert_eq!(minted.batch_transfer_idx, res.batch_transfer_idx);
     assert_eq!(minted.entropy, res.details.entropy);
@@ -1423,7 +1446,7 @@ async fn bfa_mint_begin_reserves_inputs() {
 
     // a failed post leaves no transfer
     let rcv = mint_rcv(&mut b, &b_online).await;
-    let before = state(&a);
+    let before = state_but_bdk(&a);
     rpc_fail(PROXY_URL, "consignment.post");
     let result = mint_begin(
         &mut a,
@@ -1434,7 +1457,7 @@ async fn bfa_mint_begin_reserves_inputs() {
     .await;
     clear_rpc_hooks();
     assert!(result.is_err(), "{result:?}");
-    assert_eq!(state(&a), before);
+    assert_eq!(state_but_bdk(&a), before);
     assert!(a.get_reserved_outpoints().unwrap().is_empty());
 }
 

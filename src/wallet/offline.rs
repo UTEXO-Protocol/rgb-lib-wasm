@@ -1388,8 +1388,8 @@ pub struct Wallet {
     pub(crate) media: std::cell::RefCell<HashMap<String, Vec<u8>>>,
     /// Mint locks a received consignment waits for. Key: receive dir of the transfer
     pub(crate) pending_mint_locks: HashMap<String, PendingMintLocks>,
-    /// TXs this wallet broadcast in the running operation. A failed operation keeps them in BDK.
-    #[cfg(feature = "esplora")]
+    /// TXs this wallet broadcast in the running operation, for tests.
+    #[cfg(all(test, feature = "esplora"))]
     pub(crate) broadcast_txs: Vec<BdkTransaction>,
     pub(crate) idb_queue: std::rc::Rc<super::idb_store::SaveQueue>,
     pub(crate) idb_sequence: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -1584,7 +1584,7 @@ impl Wallet {
             received_mints: HashMap::new(),
             media: HashMap::new().into(),
             pending_mint_locks: HashMap::new(),
-            #[cfg(feature = "esplora")]
+            #[cfg(all(test, feature = "esplora"))]
             broadcast_txs: Vec::new(),
             idb_queue: Default::default(),
             idb_sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -3289,10 +3289,7 @@ impl Wallet {
             if failed {
                 continue;
             }
-            if let Some(mint) = self
-                .received_mints
-                .get(&self.received_key(&self.received_mints, transfer))
-            {
+            if let Some(mint) = self.received_mints.get(&self.get_receive_dir(transfer)) {
                 received_mints.push(mint.clone());
             }
         }
@@ -3343,7 +3340,7 @@ impl Wallet {
             TransferKind::ReceiveBlind | TransferKind::ReceiveWitness => {
                 let bytes = self
                     .received_consignments
-                    .get(&self.received_key(&self.received_consignments, transfer));
+                    .get(&self.get_receive_dir(transfer));
                 match batch_transfer.status {
                     // a failed receive can keep bytes the wallet did not validate
                     TransferStatus::Failed => None,
@@ -3351,10 +3348,10 @@ impl Wallet {
                     TransferStatus::Initiated | TransferStatus::WaitingCounterparty => bytes
                         .filter(|b| {
                             self.received_mints
-                                .contains_key(&self.received_key(&self.received_mints, transfer))
+                                .contains_key(&self.get_receive_dir(transfer))
                                 && self
                                     .pending_mint_locks
-                                    .get(&self.received_key(&self.pending_mint_locks, transfer))
+                                    .get(&self.get_receive_dir(transfer))
                                     .is_some_and(|l| {
                                         l.consignment_digest == hex::encode(sha256_digest(b))
                                     })
@@ -3834,29 +3831,6 @@ impl Wallet {
                 .clone()
                 .expect("transfer should have a recipient ID")
         })
-    }
-
-    /// Key to read the data of an incoming transfer from `map`.
-    /// A wallet of an older release keeps this data under the normalized recipient ID.
-    pub(crate) fn received_key<V>(
-        &self,
-        map: &HashMap<String, V>,
-        transfer: &DbTransfer,
-    ) -> String {
-        let key = self.get_receive_dir(transfer);
-        if !Self::has_own_receive_dir(transfer) && !map.contains_key(&key) {
-            let normalized = self.normalize_recipient_id(&key);
-            if map.contains_key(&normalized) {
-                return normalized;
-            }
-        }
-        key
-    }
-
-    /// A receive on a reused address marked as shared has its recipient ID as receive dir.
-    /// Its data keeps the key of a receive without a dir.
-    fn has_own_receive_dir(transfer: &DbTransfer) -> bool {
-        transfer.receive_dir.is_some() && transfer.receive_dir != transfer.recipient_id
     }
 
     pub(crate) fn get_transfer_data(
@@ -4917,6 +4891,7 @@ pub(crate) struct SharedCheckpoint {
 /// The wallet state an operation can change, restored when the operation fails.
 pub(crate) struct Checkpoint {
     shared: SharedCheckpoint,
+    /// BDK at the start, to tell whether the operation changed it.
     bdk_changeset: ChangeSet,
     #[cfg(feature = "esplora")]
     transfer_artifacts: HashMap<String, super::online::TransferArtifacts>,
@@ -5182,7 +5157,7 @@ impl Wallet {
     }
 
     pub(crate) fn checkpoint(&mut self, op: &'static str) -> Checkpoint {
-        #[cfg(feature = "esplora")]
+        #[cfg(all(test, feature = "esplora"))]
         self.broadcast_txs.clear();
         Checkpoint {
             shared: self.shared_checkpoint(op),
@@ -5206,7 +5181,8 @@ impl Wallet {
         *self.rgb_stock.borrow_mut() = cp.stock.map(Stock::with);
     }
 
-    fn rollback(&mut self, cp: Checkpoint) {
+    /// Restore `cp` and return whether the operation changed BDK.
+    fn rollback(&mut self, cp: Checkpoint) -> bool {
         let op = cp.shared.op;
         self.rollback_shared(cp.shared);
         #[cfg(feature = "esplora")]
@@ -5219,45 +5195,29 @@ impl Wallet {
         self.received_mints = cp.received_mints;
         self.media = cp.media.into();
         self.pending_mint_locks = cp.pending_mint_locks;
-        #[cfg(feature = "esplora")]
-        if !self.broadcast_txs.is_empty() {
-            // a broadcast TX stays in BDK, as its change can pay an address revealed here
-            let last_seen = (now().unix_timestamp() as u64).saturating_add(1);
-            let txs = self.broadcast_txs.iter().cloned().map(|tx| (tx, last_seen));
-            self.bdk_wallet.apply_unconfirmed_txs(txs);
-            if let Err(e) = self.bdk_wallet.persist(&mut self.bdk_database) {
-                error!(self.logger, "Cannot keep the TXs broadcast in {op}: {e}");
-            }
-            return;
+        // BDK keeps its changes, as in rgb-lib: revealed indices and broadcast TXs stay
+        if let Err(e) = self.bdk_wallet.persist(&mut self.bdk_database) {
+            error!(self.logger, "Cannot keep the BDK changes of {op}: {e}");
         }
-        if self.bdk_changeset() != cp.bdk_changeset {
-            match self.load_bdk(cp.bdk_changeset) {
-                Ok((bdk_database, bdk_wallet)) => {
-                    self.bdk_database = bdk_database;
-                    self.bdk_wallet = bdk_wallet;
-                }
-                Err(e) => error!(self.logger, "Cannot restore BDK after {op}: {e}"),
-            }
-        }
+        self.bdk_changeset() != cp.bdk_changeset
     }
 
     /// End an operation in memory. Restore `cp` on an error that `keep` rejects.
+    /// Return also whether a rollback left BDK changed.
     pub(crate) fn commit_in_memory<T>(
         &mut self,
         cp: Checkpoint,
         res: Result<T, Error>,
         keep: fn(&Error) -> bool,
-    ) -> Result<T, Error> {
+    ) -> (Result<T, Error>, bool) {
         let res = res.and_then(|v| fault_point(cp.shared.op).map(|()| v));
         let res = match res {
             Err(e) if keep(&e) => Err(e),
             _ if crate::abort::fired() => Err(Error::Aborted),
             res => res,
         };
-        if matches!(&res, Err(e) if !keep(e)) {
-            self.rollback(cp);
-        }
-        res
+        let bdk_changed = matches!(&res, Err(e) if !keep(e)) && self.rollback(cp);
+        (res, bdk_changed)
     }
 
     /// End an operation as `commit_in_memory` does, then save.
@@ -5268,19 +5228,9 @@ impl Wallet {
         keep: fn(&Error) -> bool,
     ) -> Result<T, Error> {
         match self.commit_in_memory(cp, res, keep) {
-            Err(e) if !keep(&e) => {
-                // save the broadcast TXs that rollback keeps in BDK
-                #[cfg(feature = "esplora")]
-                if !self.broadcast_txs.is_empty()
-                    && let Err(f) = self.flush().await
-                {
-                    return Err(Error::Database {
-                        details: format!("{f}; {e}"),
-                    });
-                }
-                Err(e)
-            }
-            res => match (self.flush().await, res) {
+            (Err(e), false) if !keep(&e) => Err(e),
+            // a rollback that changed BDK saves it
+            (res, _) => match (self.flush().await, res) {
                 (Err(f), Err(e)) => Err(Error::Database {
                     details: format!("{f}; {e}"),
                 }),
@@ -5297,9 +5247,15 @@ impl Wallet {
         res: Result<T, Error>,
     ) -> Result<T, Error> {
         let res = res.and_then(|v| fault_point(cp.shared.op).map(|()| v));
-        if res.is_err() {
-            self.rollback(cp);
-            return res;
+        if let Err(e) = res {
+            if self.rollback(cp)
+                && let Err(f) = self.queue_save()
+            {
+                return Err(Error::Database {
+                    details: format!("{f}; {e}"),
+                });
+            }
+            return Err(e);
         }
         self.queue_save()?;
         res
@@ -5423,7 +5379,7 @@ pub(crate) mod test_wallet {
             received_mints: HashMap::new(),
             media: HashMap::new().into(),
             pending_mint_locks: HashMap::new(),
-            #[cfg(feature = "esplora")]
+            #[cfg(all(test, feature = "esplora"))]
             broadcast_txs: Vec::new(),
             idb_queue: Default::default(),
             idb_sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -5489,7 +5445,14 @@ pub(crate) mod test_wallet {
         })
     }
 
-    /// Fail `call` at `fault` and check that it changed nothing but BDK for its broadcasts.
+    /// Return the state a failed operation restores: all but BDK.
+    pub(crate) fn state_but_bdk(wallet: &Wallet) -> serde_json::Value {
+        let mut state = state(wallet);
+        state["bdk"].take();
+        state
+    }
+
+    /// Fail `call` at `fault` and check that it changed nothing but BDK.
     /// Return the txids it broadcast.
     pub(crate) async fn assert_no_partial_change<T>(
         wallet: &mut Wallet,
@@ -5497,7 +5460,7 @@ pub(crate) mod test_wallet {
         broadcasts: usize,
         call: impl AsyncFnOnce(&mut Wallet) -> Result<T, Error>,
     ) -> Vec<String> {
-        let mut before = state(wallet);
+        let before = state_but_bdk(wallet);
         crate::utils::FAULT.with(|f| f.set(Some(fault)));
         let res = call(wallet).await;
         crate::utils::FAULT.with(|f| f.set(None));
@@ -5508,10 +5471,8 @@ pub(crate) mod test_wallet {
             })
         );
         assert_eq!(wallet.broadcast_txs.len(), broadcasts);
-        let mut after = state(wallet);
+        let after = state_but_bdk(wallet);
         if broadcasts > 0 {
-            before["bdk"].take();
-            after["bdk"].take();
             for tx in &wallet.broadcast_txs {
                 assert!(wallet.bdk_wallet.get_tx(tx.compute_txid()).is_some());
             }
@@ -5586,14 +5547,17 @@ pub(crate) mod test_wallet {
     }
 
     #[test]
-    fn get_address_is_atomic() {
+    fn get_address_failure_keeps_revealed_index() {
         let mut wallet = make_test_wallet();
+        let revealed = |w: &Wallet| w.bdk_wallet.spk_index().last_revealed_indices();
+        let before = revealed(&wallet);
         block_on(assert_no_partial_change(
             &mut wallet,
             "get_address",
             0,
             async |w| w.get_address(),
         ));
+        assert_ne!(revealed(&wallet), before);
     }
 }
 
@@ -5658,6 +5622,9 @@ mod mainnet_schema_tests {
         reopened
             .issue_asset_nia(s!("NIA"), s!("Nia"), 0, vec![100])
             .unwrap();
+        let transfers = reopened.database.iter_transfers().unwrap();
+        assert_eq!(transfers.len(), 1);
+        assert_eq!(transfers[0].recipient_encryption, Encryption::Unsupported);
     }
 
     #[test]
@@ -6321,35 +6288,25 @@ mod receive_expiration_tests {
         assert_eq!(wallet.database.iter_batch_transfers().unwrap().len(), 2);
     }
 
-    // A receive marked as shared keeps the key its release wrote: raw or normalized.
+    // A receive marked as shared keeps its raw recipient ID as data key.
     #[test]
     fn marked_receive_keeps_its_data_key() {
         let mut wallet = make_test_wallet();
         let (server, _mocks) = proxy_with_quota(1, 100);
         let endpoints = vec![format!("rpc://{}", server.host_with_port())];
         let witness = RecipientType::Witness;
-        for normalized in [false, true] {
-            let d1 = receive_at(&mut wallet, endpoints.clone(), witness, None).unwrap();
-            let idx = wallet.store_receive_transfer(&d1, 1).unwrap();
-            let t1 = wallet.database.get_transfer(idx).unwrap().unwrap();
-            let key = if normalized {
-                wallet.normalize_recipient_id(&d1.recipient_id)
-            } else {
-                d1.recipient_id.clone()
-            };
-            wallet
-                .received_consignments
-                .insert(key.clone(), key.clone().into_bytes());
-            assert_eq!(wallet.received_key(&wallet.received_consignments, &t1), key);
+        let d1 = receive_at(&mut wallet, endpoints.clone(), witness, None).unwrap();
+        let idx = wallet.store_receive_transfer(&d1, 1).unwrap();
+        let t1 = wallet.database.get_transfer(idx).unwrap().unwrap();
+        let key = d1.recipient_id.clone();
+        assert_eq!(wallet.get_receive_dir(&t1), key);
 
-            let d2 = receive_at(&mut wallet, endpoints.clone(), witness, d1.address).unwrap();
-            wallet.store_receive_transfer(&d2, 1).unwrap();
-            let t1 = wallet.database.get_transfer(t1.idx).unwrap().unwrap();
-            assert_eq!(t1.receive_dir, Some(d1.recipient_id));
-            let got = wallet.received_key(&wallet.received_consignments, &t1);
-            assert_eq!(got, key);
-            assert_eq!(wallet.received_consignments[&got], key.as_bytes());
-        }
+        let d2 = receive_at(&mut wallet, endpoints, witness, d1.address).unwrap();
+        wallet.store_receive_transfer(&d2, 1).unwrap();
+        let t1 = wallet.database.get_transfer(t1.idx).unwrap().unwrap();
+        assert_eq!(t1.receive_dir, Some(d1.recipient_id));
+        let got = wallet.get_receive_dir(&t1);
+        assert_eq!(got, key);
     }
 
     #[test]

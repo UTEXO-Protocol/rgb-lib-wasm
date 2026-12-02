@@ -247,6 +247,14 @@ mod persistence {
             matches!(res, Err(Error::Database { .. })),
             "get_address returned {res:?} after a failed save"
         );
+        crate::utils::FAULT.with(|f| f.set(Some("get_address")));
+        let res = wallet.get_address();
+        assert!(
+            matches!(&res, Err(Error::Database { details })
+                if details.contains("IndexedDB keeps snapshot")
+                    && details.contains("fault injected in get_address")),
+            "{res:?}"
+        );
 
         // put back a snapshot of this wallet, so its next save commits
         let stored = load_snapshot(&key).await.unwrap().unwrap();
