@@ -87,7 +87,7 @@ await init();
 
 ```javascript
 const keys = generateKeys('Regtest', 'Taproot');
-// keys: { mnemonic, accountXpubVanilla, accountXpubColored, masterFingerprint, witnessVersion }
+// keys: { mnemonic, xpub, accountXpubVanilla, accountXpubColored, masterFingerprint, witnessVersion }
 
 const restored = restoreKeys('Regtest', keys.mnemonic, 'Taproot');
 ```
@@ -234,7 +234,7 @@ const begin = await wallet.sendBegin(online, recipientMap, false, 1n, 1, Math.fl
 // begin: { psbt, batchTransferIdx, details }; dryRun = true saves nothing and gives batchTransferIdx null
 const signed = wallet.signPsbt(begin.psbt);
 const result = await wallet.sendEnd(online, signed);
-// result: { txid, batchTransferIdx }
+// result: { txid, batchTransferIdx, entropy }
 ```
 
 ### Sending BTC
@@ -349,7 +349,7 @@ const needed = wallet.backupInfo(); // true if wallet changed since last backup
 
 // Restore into a data directory that holds no wallet of this fingerprint,
 // then open it. A directory that holds one gives WalletDirAlreadyExists.
-await restoreBackup(backupBytes, 'my-password', dataDir);
+await restoreBackup(bytes, 'my-password', dataDir);
 const restored = await Wallet.load(dataDir, masterFingerprint, mnemonic);
 ```
 
@@ -372,7 +372,7 @@ if (wallet.backupInfo()) {
 
 // Check status
 const info = await wallet.backupStoreInfo();
-// info: { backupExists, serverVersion, backupRequired }
+// info: { backupExists, serverVersion, backupRequired, lastBackupError }
 
 // Restore
 await wallet.restoreFromStore();
@@ -592,8 +592,8 @@ Network and witness version arguments take the exact names: `'Mainnet'`, `'Testn
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `esplora` | yes | Online operations via Esplora HTTP indexer |
-| `camel_case` | yes | camelCase JSON serialization for all types |
+| `esplora` | yes | Online operations through an Esplora HTTP indexer. Without it, only the offline APIs are built, as in rgb-lib without an indexer feature. These include `create_consignments`, the validation types and `validate_consignment_with_resolver` |
+| `camel_case` | no | camelCase JSON serialization for all types. The JS bindings enable it |
 
 
 ## Running tests
