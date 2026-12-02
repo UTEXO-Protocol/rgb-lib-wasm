@@ -8,10 +8,8 @@ use crate::utils::ABORT_AT;
 use crate::wallet::offline::test_wallet::assert_no_partial_change;
 use crate::wallet::online::assert_abort_restores;
 use crate::wallet::vss::VssBackupConfig;
-use crate::wallet::{
-    Online, Outpoint, SyncKeychain, SyncOptions, SyncStrategy, TransactionType, Wallet,
-};
-use crate::{AbortController, AssetSchema, Error, TransferStatus, WalletTransactionType};
+use crate::wallet::{Online, SyncKeychain, SyncOptions, SyncStrategy, TransactionType, Wallet};
+use crate::{AbortController, AssetSchema, Error, WalletTransactionType};
 use bdk_wallet::KeychainKind;
 use bdk_wallet::bitcoin::OutPoint;
 use bdk_wallet::bitcoin::psbt::Psbt;

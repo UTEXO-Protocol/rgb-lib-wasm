@@ -14,8 +14,8 @@ use crate::wallet::{
     TransferScope, TransportEndpoint, Unspent, Wallet,
 };
 use crate::{
-    AssetSchema, Assignment, BitcoinNetwork, Error, FileContent, OS_LINK, RgbTransfer, TS_LINK,
-    TransferKind, TransferStatus, TypeOfTransition,
+    AssetSchema, Assignment, BitcoinNetwork, Error, OS_LINK, TS_LINK, TransferKind, TransferStatus,
+    TypeOfTransition,
 };
 use bdk_wallet::bitcoin::psbt::Psbt;
 use bdk_wallet::bitcoin::{OutPoint, Txid};
