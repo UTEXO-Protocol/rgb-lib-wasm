@@ -253,14 +253,15 @@ const txid = await wallet.sendBtcEnd(online, signed);
 // The last two arguments are the encryption preference and the quota.
 // Encryption is 'Required' (default), 'Unsupported' or 'Optional'.
 // The quota is the number of transfers (default 1). Above 1, it needs transport endpoints.
-const blind = await wallet.blindReceive(online, null, 'Any', Math.floor(Date.now() / 1000) + 86400, ['rpc://localhost:3000/json-rpc'], 1, null, null);
+// The argument after the assignment is the receive amount policy: 'Whatever', 'Exact' or 'AtLeast'. 'Exact' and 'AtLeast' need a non-zero amount.
+const blind = await wallet.blindReceive(online, null, 'Any', 'Whatever', Math.floor(Date.now() / 1000) + 86400, ['rpc://localhost:3000/json-rpc'], 1, null, null);
 // blind: { invoice, recipientId, expirationTimestamp, batchTransferIdx, publicKey, address }
 
 // Witness receive (address-based)
-const witness = await wallet.witnessReceive(online, null, { Fungible: 100 }, Math.floor(Date.now() / 1000) + 86400, ['rpc://localhost:3000/json-rpc'], 1, null, null);
+const witness = await wallet.witnessReceive(online, null, { Fungible: 100 }, 'Whatever', Math.floor(Date.now() / 1000) + 86400, ['rpc://localhost:3000/json-rpc'], 1, null, null);
 
 // Witness receive that reuses the address of an earlier one (the last argument)
-const again = await wallet.witnessReceive(online, null, { Fungible: 50 }, Math.floor(Date.now() / 1000) + 86400, ['rpc://localhost:3000/json-rpc'], 1, null, null, witness.address);
+const again = await wallet.witnessReceive(online, null, { Fungible: 50 }, 'Whatever', Math.floor(Date.now() / 1000) + 86400, ['rpc://localhost:3000/json-rpc'], 1, null, null, witness.address);
 ```
 
 `address` is the address a witness receive pays. It is `null` for a blind receive.
@@ -546,8 +547,8 @@ Network and witness version arguments take the exact names: `'Mainnet'`, `'Testn
 | `issueAssetNia(ticker, name, precision, amounts)` | no | Issue a Non-Inflatable Asset |
 | `issueAssetIfa(ticker, name, precision, amounts, inflationAmounts, rejectListUrl?, linkRight, linkedFromContract?, skipContractChecks)` | no | Issue an Inflatable Fungible Asset, with its link right if `linkRight`; `skipContractChecks` skips the checks on `linkedFromContract` |
 | `issueAssetBfa(ticker, name, precision, mintRights, chainId, contractAddress, rejectListAddress?, linkRight, linkedFromContract?, skipContractChecks)` | no | Issue a Bridged Fungible Asset with mint rights and no units, with its link right if `linkRight`; `skipContractChecks` skips the checks on `linkedFromContract` |
-| `blindReceive(..., quota?, signal?)` | yes | Create a blind receive invoice and reserve it on the proxies. `quota` is the number of transfers it can receive (default 1) |
-| `witnessReceive(..., quota?, address?, signal?)` | yes | Create a witness receive invoice and reserve it on the proxies. `quota` is the number of transfers it can receive (default 1). `address` reuses the address of an earlier witness receive |
+| `blindReceive(..., quota?, signal?)` | yes | Create a blind receive invoice and reserve it on the proxies. `receiveAmountPolicy` checks the received amount (`'Exact'` and `'AtLeast'` need a non-zero amount). `quota` is the number of transfers it can receive (default 1) |
+| `witnessReceive(..., quota?, address?, signal?)` | yes | Create a witness receive invoice and reserve it on the proxies. `receiveAmountPolicy` checks the received amount (`'Exact'` and `'AtLeast'` need a non-zero amount). `quota` is the number of transfers it can receive (default 1). `address` reuses the address of an earlier witness receive |
 | `send(online, recipientMap, donation, feeRate, minConf, expiration, senderEndpoint?, signal?)` | yes | Send RGB assets, signing with the wallet keys |
 | `sendBegin(..., signal?)` | yes | Prepare RGB send PSBT, save it as Initiated unless dryRun |
 | `sendEnd(online, psbt)` | yes | Broadcast RGB send PSBT |
