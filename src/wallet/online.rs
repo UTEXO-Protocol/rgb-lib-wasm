@@ -701,6 +701,11 @@ fn mint_pays_requested(requested: Option<&Assignment>, received: u64) -> bool {
     }
 }
 
+/// Whether a received assignment has the type of the requested one. The amount is not checked.
+fn received_matches_requested(requested: &Assignment, received: &Assignment) -> bool {
+    std::mem::discriminant(received) == std::mem::discriminant(requested)
+}
+
 /// Whether a receive lookup failed for a transport or protocol reason.
 fn proxy_lookup_failed(e: &Error) -> bool {
     matches!(
@@ -6472,6 +6477,32 @@ impl Wallet {
                 .await;
         }
 
+        // Refuse an assignment of a type the invoice does not request. A donation is already
+        // broadcast: a refusal does not stop it.
+        let donation_tx = Self::donation_signed_tx(&paying_bundle.tx);
+        if donation_tx.is_none()
+            && let Some(requested) = transfer
+                .requested_assignment
+                .as_ref()
+                .filter(|a| **a != Assignment::Any)
+            && let Some(received) = receiving.values().next()
+            && !received_matches_requested(requested, received)
+        {
+            error!(
+                self.logger,
+                "Received {received:?}, requested {requested:?}"
+            );
+            return self
+                ._refuse_consignment_async(
+                    data,
+                    transfer,
+                    recipient_seed,
+                    updated_batch_transfer,
+                    mint_known,
+                )
+                .await;
+        }
+
         // the mint that pays this recipient, not a mint in its history. Its lock must equal the
         // amount received. All of that amount must come from this mint and match the invoice.
         let mut paying_claim = None;
@@ -6614,8 +6645,6 @@ impl Wallet {
                 )
                 .await;
         }
-
-        let donation_tx = Self::donation_signed_tx(&paying_bundle.tx);
 
         let received_mint = paying_claim
             .as_ref()
@@ -21019,6 +21048,29 @@ mod recipient_checks_tests {
             matches!(result, Err(Error::InvalidRecipientNetwork)),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn received_matches_requested_compares_types() {
+        let check = |requested: Assignment, received: Assignment| {
+            received_matches_requested(&requested, &received)
+        };
+
+        // Another type does not match, whatever the amount.
+        assert!(!check(
+            Assignment::Fungible(66),
+            Assignment::InflationRight(66)
+        ));
+        assert!(!check(Assignment::Fungible(66), Assignment::NonFungible));
+        assert!(!check(
+            Assignment::InflationRight(5),
+            Assignment::Fungible(5)
+        ));
+        assert!(!check(Assignment::NonFungible, Assignment::Fungible(1)));
+
+        // The same type matches, whatever the amount.
+        assert!(check(Assignment::NonFungible, Assignment::NonFungible));
+        assert!(check(Assignment::Fungible(66), Assignment::Fungible(1)));
     }
 }
 

@@ -4516,10 +4516,11 @@ impl Wallet {
     /// Blind an UTXO to receive RGB assets and return the resulting [`ReceiveData`].
     ///
     /// An optional asset ID can be specified, which will be embedded in the invoice, resulting in
-    /// the refusal of the transfer is the asset doesn't match.
+    /// the refusal of the transfer if the asset doesn't match.
     ///
     /// An optional amount can be specified, which will be embedded in the invoice. It will not be
-    /// checked when accepting the transfer.
+    /// checked when accepting the transfer. Received assignments of a type other than the
+    /// requested one are refused (unless [`Assignment::Any`] is requested).
     ///
     /// A UTXO holds at most one mint right of an asset. An [`Assignment::MintRight`] invoice blinds
     /// a UTXO that holds no mint right and is not due to receive one. The wallet refuses a transfer
@@ -4627,10 +4628,11 @@ impl Wallet {
     /// Create an address to receive RGB assets and return the resulting [`ReceiveData`].
     ///
     /// An optional asset ID can be specified, which will be embedded in the invoice, resulting in
-    /// the refusal of the transfer is the asset doesn't match.
+    /// the refusal of the transfer if the asset doesn't match.
     ///
     /// An optional amount can be specified, which will be embedded in the invoice. It will not be
-    /// checked when accepting the transfer.
+    /// checked when accepting the transfer. Received assignments of a type other than the
+    /// requested one are refused (unless [`Assignment::Any`] is requested).
     ///
     /// An expiration UTC timestamp must be specified, which will set the expiration of the
     /// invoice and the transfer.
