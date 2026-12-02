@@ -8676,6 +8676,11 @@ impl Wallet {
                 }
                 Ok(None)
             }
+            // a failed receive lookup is no transfer, as in rgb-lib
+            Err(e) if incoming && proxy_lookup_failed(&e) => {
+                self._rollback_transfer(savepoint);
+                Ok(None)
+            }
             Err(e) => {
                 self._rollback_transfer(savepoint);
                 Err(e)
@@ -16043,6 +16048,23 @@ mod send_end_tests {
         (idx, rid)
     }
 
+    // Give the receive of `idx` a known transfer ID, found on its last proxy.
+    fn mark_transfer_found(wallet: &Wallet, idx: i32, rid: &str) {
+        let transfer = batch_transfer_row(wallet, idx);
+        let mut updated: DbTransferActMod = transfer.clone().into();
+        updated.proxy_transfer_id = ActiveValue::Set(Some(valid_tid(rid)));
+        wallet.database.update_transfer(&mut updated).unwrap();
+        let ttes = wallet
+            .database
+            .get_transfer_transport_endpoints_data(transfer.idx);
+        let mut tte: DbTransferTransportEndpointActMod = ttes.unwrap().pop().unwrap().0.into();
+        tte.used = ActiveValue::Set(true);
+        wallet
+            .database
+            .update_transfer_transport_endpoint(&mut tte)
+            .unwrap();
+    }
+
     // The receive is unchanged and still waits for its consignment.
     fn assert_pending(wallet: &Wallet, idx: i32, res: &RefreshResult) {
         assert_eq!(res[&idx].updated_status, None);
@@ -16129,16 +16151,24 @@ mod send_end_tests {
 
     #[test]
     fn receive_lookup_failures_keep_the_receive_pending() {
-        let check = |url: String, mocks: &[(&str, String)], expected: fn(&Error) -> bool| {
+        let check = |url: String, mocks: &[(&str, String, usize)], expected: fn(&Error) -> bool| {
             let (mut wallet, online) = setup();
             let mut server = mockito::Server::new();
             let url = if url.is_empty() { server.url() } else { url };
             let (idx, _) = seed_proxy_receive(&mut wallet, &[url.clone()]);
             let _mocks: Vec<_> = mocks
                 .iter()
-                .map(|(method, body)| rpc_mock(&mut server, method, body))
+                .map(|(method, body, status)| {
+                    server
+                        .mock("POST", "/")
+                        .match_body(mockito::Matcher::Regex(method.to_string()))
+                        .with_status(*status)
+                        .with_header("content-type", "application/json")
+                        .with_body(body)
+                        .create()
+                })
                 .collect();
-            let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+            let res = block_on(wallet.refresh(online.clone(), None, vec![], true)).unwrap();
             let failure = res[&idx].failure.as_ref().unwrap();
             assert!(expected(failure), "{failure:?}");
             assert!(matches!(
@@ -16150,6 +16180,10 @@ mod send_end_tests {
                     | Error::ProxyInvalidResponse { endpoint, .. } if *endpoint == url
             ));
             assert_pending(&wallet, idx, &res);
+            // fail_transfers takes the failed lookup as no transfer
+            let res = block_on(wallet.fail_transfers(online, Some(idx), false, true));
+            assert_eq!(res, Ok(true));
+            assert_eq!(status(&wallet, idx), TransferStatus::Failed);
         };
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let silent_url = format!("http://{}", silent.local_addr().unwrap());
@@ -16158,16 +16192,20 @@ mod send_end_tests {
             matches!(e, Error::ProxyUnreachable { .. })
         });
 
-        let list = ("transfer.list", INTERNAL_ERROR.to_string());
+        let list = ("transfer.list", INTERNAL_ERROR.to_string(), 200);
         check(String::new(), &[list], |e| {
             matches!(e, Error::ProxyJsonRpcError { code: -32603, .. })
         });
-        let list = ("transfer.list", s!(r#"{"result":"nope"}"#));
+        let list = ("transfer.list", s!(r#"{"result":"nope"}"#), 200);
         check(String::new(), &[list], |e| {
             matches!(e, Error::ProxyInvalidResponse { .. })
         });
-        let list = ("transfer.list", list_body(&"0".repeat(64)));
-        let consignment = ("consignment.get", INTERNAL_ERROR.to_string());
+        let list = ("transfer.list", s!("unavailable"), 503);
+        check(String::new(), &[list], |e| {
+            matches!(e, Error::ProxyHttpError { status: 503, .. })
+        });
+        let list = ("transfer.list", list_body(&"0".repeat(64)), 200);
+        let consignment = ("consignment.get", INTERNAL_ERROR.to_string(), 200);
         check(String::new(), &[list, consignment], |e| {
             matches!(e, Error::ProxyJsonRpcError { code: -32603, .. })
         });
@@ -16208,19 +16246,7 @@ mod send_end_tests {
         let mut unused = mockito::Server::new();
         let mut server = mockito::Server::new();
         let (idx, rid) = seed_proxy_receive(&mut wallet, &[unused.url(), server.url()]);
-        let transfer = batch_transfer_row(&wallet, idx);
-        let mut updated: DbTransferActMod = transfer.clone().into();
-        updated.proxy_transfer_id = ActiveValue::Set(Some(valid_tid(&rid)));
-        wallet.database.update_transfer(&mut updated).unwrap();
-        let ttes = wallet
-            .database
-            .get_transfer_transport_endpoints_data(transfer.idx);
-        let mut tte: DbTransferTransportEndpointActMod = ttes.unwrap().pop().unwrap().0.into();
-        tte.used = ActiveValue::Set(true);
-        wallet
-            .database
-            .update_transfer_transport_endpoint(&mut tte)
-            .unwrap();
+        mark_transfer_found(&wallet, idx, &rid);
         let untouched = unused.mock("POST", "/").expect(0).create();
         let list = rpc_mock(&mut server, "transfer.list", EMPTY_LIST).expect(0);
         let body = consignment_body(&server);
@@ -16232,6 +16258,48 @@ mod send_end_tests {
         list.assert();
         consignment.assert();
         nack.assert();
+    }
+
+    #[test]
+    fn fail_transfers_fails_a_receive_with_an_unreachable_proxy() {
+        for known_id in [false, true] {
+            let (mut wallet, online) = setup();
+            let (idx, rid) = seed_proxy_receive(&mut wallet, &[ENDPOINT.to_string()]);
+            if known_id {
+                mark_transfer_found(&wallet, idx, &rid);
+            } else {
+                // a single-use blind receive with a retention deadline after its expiration
+                let mut batch = DbBatchTransferActMod {
+                    idx: ActiveValue::Set(idx),
+                    retention_deadline: ActiveValue::Set(Some(now().unix_timestamp() + 7200)),
+                    ..Default::default()
+                };
+                wallet.database.update_batch_transfer(&mut batch).unwrap();
+                let unblinded_utxo = Outpoint {
+                    txid: "44".repeat(32),
+                    vout: 0,
+                };
+                let seal: BlindSeal<TxPtr> =
+                    wallet.get_blind_seal(unblinded_utxo.clone()).transmutate();
+                let network: ChainNet = wallet.bitcoin_network().into();
+                let blind_rid =
+                    XChainNet::with(network, Beneficiary::BlindedSeal(seal.conceal())).to_string();
+                let mut transfer: DbTransferActMod = batch_transfer_row(&wallet, idx).into();
+                transfer.recipient_type =
+                    ActiveValue::Set(Some(RecipientTypeFull::Blind { unblinded_utxo }));
+                transfer.recipient_id = ActiveValue::Set(Some(blind_rid));
+                wallet.database.update_transfer(&mut transfer).unwrap();
+            }
+            let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+            assert!(matches!(
+                res[&idx].failure,
+                Some(Error::ProxyUnreachable { .. })
+            ));
+            assert_eq!(status(&wallet, idx), TransferStatus::WaitingCounterparty);
+            let res = block_on(wallet.fail_transfers(online, Some(idx), false, true));
+            assert_eq!(res, Ok(true));
+            assert_eq!(status(&wallet, idx), TransferStatus::Failed);
+        }
     }
 
     // Link the receive of a batch to a new reusable invoice.
