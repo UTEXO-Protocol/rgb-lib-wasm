@@ -1654,6 +1654,62 @@ async fn change_allocations_placed_separately() {
     assert_eq!(change, expected);
 }
 
+// a received assignment of a type the invoice does not request is refused
+#[wasm_bindgen_test]
+async fn receive_assignment_of_another_type() {
+    let amount = 42;
+    let (mut a, a_on) = funded_wallet(wallet_data(vec![AssetSchema::Ifa]), 5).await;
+    let (mut r, r_on) = funded_wallet(wallet_data(vec![AssetSchema::Ifa]), 3).await;
+    let asset_id = a
+        .issue_asset_ifa(
+            s("IFA"),
+            s("Inflatable"),
+            0,
+            vec![AMOUNT],
+            vec![AMOUNT],
+            None,
+            false,
+            None,
+            false,
+        )
+        .unwrap()
+        .asset_id;
+    let pay = async |a: &mut Wallet, rid: &str, donation: bool| {
+        let right = Recipient {
+            assignment: Assignment::InflationRight(amount),
+            ..recipient(rid, amount, None, PROXY_URL)
+        };
+        let map = HashMap::from([(asset_id.clone(), vec![right])]);
+        let unsigned = begin_map(a, &a_on, map, donation).await.unwrap();
+        let signed = a.sign_psbt(unsigned, None).unwrap();
+        a.send_end(a_on.clone(), signed).await.unwrap().txid
+    };
+
+    // an inflation right that pays a fungible invoice is refused, even with the requested amount
+    let rid_a = invoice(&mut r, &r_on, Assignment::Fungible(amount), &[PROXY_URL]).await;
+    let txid_a = pay(&mut a, &rid_a, false).await;
+    refresh(&mut r, &r_on).await;
+    assert_eq!(transfer_of(&r, &rid_a).status, TransferStatus::Failed);
+    refresh(&mut a, &a_on).await;
+    assert_eq!(sent(&a, &txid_a).status, TransferStatus::Failed);
+
+    // an invoice that requests any assignment accepts it
+    let rid_b = invoice(&mut r, &r_on, Assignment::Any, &[PROXY_URL]).await;
+    let txid_b = pay(&mut a, &rid_b, false).await;
+    settle_both(&mut a, &a_on, &mut r, &r_on).await;
+    assert_eq!(transfer_of(&r, &rid_b).status, TransferStatus::Settled);
+    assert_eq!(sent(&a, &txid_b).status, TransferStatus::Settled);
+
+    // a donation is accepted: the sender broadcasts it at once, so only the receiver refreshes
+    let rid_c = invoice(&mut r, &r_on, Assignment::Fungible(amount), &[PROXY_URL]).await;
+    pay(&mut a, &rid_c, true).await;
+    refresh(&mut r, &r_on).await;
+    let t = transfer_of(&r, &rid_c);
+    assert_eq!(t.status, TransferStatus::WaitingConfirmations);
+    assert_eq!(t.requested_assignment, Some(Assignment::Fungible(amount)));
+    assert_eq!(t.assignments, vec![Assignment::InflationRight(amount)]);
+}
+
 pub(super) fn consignment(wallet: &Wallet, asset_id: &str, txid: &str) -> RgbTransfer {
     let bytes = &wallet.transfer_artifacts[txid].consignment_bytes.borrow()[asset_id].clone();
     RgbTransfer::load(&bytes[..]).unwrap()
