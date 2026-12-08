@@ -1,6 +1,8 @@
 use wasm_bindgen_test::*;
 
-use super::offline::{MOCK_ISSUE_MEDIA, MOCK_MAX_UTXO_ASSET_ALLOCATIONS};
+use super::offline::{
+    MOCK_ISSUE_MEDIA, MOCK_MAX_TRANSPORT_ENDPOINTS, MOCK_MAX_UTXO_ASSET_ALLOCATIONS,
+};
 use super::online::{
     MOCK_ACCEPT_MULTIPLE_ALLOCATIONS, MOCK_ACK_PENDING, MOCK_SPAM_HIDDEN_SPENDS,
     MOCK_SPAM_RECIPIENT_ASSIGNMENTS, RECEIVED_CONSIGNMENT_VALIDATIONS, UTXO_SIZE, tx_inputs,
@@ -59,6 +61,7 @@ impl Drop for ResetMocks {
         MOCK_ACCEPT_MULTIPLE_ALLOCATIONS.set(false);
         MOCK_ACK_PENDING.set(false);
         MOCK_ISSUE_MEDIA.set(None);
+        MOCK_MAX_TRANSPORT_ENDPOINTS.set(None);
     }
 }
 
@@ -678,6 +681,48 @@ async fn send_one_step() {
         .await
     })
     .await;
+
+    // a send skips the recipient proxies it cannot use (three proxies need a raised limit)
+    MOCK_MAX_TRANSPORT_ENDPOINTS.set(Some(3));
+    let rid = invoice(
+        &mut r,
+        &r_on,
+        Assignment::Fungible(10),
+        &[PROXY_URL, PROXY_B_URL],
+    )
+    .await;
+    // the first proxy is down, the second one drains
+    let mut rcpt = recipient(&rid, 10, None, PROXY_URL);
+    rcpt.transport_endpoints = vec![
+        s("rpc://127.0.0.1:1/json-rpc"),
+        transport_endpoint(PROXY_URL),
+        transport_endpoint(PROXY_B_URL),
+    ];
+    rpc_hook(
+        PROXY_URL,
+        "consignment.post",
+        "res.error = { code: -115, message: 'draining' }; delete res.result; return res;",
+    );
+    let res = a
+        .send(
+            a_on.clone(),
+            HashMap::from([(asset_id.clone(), vec![rcpt])]),
+            false,
+            1,
+            1,
+            default_send_expiration(),
+            Some(transport_endpoint(PROXY_URL)),
+        )
+        .await;
+    clear_rpc_hooks();
+    let used: Vec<_> = sent(&a, &res.unwrap().txid)
+        .transport_endpoints
+        .into_iter()
+        .filter(|e| e.used)
+        .map(|e| e.endpoint)
+        .collect();
+    assert_eq!(used.len(), 1);
+    assert!(used[0].contains("3010"), "{used:?}");
 }
 
 // a consignment that does not pay the recipient is refused
@@ -721,6 +766,8 @@ async fn receive_paying_two_destinations_refused() {
     let (mut a, a_on) = nia_wallet(5).await;
     let (mut r, r_on) = nia_wallet(1).await;
     let asset_id = issue(&a, vec![AMOUNT]);
+    // an invoice on two proxies needs a raised limit
+    MOCK_MAX_TRANSPORT_ENDPOINTS.set(Some(2));
     let rid = invoice(
         &mut r,
         &r_on,
@@ -728,6 +775,7 @@ async fn receive_paying_two_destinations_refused() {
         &[PROXY_URL, PROXY_B_URL],
     )
     .await;
+    MOCK_MAX_TRANSPORT_ENDPOINTS.set(None);
 
     // the first payment goes to proxy B only and settles on the sender side
     let tx1 = send_to(&mut a, &a_on, &asset_id, &rid, 100, PROXY_B_URL, true).await;

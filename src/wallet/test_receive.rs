@@ -4,6 +4,7 @@ use std::{collections::HashMap, str::FromStr};
 
 use wasm_bindgen_test::*;
 
+use super::offline::MOCK_MAX_TRANSPORT_ENDPOINTS;
 use super::test_bfa::utils::*;
 use rgb_lib_wasm::bitcoin::psbt::Psbt;
 use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
@@ -158,11 +159,12 @@ async fn witness_receive_locates_payment() {
     let asset_id = issue(&wallet_a);
     let (mut wallet_b, online_b) = new_wallet().await;
 
-    // the first receive also has an unreachable proxy, before the working one
+    // the first receive has an unreachable proxy before the working one, so it needs a raised limit
     let endpoints = vec![
         "rpc://127.0.0.1:1/json-rpc".to_string(),
         transport_endpoint(PROXY_URL),
     ];
+    MOCK_MAX_TRANSPORT_ENDPOINTS.set(Some(2));
     let first = witness_rcv(
         &mut wallet_b,
         &online_b,
@@ -171,8 +173,9 @@ async fn witness_receive_locates_payment() {
         default_rcv_expiration(),
         endpoints,
     )
-    .await
-    .unwrap();
+    .await;
+    MOCK_MAX_TRANSPORT_ENDPOINTS.set(None);
+    let first = first.unwrap();
     let mut rids = vec![first.recipient_id];
     for amount in [34, 10] {
         rids.push(receive_witness(&mut wallet_b, &online_b, amount, PROXY_URL).await);

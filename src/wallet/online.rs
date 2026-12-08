@@ -21116,6 +21116,12 @@ mod recipient_checks_tests {
             matches!(result, Err(Error::InvalidRecipientNetwork)),
             "{result:?}"
         );
+        let result = with(&|r| r.transport_endpoints.push(s!("rpc://127.0.0.1:2/json-rpc")));
+        assert!(
+            matches!(result, Err(Error::InvalidTransportEndpoints { ref details })
+                if details == "library supports at max 1 transport endpoints"),
+            "{result:?}"
+        );
     }
 
     #[test]
