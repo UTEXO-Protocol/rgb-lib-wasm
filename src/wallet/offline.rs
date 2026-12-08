@@ -1394,6 +1394,8 @@ impl Wallet {
     /// The call saves a new wallet, or changed settings, before it returns.
     /// A failed save gives [`Error::Database`].
     /// It asks the browser to keep the storage. A refusal does not fail the call.
+    ///
+    /// See the README section "Use a wallet from one place at a time": the library does not enforce it.
     pub async fn new(wallet_data: WalletData, keys: SinglesigKeys) -> Result<Self, Error> {
         // As in rgb-lib: the keys and the allocation limit, the stored settings, then the schemas.
         let descs = keys.build_descriptors(wallet_data.bitcoin_network)?;

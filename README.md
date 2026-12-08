@@ -115,6 +115,7 @@ const walletKeys = {
 };
 
 // create() opens the wallet stored under <dataDir>/<masterFingerprint>, or creates one
+// In an app, open it under a Web Lock: see "Use a wallet from one place at a time"
 const wallet = await Wallet.create(walletData, walletKeys);
 ```
 
@@ -129,6 +130,41 @@ The field is optional and defaults to `false`. Other networks allow every schema
 - Both fields are optional and default to `false`. Reuse links the wallet's payments on-chain.
 - They are fixed when the wallet is created. A snapshot or backup with another value fails with code `WalletSettingMismatch`.
   In JavaScript, `create` and `restoreFromStore` reject with a message that starts with `Wallet setting '<setting>' cannot be changed`.
+
+### Use a wallet from one place at a time
+
+Use each wallet from one place at a time. These uses are not supported:
+
+- the same wallet open in two tabs, windows or workers
+- two `Wallet` objects on the same stored wallet (the same `dataDir` and `masterFingerprint`)
+- a call on a `Wallet` object that starts before its previous async call settles
+- a `restoreBackup` while the wallet it restores is open or opening elsewhere
+
+They can corrupt the stored wallet state and lose assets.
+Native rgb-lib refuses a second instance of a wallet with a directory lock.
+This library does not prevent it. The app must make sure that it cannot happen.
+
+Hold a [Web Lock](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) on the wallet from before it opens until the app is done with it.
+Use the same lock name for every `Wallet.create`, `Wallet.load` and `restoreBackup` of the wallet.
+`navigator.locks` exists only in a secure context (HTTPS or localhost).
+
+```javascript
+// "wallets" and "wallets/" are the same data directory, so they must give the same name.
+const dir = walletData.dataDir.replace(/\/$/, '');
+const name = `rgb-lib-wasm:${dir}/${walletKeys.masterFingerprint}`;
+
+// The browser holds the lock until the callback settles. A second request waits.
+await navigator.locks.request(name, async () => {
+  const wallet = await Wallet.create(walletData, walletKeys);
+  try {
+    // Resolves only when the app is done with the wallet and all its calls have settled.
+    await runWallet(wallet);
+  } finally {
+    // Some calls return before they write their save. Keep the lock until all saves are written.
+    await wallet.flush();
+  }
+});
+```
 
 ### Persistence ordering
 
@@ -352,6 +388,8 @@ const needed = wallet.backupInfo(); // true if wallet changed since last backup
 
 // Restore into a data directory that holds no wallet of this fingerprint,
 // then open it. A directory that holds one gives WalletDirAlreadyExists.
+// In an app, hold the wallet's Web Lock from before restoreBackup until the app is done
+// with `restored`: see "Use a wallet from one place at a time"
 await restoreBackup(bytes, 'my-password', dataDir);
 const restored = await Wallet.load(dataDir, masterFingerprint, mnemonic);
 ```

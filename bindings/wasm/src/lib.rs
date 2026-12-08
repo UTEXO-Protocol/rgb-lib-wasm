@@ -410,6 +410,7 @@ impl WasmWallet {
     /// Open the wallet stored under `<dataDir>/<masterFingerprint>`, or create one, from a
     /// WalletData object and a SinglesigKeys object.
     /// It saves a new wallet, or changed settings, before it returns.
+    /// See the README section "Use a wallet from one place at a time": the library does not enforce it.
     #[wasm_bindgen(js_name = "create")]
     pub async fn create(
         #[wasm_bindgen(js_name = "walletData", unchecked_param_type = "WalletDataInput")]
