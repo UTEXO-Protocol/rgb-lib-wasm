@@ -780,6 +780,20 @@ async fn sender_proxy_knows_operation(
     }
 }
 
+/// Revoke the signed TXs of `transfer_ids` with `ack.clean`, signed with the sender key.
+async fn clean_ack_signed(
+    proxy_client: &ProxyClient,
+    transfer_ids: &[String],
+    sender_sk: &SigningKey,
+) -> Result<CleanAckOutcome, Error> {
+    let mut transfer_ids = transfer_ids.to_vec();
+    transfer_ids.sort();
+    let digest = sha256_digest(transfer_ids.concat().as_bytes());
+    let sig = hex::encode(sign_ed25519(sender_sk, &digest));
+    let res = proxy_client.clean_ack(&transfer_ids, &sig).await?;
+    clean_ack_outcome(res.error)
+}
+
 /// Interpret the sender proxy's response to `ack.clean`, requested before deliberately failing
 /// an outgoing operation.
 ///
@@ -8032,16 +8046,11 @@ impl Wallet {
             // no sender proxy: nothing to clean
             return Ok(CleanAckOutcome::Revoked);
         };
-        transfer_ids.sort();
         let seed: [u8; 32] = seed.clone().try_into().map_err(|_| Error::Internal {
             details: s!("invalid operation secret key"),
         })?;
         let sk = ed25519_from_seed(&seed);
-        let digest = sha256_digest(transfer_ids.concat().as_bytes());
-        let sig = hex::encode(sign_ed25519(&sk, &digest));
-        let proxy_client = ProxyClient::new(&sender_proxy)?;
-        let res = proxy_client.clean_ack(&transfer_ids, &sig).await?;
-        clean_ack_outcome(res.error)
+        clean_ack_signed(&ProxyClient::new(&sender_proxy)?, &transfer_ids, &sk).await
     }
 
     async fn _try_fail_batch_transfer_async(
@@ -8937,11 +8946,15 @@ impl Wallet {
     ///
     /// The outer result is for errors that should stop the operation, the inner one for errors
     /// specific to the proxy, which allow trying another transport endpoint.
+    ///
+    /// Sets `maybe_delivered` if the proxy may have the post. No answer, not even a refusal,
+    /// proves the proxy did not store it: the recipient chooses the proxy.
     async fn post_consignment_with_pow(
         &self,
         proxy_client: &ProxyClient,
         data: &PostConsignmentData,
         consignment: &[u8],
+        maybe_delivered: &mut bool,
     ) -> Result<Result<(), Error>, Error> {
         const MAX_POW_ATTEMPTS: u8 = 3;
         let mut difficulty = 0;
@@ -8952,7 +8965,13 @@ impl Wallet {
             })
             .await?;
             let res = proxy_client
-                .post_consignment(data, consignment, &pow_timestamp, &pow_nonce)
+                .post_consignment(
+                    data,
+                    consignment,
+                    &pow_timestamp,
+                    &pow_nonce,
+                    maybe_delivered,
+                )
                 .await?;
             debug!(self.logger, "Consignment POST response: {:?}", res);
             let Some(err) = res.error else {
@@ -8989,6 +9008,9 @@ impl Wallet {
 
     /// Post the consignment and the media of an asset to each recipient, on the first of its
     /// transport endpoints that accepts them, marking the endpoint as used.
+    ///
+    /// Sets `maybe_delivered` once a recipient proxy may have a consignment
+    /// (see [`post_consignment_with_pow`](Self::post_consignment_with_pow)).
     #[allow(clippy::too_many_arguments)]
     async fn post_transfer_data(
         &self,
@@ -9000,6 +9022,7 @@ impl Wallet {
         sender_transport_endpoint: &str,
         consignment_hash: &str,
         batch: bool,
+        maybe_delivered: &mut bool,
     ) -> Result<(), Error> {
         let asset = self.database.check_asset_exists(asset_id.to_string())?;
         let medias = self
@@ -9117,7 +9140,12 @@ impl Wallet {
                 }
 
                 match self
-                    .post_consignment_with_pow(&proxy_client, &consignment_data, &posted)
+                    .post_consignment_with_pow(
+                        &proxy_client,
+                        &consignment_data,
+                        &posted,
+                        maybe_delivered,
+                    )
                     .await?
                 {
                     Ok(()) => {}
@@ -9310,6 +9338,9 @@ impl Wallet {
         // left to post
         let mut operation_expired = false;
         let sender_proxy_url = self.convert_transport_endpoint_url(&sender_transport_endpoint)?;
+        // the sender proxy and the transfer IDs, once registered there; from then on, a recipient
+        // with its consignment can get the signed TX
+        let mut registration = None;
         // ACK preparation on the sender's own proxy (non-donation only), before posting
         // consignments
         if !info_contents.donation {
@@ -9365,10 +9396,6 @@ impl Wallet {
                 .await?;
             if let Some(err) = res.error {
                 match map_proxy_error(err) {
-                    // a prior ACK clean nulled the signed TX for this operation; re-supplying it
-                    // is expected and ignored, the consignment(s) are posted and the local state
-                    // is updated
-                    Error::SignedTxCleared => {}
                     // the operation has expired: if it was registered earlier (by this wallet
                     // before a crash) only the local state is left to update, from which the
                     // refresh settles or fails the operation, otherwise it can no longer be
@@ -9381,13 +9408,16 @@ impl Wallet {
                         }
                         operation_expired = true;
                     }
+                    // includes `SignedTxCleared`: an earlier end revoked the TX after a post error
                     e => return Err(e),
                 }
             }
+            registration = Some((proxy_client, transfer_ids));
         }
 
         // an expired operation can no longer progress, so its consignments are not posted
         let mut post_result = Ok(());
+        let mut maybe_delivered = false;
         if !operation_expired {
             for (asset_id, info_contents_asset) in asset_infos.iter_mut() {
                 post_result = self
@@ -9400,6 +9430,7 @@ impl Wallet {
                         &sender_transport_endpoint,
                         &consignment_hashes[asset_id],
                         batch,
+                        &mut maybe_delivered,
                     )
                     .await;
                 if post_result.is_err() {
@@ -9409,13 +9440,33 @@ impl Wallet {
         }
 
         // keep the used flags, so a retry doesn't post to the same endpoints again
-        let artifacts = self
-            .transfer_artifacts
+        self.transfer_artifacts
             .get_mut(&signed_txid)
-            .expect("artifacts checked above");
-        artifacts.asset_infos = asset_infos.clone();
-        post_result?;
-        artifacts.signed_tx = Some(tx_bytes.clone());
+            .expect("artifacts checked above")
+            .asset_infos = asset_infos.clone();
+        if let Err(e) = post_result {
+            if !maybe_delivered {
+                return Err(e);
+            }
+            // a recipient may broadcast the TX: drop the send only if the TX is revoked
+            if let Some((proxy_client, transfer_ids)) = &registration {
+                match clean_ack_signed(proxy_client, transfer_ids, &sender_sk).await {
+                    Ok(CleanAckOutcome::Revoked) => return Err(e),
+                    outcome => warn!(
+                        self.logger,
+                        "Signed TX not revoked after a failed post ({outcome:?})"
+                    ),
+                }
+            }
+            warn!(
+                self.logger,
+                "Saving the operation, as a recipient may have its consignment: {e}"
+            );
+        }
+        self.transfer_artifacts
+            .get_mut(&signed_txid)
+            .expect("artifacts checked above")
+            .signed_tx = Some(tx_bytes.clone());
 
         let batch_transfer_idx = if info_contents.donation {
             // Broadcast immediately for donations
@@ -11135,6 +11186,8 @@ impl Wallet {
                 &sender_transport_endpoint,
                 &consignment_hash,
                 false,
+                // the TX is not signed yet, so delivery does not let a recipient complete the mint
+                &mut false,
             )
             .await;
         post_result?;
@@ -14057,8 +14110,6 @@ pub(crate) mod send_end_tests {
         let asset_id = issue_ifa(&w, vec![], false, None);
         let mut proxy = mockito::Server::new();
         let _info = rpc_mock(&mut proxy, "server.info", INFO_BODY);
-        // no post gets a usable response
-        let _post = rpc_mock(&mut proxy, "consignment.post", "");
         let endpoint = format!("rpc://{}", proxy.host_with_port());
         let script = new_script(&mut w);
         let rid = recipient_id_from_script_buf(script, BitcoinNetwork::Regtest);
@@ -14099,6 +14150,16 @@ pub(crate) mod send_end_tests {
         let signed = w.sign_psbt(begin.psbt, None).unwrap();
         let tx = Psbt::from_str(&signed).unwrap().unsigned_tx;
         let txid = tx.compute_txid().to_string();
+        // no post reaches a proxy
+        w.transfer_artifacts
+            .get_mut(&txid)
+            .unwrap()
+            .asset_infos
+            .get_mut(&asset_id)
+            .unwrap()
+            .recipients[0]
+            .transport_endpoints[0]
+            .endpoint = ENDPOINT.to_string();
         let witness_id = RgbTxid::from_str(&txid).unwrap();
         let cached = |w: &Wallet| w.send_consignment_bytes(&txid, &asset_id).unwrap();
         let carries_signed_tx = |bytes: Vec<u8>| {
@@ -14594,16 +14655,19 @@ pub(crate) mod send_end_tests {
         wallet
             .transfer_artifacts
             .insert(txid.clone(), transfer_artifacts);
-        // r1 is posted, r2 has no usable endpoint
+        // r1 is posted, r2 has no usable endpoint: the send revokes the signed TX, then fails
+        let clean = rpc_mock(&mut server, "ack.clean", TRUE_BODY);
         let res = send_end_err(&mut wallet, &online, &psbt);
         assert_eq!(res, Error::NoValidTransportEndpoint);
+        clean.assert();
         let kept = &wallet.transfer_artifacts[&txid];
         assert!(kept.batch_info.is_some());
         assert!(kept.asset_infos["asset"].recipients[0].transport_endpoints[0].used);
         assert!(kept.signed_tx.is_none());
 
         // the proxy takes the consignment but refuses the media
-        let sender = sender_proxy();
+        let mut sender = sender_proxy();
+        let clean = rpc_mock(&mut sender, "ack.clean", TRUE_BODY);
         let mut proxy = mockito::Server::new();
         let info = INFO_BODY.replace(r#""uptime":1"#, r#""uptime":1,"max_media":"1""#);
         let _info = rpc_mock(&mut proxy, "server.info", &info);
@@ -14616,6 +14680,7 @@ pub(crate) mod send_end_tests {
         let (mut wallet, online, psbt, txid) = media_send(&sender, vec![proxy.url()]);
         let res = send_end_err(&mut wallet, &online, &psbt);
         assert_eq!(res, Error::InvalidContentSignature);
+        clean.assert();
         let kept = &wallet.transfer_artifacts[&txid];
         assert!(kept.batch_info.is_some());
         assert!(!kept.asset_infos["asset"].recipients[0].transport_endpoints[0].used);
@@ -16382,7 +16447,8 @@ pub(crate) mod send_end_tests {
         };
         let post = |server: &mockito::ServerGuard| {
             let client = ProxyClient::new(&server.url()).unwrap();
-            block_on(wallet.post_consignment_with_pow(&client, &data, b"consignment")).unwrap()
+            block_on(wallet.post_consignment_with_pow(&client, &data, b"consignment", &mut false))
+                .unwrap()
         };
 
         // the proxy raises the difficulty, then accepts the retry
@@ -16657,6 +16723,61 @@ pub(crate) mod send_end_tests {
         rpc_mock(&mut server, "server.info", INFO_BODY);
         rpc_mock(&mut server, "ack.prepare", TRUE_BODY);
         server
+    }
+
+    #[test]
+    fn send_end_tracks_a_send_a_recipient_may_complete() {
+        // a recipient proxy that may store the consignment, then refuses the post
+        let refusing = || {
+            let mut proxy = mockito::Server::new();
+            let info = INFO_BODY.replace(r#""uptime":1"#, r#""uptime":1,"max_media":"1""#);
+            let info = rpc_mock(&mut proxy, "server.info", &info);
+            let post = rpc_mock(
+                &mut proxy,
+                "consignment.post",
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-111,"message":"expired"}}"#,
+            );
+            (proxy, [info, post])
+        };
+
+        // the sender proxy does not revoke the signed TX (an error, already released, operation
+        // unknown): the send is saved
+        for reply in [
+            INTERNAL_ERROR,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-107,"message":"released"}}"#,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-104,"message":"unknown"}}"#,
+        ] {
+            let mut sender = sender_proxy();
+            let clean = rpc_mock(&mut sender, "ack.clean", reply);
+            let (proxy, _mocks) = refusing();
+            let (mut wallet, online, psbt, txid) = media_send(&sender, vec![proxy.url()]);
+            block_on(wallet.send_end(online, psbt)).unwrap();
+            clean.assert();
+            assert_eq!(
+                wallet
+                    ._get_outgoing_batch_transfer(&txid)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                TransferStatus::WaitingCounterparty
+            );
+        }
+
+        // a send whose signed TX was revoked cannot end again
+        let mut sender = mockito::Server::new();
+        let _info = rpc_mock(&mut sender, "server.info", INFO_BODY);
+        let _prepare = rpc_mock(
+            &mut sender,
+            "ack.prepare",
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-100,"message":"Cannot change","data":{"fields":["signed_tx"]}}}"#,
+        );
+        let (proxy, mocks) = recipient_proxy(Some("1"), 0);
+        let (mut wallet, online, psbt, _) = media_send(&sender, vec![proxy.url()]);
+        assert_eq!(
+            send_end_err(&mut wallet, &online, &psbt),
+            Error::SignedTxCleared
+        );
+        mocks.iter().skip(1).for_each(|m| m.assert());
     }
 
     #[test]
@@ -21654,11 +21775,17 @@ mod abort_tests {
             batch: false,
             signature: s!("sig"),
         };
+        let seen = std::cell::RefCell::new(vec![]);
         cut!(async |p: &ProxyClient| {
-            p.post_consignment(&data, b"consignment", "0", "0")
-                .await
-                .map(|_| ())
+            let mut maybe_received = false;
+            let res = p
+                .post_consignment(&data, b"consignment", "0", "0", &mut maybe_received)
+                .await;
+            seen.borrow_mut().push(maybe_received);
+            res.map(|_| ())
         });
+        // cut in flight: the proxy may have it; refused before the send: it has nothing
+        assert_eq!(*seen.borrow(), vec![true, false]);
     }
 
     #[test]

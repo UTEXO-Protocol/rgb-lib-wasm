@@ -158,7 +158,13 @@ async fn post_test_consignment(data: &ReceiveData, bytes: &[u8], consignment_has
     };
     let res = ProxyClient::new(PROXY_URL)
         .unwrap()
-        .post_consignment(&post, bytes, &now().unix_timestamp().to_string(), "0")
+        .post_consignment(
+            &post,
+            bytes,
+            &now().unix_timestamp().to_string(),
+            "0",
+            &mut false,
+        )
         .await
         .unwrap();
     assert_eq!(res.result, Some(true), "{:?}", res.error);

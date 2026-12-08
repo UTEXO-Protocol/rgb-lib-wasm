@@ -450,6 +450,12 @@ async fn answer<R: serde::de::DeserializeOwned>(
     request: RequestBuilder,
 ) -> Result<JsonRpcResponse<R>, CallFailure> {
     let resp = request.send().await.map_err(CallFailure::from_request)?;
+    read_answer(resp).await
+}
+
+async fn read_answer<R: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+) -> Result<JsonRpcResponse<R>, CallFailure> {
     let status = resp.status();
     let bytes = resp.bytes().await.map_err(CallFailure::from_request)?;
     serde_json::from_slice(&bytes).map_err(|e| {
@@ -552,6 +558,19 @@ impl ProxyClient {
         params_json: String,
         file: multipart::Part,
     ) -> Result<JsonRpcResponse<R>, Error> {
+        self.call_multipart_tracked(method, params_json, file, &mut false)
+            .await
+    }
+
+    /// Like [`call_multipart`](Self::call_multipart). Sets `maybe_received` unless the connection
+    /// fails. The proxy answer does not matter: a malicious proxy can make it up.
+    async fn call_multipart_tracked<R: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params_json: String,
+        file: multipart::Part,
+        maybe_received: &mut bool,
+    ) -> Result<JsonRpcResponse<R>, Error> {
         let form = multipart::Form::new()
             .text("method", method.to_string())
             .text("jsonrpc", "2.0")
@@ -563,7 +582,23 @@ impl ProxyClient {
             .post(&self.base_url)
             .timeout(Duration::from_secs(READ_WRITE_TIMEOUT))
             .multipart(form);
-        crate::abort::write(async { answer(req).await.map_err(CallFailure::into_error) }).await
+        crate::abort::write(async {
+            #[cfg(not(target_arch = "wasm32"))]
+            let received_before = *maybe_received;
+            // set before the send: a cut write can drop the call after the proxy gets the request
+            *maybe_received = true;
+            let resp = req.send().await.map_err(|e| {
+                // only a failed connection proves the proxy got nothing; a browser fetch error
+                // does not show it
+                #[cfg(not(target_arch = "wasm32"))]
+                if e.is_connect() {
+                    *maybe_received = received_before;
+                }
+                CallFailure::from_request(e).into_error()
+            })?;
+            read_answer(resp).await.map_err(CallFailure::into_error)
+        })
+        .await
     }
 
     pub(crate) async fn get_info(&self) -> Result<JsonRpcResponse<ServerInfoResponse>, Error> {
@@ -617,12 +652,14 @@ impl ProxyClient {
         .await
     }
 
+    /// Post a consignment. Sets `maybe_received` if the proxy may have it, even if the call fails.
     pub(crate) async fn post_consignment(
         &self,
         data: &PostConsignmentData,
         consignment: &[u8],
         pow_timestamp: &str,
         pow_nonce: &str,
+        maybe_received: &mut bool,
     ) -> Result<JsonRpcResponse<bool>, Error> {
         let file_size = consignment.len();
         let params = serde_json::to_string(&PostConsignmentParams {
@@ -632,10 +669,11 @@ impl ProxyClient {
             pow_nonce: pow_nonce.to_string(),
         })
         .expect("serializable");
-        self.call_multipart(
+        self.call_multipart_tracked(
             "consignment.post",
             params,
             multipart::Part::bytes(consignment.to_vec()).file_name("consignment"),
+            maybe_received,
         )
         .await
     }
@@ -1148,8 +1186,28 @@ mod tests {
             batch: false,
             signature: s!("00"),
         };
-        let data = &data;
-        assert_proxy_errors(|c| async move { c.post_consignment(data, b"", "999", "0").await });
+        let seen = std::cell::RefCell::new(vec![]);
+        let (data, seen_ref) = (&data, &seen);
+        assert_proxy_errors(|c| async move {
+            let mut maybe_received = false;
+            let res = c
+                .post_consignment(data, b"", "999", "0", &mut maybe_received)
+                .await;
+            seen_ref.borrow_mut().push(maybe_received);
+            res
+        });
+        // only a failed connection proves the proxy got nothing
+        assert_eq!(*seen.borrow(), vec![false, true, true]);
+
+        // a failed connection keeps an earlier possible receipt
+        let client = ProxyClient::new("http://127.0.0.1:1").unwrap();
+        let mut maybe_received = true;
+        assert!(matches!(
+            block_on(client.post_consignment(data, b"", "999", "0", &mut maybe_received))
+                .unwrap_err(),
+            Error::Proxy { .. }
+        ));
+        assert!(maybe_received);
     }
 
     #[test]
@@ -1228,8 +1286,11 @@ mod tests {
             signature: s!("00"),
         };
         let client = ProxyClient::new(&server.url()).unwrap();
-        let res = block_on(client.post_consignment(&data, b"abc", "999", "7")).unwrap();
+        let mut maybe_received = false;
+        let res = block_on(client.post_consignment(&data, b"abc", "999", "7", &mut maybe_received))
+            .unwrap();
         assert_eq!(res.result, Some(true));
+        assert!(maybe_received);
         mock.assert();
     }
 }

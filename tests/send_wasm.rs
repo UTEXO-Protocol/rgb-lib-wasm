@@ -11,8 +11,8 @@ use rgb_lib_wasm::bitcoin::psbt::Psbt;
 use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
 use rgb_lib_wasm::wallet::TransferKind;
 use rgb_lib_wasm::wallet::{
-    AssetFilter, DatabaseType, Online, Outpoint, Recipient, SendBeginResult, SinglesigKeys,
-    Transfer, TransferScope, Wallet, WalletData,
+    AssetFilter, Balance, DatabaseType, Online, Outpoint, Recipient, SendBeginResult,
+    SinglesigKeys, Transfer, TransferScope, Wallet, WalletData,
 };
 use rgb_lib_wasm::{
     AssetSchema, Assignment, BitcoinNetwork, Encryption, Error, ReceiveAmountPolicy, TransferStatus,
@@ -387,7 +387,7 @@ async fn send_end_retry_after_post_failure() {
         Err(Error::CannotEndTransfer { txid })
     );
 
-    // a send whose second post fails can be retried
+    // the second post fails after the first succeeds: the signed TX is revoked
     let ra = blind(&mut rcv, &rcv_online, 66, PROXY_URL).await;
     let rb = blind(&mut rcv, &rcv_online, 34, PROXY_B_URL).await;
     let map = HashMap::from([(
@@ -406,6 +406,7 @@ async fn send_end_retry_after_post_failure() {
         end(&mut wallet, &online, &signed).await,
         Err(Error::Proxy { .. })
     ));
+    fail_posts(":3010", false);
     // the failed end keeps the consignment it built
     let built = wallet.get_consignment(transfer_idx).unwrap();
     assert!(built.is_some());
@@ -416,35 +417,35 @@ async fn send_end_retry_after_post_failure() {
             .iter()
             .all(|t| t.status == TransferStatus::Initiated && t.batch_transfer_idx == idx)
     );
-    // a reload keeps the built consignment and the used flag of the post that succeeded,
-    // so the retry skips its proxy
     let (reloaded, online) = saved_wallet(&wallet).await;
     drop(wallet);
     let mut wallet = reloaded;
     assert_eq!(wallet.get_consignment(transfer_idx), Ok(built));
-    fail_posts(":3000", true);
     assert_eq!(
         end(&mut wallet, &online, &signed).await,
-        Ok((txid.clone(), idx))
+        Err(Error::SignedTxCleared)
     );
-    fail_posts(":3000", false);
-    let saved = sends(&wallet, &txid);
-    assert_eq!(saved.len(), 2);
-    for t in &saved {
-        assert_eq!(t.status, TransferStatus::WaitingCounterparty);
-        assert_eq!(t.transport_endpoints.len(), 1);
-        assert!(t.transport_endpoints[0].used);
-    }
-
-    refresh(&mut rcv, &rcv_online).await;
-    refresh(&mut wallet, &online).await;
-    settle(&mut rcv, &rcv_online, &[ra.clone(), rb.clone()]).await;
-    settle(&mut wallet, &online, &[ra, rb]).await;
-    assert_eq!(balance(&rcv, &asset_id), 100);
-    assert_eq!(balance(&wallet, &asset_id), 900);
+    assert!(
+        sends(&wallet, &txid)
+            .iter()
+            .all(|t| t.status == TransferStatus::Initiated)
+    );
+    assert!(
+        wallet
+            .fail_transfers(online.clone(), Some(idx), false, false)
+            .await
+            .unwrap()
+    );
+    assert!(
+        sends(&wallet, &txid)
+            .iter()
+            .all(|t| t.status == TransferStatus::Failed)
+    );
+    assert_eq!(balance(&wallet, &asset_id), 1000);
 }
 
-// A browser cannot crash between the posts, so a failed post stands in for the crash.
+// A browser cannot crash between the posts. A failed post and a failed revoke stand in:
+// the send is saved with a post missing.
 async fn send_to_oneself_crash_impl(dry_run: bool) {
     let (mut wallet, online) = sender().await;
     let asset_id = issue(&wallet, "TST", 1000);
@@ -488,23 +489,21 @@ async fn send_to_oneself_crash_impl(dry_run: bool) {
         assert_eq!(concealed, vec![(Assignment::Fungible(66), Some(true))]);
     }
     fail_posts(":3010", true);
-    assert!(matches!(
-        end(&mut wallet, &online, &signed).await,
-        Err(Error::Proxy { .. })
-    ));
+    rpc_fail(PROXY_URL, "ack.clean");
+    let (first_txid, first_idx) = end(&mut wallet, &online, &signed).await.unwrap();
+    assert_eq!(first_txid, txid);
     let saved = sends(&wallet, &txid);
-    if dry_run {
-        assert!(saved.is_empty());
-    } else {
-        assert_eq!(saved.len(), 2);
-        assert!(saved.iter().all(|t| t.status == TransferStatus::Initiated));
-    }
+    assert_eq!(saved.len(), 2);
+    assert!(saved.iter().all(|t| {
+        t.status == TransferStatus::WaitingCounterparty && t.batch_transfer_idx == first_idx
+    }));
     refresh(&mut wallet, &online).await;
     assert_eq!(transfer_of(&wallet, &r1).txid, Some(txid.clone()));
 
     fail_posts(":3010", false);
     let (end_txid, idx) = end(&mut wallet, &online, &signed).await.unwrap();
     assert_eq!(end_txid, txid);
+    assert_eq!(idx, first_idx);
     if let Some(begin_idx) = res.batch_transfer_idx {
         assert_eq!(idx, begin_idx);
     }
@@ -1163,11 +1162,13 @@ async fn send_end_after_expiration() {
     let expiration = now_secs() + 10;
     let (_, signed, txid) = begin_short(&mut wallet, &online2, map, expiration).await;
     // the operation is registered on the sender proxy, then the post fails
+    // in a browser a failed post may reach the proxy: the end revokes the signed TX, then fails
     rpc_fail(PROXY_URL, "consignment.post");
     assert!(matches!(
         end(&mut wallet, &online2, &signed).await,
         Err(Error::Proxy { .. })
     ));
+    assert_eq!(rpc_count("ack.clean"), 1);
     clear_rpc_hooks();
 
     // both operations expire in one wait
@@ -1671,4 +1672,237 @@ async fn min_fee_rate() {
         status_of_send(&wallet, &txid),
         TransferStatus::WaitingConfirmations
     );
+}
+
+// The proxy stores each consignment it gets, then answers the post with the error `code`.
+fn store_then_fail_posts(code: i64) {
+    rpc_hook(
+        PROXY_URL,
+        "consignment.post",
+        &format!(
+            "res.error = {{ code: {code}, message: 'error' }}; delete res.result; return res;"
+        ),
+    );
+}
+
+async fn send_now(
+    wallet: &mut Wallet,
+    online: &Online,
+    map: HashMap<String, Vec<Recipient>>,
+    donation: bool,
+) -> Result<String, Error> {
+    wallet
+        .send(
+            online.clone(),
+            map,
+            donation,
+            1,
+            1,
+            default_send_expiration(),
+            Some(transport_endpoint(PROXY_URL)),
+        )
+        .await
+        .map(|r| r.txid)
+}
+
+// The outpoint that holds an allocation of the asset.
+async fn asset_outpoint(wallet: &mut Wallet, asset_id: &str) -> Outpoint {
+    wallet
+        .list_unspents(None, false, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|u| {
+            u.rgb_allocations
+                .iter()
+                .any(|a| a.asset_id.as_deref() == Some(asset_id))
+        })
+        .unwrap()
+        .utxo
+        .outpoint
+}
+
+async fn send_post_error_revoked_impl(code: i64, error: Error) {
+    let (mut wallet, online) = sender().await;
+    let asset_id = issue(&wallet, "TST", 1000);
+    let outpoint = asset_outpoint(&mut wallet, &asset_id).await;
+    let (mut rcv, rcv_online) = sender().await;
+    let rid = blind(&mut rcv, &rcv_online, 66, PROXY_URL).await;
+    let map = HashMap::from([(asset_id.clone(), vec![recipient(&rid, 66, None, PROXY_URL)])]);
+
+    // the sender proxy revokes the signed TX, so the send fails and leaves nothing
+    let (_, signed, txid) = begin(&mut wallet, &online, map, false, true).await;
+    store_then_fail_posts(code);
+    let res = end(&mut wallet, &online, &signed).await;
+    clear_rpc_hooks();
+    assert_eq!(res, Err(error));
+
+    // the operation can no longer complete, so it cannot end again
+    assert_eq!(
+        end(&mut wallet, &online, &signed).await,
+        Err(Error::SignedTxCleared)
+    );
+    assert!(sends(&wallet, &txid).is_empty());
+
+    // the recipient gets the consignment and ACKs, but cannot get the signed TX
+    for _ in 0..2 {
+        refresh(&mut rcv, &rcv_online).await;
+        assert_eq!(
+            transfer_of(&rcv, &rid).status,
+            TransferStatus::WaitingBroadcast
+        );
+    }
+    assert!(!outpoint_spent(&outpoint).await);
+    assert_eq!(
+        wallet.get_asset_balance(asset_id).unwrap(),
+        Balance {
+            settled: 1000,
+            future: 1000,
+            spendable: 1000,
+        }
+    );
+}
+
+#[wasm_bindgen_test]
+async fn send_post_error_revoked() {
+    send_post_error_revoked_impl(-32000, Error::NoValidTransportEndpoint).await;
+}
+
+// the refusal is not trusted: the signed TX is revoked before the send fails
+#[wasm_bindgen_test]
+async fn send_post_error_refused_but_stored() {
+    send_post_error_revoked_impl(-111, Error::InvoiceExpired).await;
+}
+
+#[wasm_bindgen_test]
+async fn send_post_error_not_revoked() {
+    let (mut wallet, online) = sender().await;
+    let asset_id = issue(&wallet, "TST", 1000);
+    let (mut rcv, rcv_online) = sender().await;
+    let rid = blind(&mut rcv, &rcv_online, 66, PROXY_URL).await;
+    let map = HashMap::from([(asset_id.clone(), vec![recipient(&rid, 66, None, PROXY_URL)])]);
+
+    // the sender proxy cannot revoke the signed TX, so the send is saved
+    store_then_fail_posts(-32000);
+    rpc_fail(PROXY_URL, "ack.clean");
+    let res = send_now(&mut wallet, &online, map, false).await;
+    clear_rpc_hooks();
+    let txid = res.unwrap();
+    assert_eq!(
+        sends(&wallet, &txid)[0].status,
+        TransferStatus::WaitingCounterparty
+    );
+
+    // the recipient ACKs, gets the TX and broadcasts it, the sender tracks it and its change
+    refresh(&mut rcv, &rcv_online).await;
+    assert_eq!(
+        transfer_of(&rcv, &rid).status,
+        TransferStatus::WaitingConfirmations
+    );
+    settle(&mut rcv, &rcv_online, &[rid.clone()]).await;
+    settle(&mut wallet, &online, &[rid]).await;
+    assert_eq!(
+        wallet.get_asset_balance(asset_id.clone()).unwrap(),
+        Balance {
+            settled: 934,
+            future: 934,
+            spendable: 934,
+        }
+    );
+    assert_eq!(balance(&rcv, &asset_id), 66);
+}
+
+async fn send_post_error_donation_impl(code: i64) {
+    let (mut wallet, online) = sender().await;
+    let asset_id = issue(&wallet, "TST", 1000);
+    let (mut rcv, rcv_online) = sender().await;
+    let rid = blind(&mut rcv, &rcv_online, 66, PROXY_URL).await;
+    let map = HashMap::from([(asset_id.clone(), vec![recipient(&rid, 66, None, PROXY_URL)])]);
+
+    // the consignment carries the signed TX, so the donation is saved and broadcast
+    store_then_fail_posts(code);
+    let res = send_now(&mut wallet, &online, map, true).await;
+    clear_rpc_hooks();
+    let txid = res.unwrap();
+    assert_eq!(
+        sends(&wallet, &txid)[0].status,
+        TransferStatus::WaitingConfirmations
+    );
+
+    refresh(&mut rcv, &rcv_online).await;
+    settle(&mut rcv, &rcv_online, &[rid.clone()]).await;
+    settle(&mut wallet, &online, &[rid]).await;
+    assert_eq!(balance(&wallet, &asset_id), 934);
+    assert_eq!(balance(&rcv, &asset_id), 66);
+}
+
+#[wasm_bindgen_test]
+async fn send_post_error_donation() {
+    send_post_error_donation_impl(-32000).await;
+}
+
+#[wasm_bindgen_test]
+async fn send_post_error_donation_refused_but_stored() {
+    send_post_error_donation_impl(-111).await;
+}
+
+#[wasm_bindgen_test]
+async fn send_post_error_not_revoked_batch() {
+    let (mut wallet, online) = sender().await;
+    let asset_id = issue(&wallet, "TST", 1000);
+    let outpoint = asset_outpoint(&mut wallet, &asset_id).await;
+    let (mut rcv1, rcv1_online) = sender().await;
+    let (mut rcv2, rcv2_online) = sender().await;
+    let rid1 = blind(&mut rcv1, &rcv1_online, 66, PROXY_URL).await;
+    let rid2 = blind(&mut rcv2, &rcv2_online, 66, PROXY_B_URL).await;
+    let map = HashMap::from([(
+        asset_id,
+        vec![
+            recipient(&rid1, 66, None, PROXY_URL),
+            recipient(&rid2, 66, None, PROXY_B_URL),
+        ],
+    )]);
+
+    // the 1st recipient has its consignment; the sender proxy cannot revoke the signed TX,
+    // so the send is saved
+    rpc_fail(PROXY_B_URL, "consignment.post");
+    rpc_fail(PROXY_URL, "ack.clean");
+    let res = send_now(&mut wallet, &online, map, false).await;
+    clear_rpc_hooks();
+    let txid = res.unwrap();
+
+    // the signed TX is not released without the ACK of the 2nd recipient, which has no
+    // consignment
+    refresh(&mut rcv1, &rcv1_online).await;
+    assert_eq!(
+        transfer_of(&rcv1, &rid1).status,
+        TransferStatus::WaitingBroadcast
+    );
+    refresh(&mut rcv2, &rcv2_online).await;
+    assert_eq!(
+        transfer_of(&rcv2, &rid2).status,
+        TransferStatus::WaitingCounterparty
+    );
+    refresh(&mut rcv1, &rcv1_online).await;
+    assert_eq!(
+        transfer_of(&rcv1, &rid1).status,
+        TransferStatus::WaitingBroadcast
+    );
+
+    // the TX is not broadcast, and the sender keeps track of the send
+    refresh(&mut wallet, &online).await;
+    let sent = sends(&wallet, &txid);
+    let mut ids: Vec<_> = sent
+        .iter()
+        .filter_map(|t| t.recipient_id.as_deref())
+        .collect();
+    ids.sort();
+    let mut expected = vec![rid1.as_str(), rid2.as_str()];
+    expected.sort();
+    assert_eq!(ids, expected);
+    assert!(
+        sent.iter()
+            .all(|t| t.status == TransferStatus::WaitingCounterparty)
+    );
+    assert!(!outpoint_spent(&outpoint).await);
 }

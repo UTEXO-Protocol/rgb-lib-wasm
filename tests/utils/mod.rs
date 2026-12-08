@@ -1,8 +1,8 @@
 use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
 use rgb_lib_wasm::wallet::{
-    AssetFilter, DatabaseType, IndexerConfig, Online, OnlineOptions, ReceiveData, Recipient,
-    SinglesigKeys, SyncKeychain, SyncOptions, SyncStrategy, Transfer, TransferScope, Wallet,
-    WalletData, WitnessData,
+    AssetFilter, DatabaseType, IndexerConfig, Online, OnlineOptions, Outpoint, ReceiveData,
+    Recipient, SinglesigKeys, SyncKeychain, SyncOptions, SyncStrategy, Transfer, TransferScope,
+    Wallet, WalletData, WitnessData,
 };
 use rgb_lib_wasm::{
     AssetSchema, Assignment, BitcoinNetwork, Encryption, Error, ReceiveAmountPolicy, TransferStatus,
@@ -172,6 +172,22 @@ pub async fn tx_confirmed(txid: &str) -> Option<bool> {
             .as_bool()
             .expect("tx has no confirmed status"),
     )
+}
+
+/// Whether esplora knows a TX that spends `outpoint`.
+#[allow(dead_code)]
+pub async fn outpoint_spent(outpoint: &Outpoint) -> bool {
+    let request = reqwest::Client::new().get(format!(
+        "{ESPLORA_URL}/tx/{}/outspend/{}",
+        outpoint.txid, outpoint.vout
+    ));
+    #[cfg(target_arch = "wasm32")]
+    let request = request.fetch_cache_no_store();
+    let resp = request.send().await.expect("outspend request failed");
+    let outspend: serde_json::Value = resp.json().await.expect("outspend parse failed");
+    outspend["spent"]
+        .as_bool()
+        .expect("outspend has no spent field")
 }
 
 pub async fn fund_address(addr: &str, amount: &str) -> String {
