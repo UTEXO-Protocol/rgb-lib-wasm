@@ -8896,6 +8896,22 @@ impl Wallet {
         if recipient_map.is_empty() || recipient_map.values().any(|v| v.is_empty()) {
             return Err(Error::InvalidRecipientMap);
         }
+        // The sender proxy releases the signed TX when all its registered recipients ACK.
+        // It does not know the out-of-band recipients, so a mixed batch can broadcast before
+        // they ACK. A donation waits for no ACK.
+        // TEMPORARY: mixed batches are refused to allow releasing soon, until the release of the
+        // TX can be made to wait for the out-of-band ACKs as well
+        let uses_out_of_band = |r: &Recipient| r.transport_endpoints.is_empty();
+        if !donation
+            && recipient_map.values().flatten().any(uses_out_of_band)
+            && !recipient_map.values().flatten().all(uses_out_of_band)
+        {
+            return Err(Error::InvalidTransportEndpoints {
+                details: s!(
+                    "proxy and out-of-band recipients cannot be mixed in the same transfer"
+                ),
+            });
+        }
         // a sooner expiration can already be past on the sender proxy's clock
         let now_ts = now().unix_timestamp();
         if (expiration_timestamp as i64) < now_ts + i64::from(PROXY_CLOCK_SKEW_MARGIN_SECS)
@@ -21145,49 +21161,67 @@ mod bfa_tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn send_begin_checks_sender_endpoint_per_recipient() {
+    fn send_begin_checks_recipient_endpoints() {
         use crate::api::evm::tests::block_on;
 
         let endpoint = "rpc://127.0.0.1:3000/json-rpc";
         let exp = now().unix_timestamp() as u64 + 100_000;
         let (mut wallet, online) = order_wallet(&[("rgb:ifa", AssetSchema::Ifa)]);
-        let mut send = |asset_id: &str, fee_rate, endpoints: &[&str], sender: Option<&str>| {
-            let map = HashMap::from([(
-                asset_id.to_string(),
-                vec![recipient(Assignment::Fungible(1), endpoints)],
-            )]);
-            block_on(wallet.send_begin(
-                online.clone(),
-                map,
-                false,
-                fee_rate,
-                1,
-                exp,
-                sender.map(|e| e.to_string()),
-                None,
-                false,
-            ))
-            .unwrap_err()
-        };
-        let err = send("rgb:ifa", 0, &[endpoint], None);
+        let mut send =
+            |recipients: &[(&str, &[&str])], donation, fee_rate, sender: Option<&str>| {
+                let mut map: HashMap<String, Vec<Recipient>> = HashMap::new();
+                for (asset_id, endpoints) in recipients {
+                    map.entry(asset_id.to_string())
+                        .or_default()
+                        .push(recipient(Assignment::Fungible(1), endpoints));
+                }
+                block_on(wallet.send_begin(
+                    online.clone(),
+                    map,
+                    donation,
+                    fee_rate,
+                    1,
+                    exp,
+                    sender.map(|e| e.to_string()),
+                    None,
+                    false,
+                ))
+                .unwrap_err()
+            };
+        let proxy: (&str, &[&str]) = ("rgb:ifa", &[endpoint]);
+        let oob: (&str, &[&str]) = ("rgb:ifa", &[]);
+        let err = send(&[proxy], false, 0, None);
         assert!(matches!(err, Error::InvalidFeeRate { .. }), "{err:?}");
-        let err = send("rgb:unknown", 1, &[endpoint], None);
+        let err = send(&[("rgb:unknown", &[endpoint])], false, 1, None);
         assert!(matches!(err, Error::AssetNotFound { .. }), "{err:?}");
         assert_eq!(
-            send("rgb:ifa", 1, &[endpoint], None),
+            send(&[proxy], false, 1, None),
             Error::InvalidTransportEndpoint {
                 details: s!("missing sender transport endpoint")
             }
         );
         // a recipient with no endpoint needs no sender endpoint
-        let err = send("rgb:ifa", 1, &[], None);
+        let err = send(&[oob], false, 1, None);
         assert!(matches!(err, Error::InvalidRecipientID), "{err:?}");
         // send_begin checks a given sender endpoint before the fee rate
-        let err = send("rgb:ifa", 0, &[endpoint], Some("not an endpoint"));
+        let err = send(&[proxy], false, 0, Some("not an endpoint"));
         assert!(
             matches!(err, Error::InvalidTransportEndpoint { .. }),
             "{err:?}"
         );
+        let mixed = Error::InvalidTransportEndpoints {
+            details: s!("proxy and out-of-band recipients cannot be mixed in the same transfer"),
+        };
+        // a mix in one asset fails before the fee rate check
+        assert_eq!(send(&[proxy, oob], false, 0, Some(endpoint)), mixed);
+        // a mix across assets fails before the asset check
+        let other: (&str, &[&str]) = ("rgb:unknown", &[]);
+        assert_eq!(send(&[proxy, other], false, 1, Some(endpoint)), mixed);
+        // a mixed donation and an out-of-band batch pass, then fail on the recipient ID
+        for (recipients, donation) in [([proxy, oob], true), ([oob, oob], false)] {
+            let err = send(&recipients, donation, 1, Some(endpoint));
+            assert!(matches!(err, Error::InvalidRecipientID), "{err:?}");
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
