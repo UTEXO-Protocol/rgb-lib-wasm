@@ -1370,6 +1370,9 @@ pub struct Wallet {
     pub(crate) media: std::cell::RefCell<HashMap<String, Vec<u8>>>,
     /// Mint locks a received consignment waits for. Key: receive dir of the transfer
     pub(crate) pending_mint_locks: HashMap<String, PendingMintLocks>,
+    /// Proxy releases that wait for a save of the state that holds them.
+    #[cfg(feature = "esplora")]
+    pub(crate) pending_releases: Vec<PendingRelease>,
     /// TXs this wallet broadcast in the running operation, for tests.
     #[cfg(all(test, feature = "esplora"))]
     pub(crate) broadcast_txs: Vec<BdkTransaction>,
@@ -1560,6 +1563,8 @@ impl Wallet {
             received_mints: HashMap::new(),
             media: HashMap::new().into(),
             pending_mint_locks: HashMap::new(),
+            #[cfg(feature = "esplora")]
+            pending_releases: Vec::new(),
             #[cfg(all(test, feature = "esplora"))]
             broadcast_txs: Vec::new(),
             idb_queue: Default::default(),
@@ -4873,6 +4878,8 @@ pub(crate) struct Checkpoint {
     received_mints: HashMap<String, ReceivedMint>,
     media: HashMap<String, Vec<u8>>,
     pending_mint_locks: HashMap<String, PendingMintLocks>,
+    #[cfg(feature = "esplora")]
+    releases: usize,
 }
 
 pub(crate) fn idb_key_for(wallet_dir: &Path) -> String {
@@ -5011,6 +5018,7 @@ impl Wallet {
     /// It fails when IndexedDB is not written.
     /// Resolve when this save or a newer one has committed.
     pub async fn flush(&self) -> Result<(), Error> {
+        fault_point("flush")?;
         if cfg!(not(target_arch = "wasm32")) {
             return Ok(());
         }
@@ -5058,6 +5066,9 @@ impl Wallet {
         self.received_mints = snapshot.received_mints;
         self.media = snapshot.media.into();
         self.pending_mint_locks = snapshot.pending_mint_locks;
+        // the releases belong to the replaced state
+        #[cfg(feature = "esplora")]
+        self.pending_releases.clear();
 
         *self.rgb_stock.borrow_mut() = Some(stock);
         *self.backup_versions.borrow_mut() = snapshot.backup_versions;
@@ -5129,6 +5140,8 @@ impl Wallet {
             received_mints: self.received_mints.clone(),
             media: self.media.borrow().clone(),
             pending_mint_locks: self.pending_mint_locks.clone(),
+            #[cfg(feature = "esplora")]
+            releases: self.pending_releases.len(),
         }
     }
 
@@ -5148,6 +5161,9 @@ impl Wallet {
         self.received_mints = cp.received_mints;
         self.media = cp.media.into();
         self.pending_mint_locks = cp.pending_mint_locks;
+        // releases from an earlier failed save stay: their state is still in memory
+        #[cfg(feature = "esplora")]
+        self.pending_releases.truncate(cp.releases);
         // BDK keeps its changes, as in rgb-lib: revealed indices and broadcast TXs stay
         if let Err(e) = self.bdk_wallet.persist(&mut self.bdk_database) {
             error!(self.logger, "Cannot keep the BDK changes of {op}: {e}");
@@ -5188,7 +5204,11 @@ impl Wallet {
                     details: format!("{f}; {e}"),
                 }),
                 (Err(f), Ok(_)) => Err(f),
-                (Ok(()), res) => res,
+                (Ok(()), res) => {
+                    #[cfg(feature = "esplora")]
+                    self.release_committed_transfers(res.is_ok()).await;
+                    res
+                }
             },
         }
     }
@@ -5596,6 +5616,8 @@ pub(crate) mod test_wallet {
             received_mints: HashMap::new(),
             media: HashMap::new().into(),
             pending_mint_locks: HashMap::new(),
+            #[cfg(feature = "esplora")]
+            pending_releases: Vec::new(),
             #[cfg(all(test, feature = "esplora"))]
             broadcast_txs: Vec::new(),
             idb_queue: Default::default(),
