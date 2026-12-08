@@ -9,7 +9,7 @@ use super::test_bfa::utils::*;
 use rgb_lib_wasm::bitcoin::psbt::Psbt;
 use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
 use rgb_lib_wasm::no_wallet::script_buf_from_recipient_id;
-use rgb_lib_wasm::wallet::{AssetFilter, TransferKind, TransferScope};
+use rgb_lib_wasm::wallet::{AssetFilter, Outpoint, SyncStrategy, TransferKind, TransferScope};
 use rgb_lib_wasm::wallet::{
     Balance, DatabaseType, Online, ReceiveData, Recipient, SinglesigKeys, Wallet, WalletData,
 };
@@ -35,7 +35,7 @@ fn test_wallet_data(schemas: Vec<AssetSchema>) -> (WalletData, SinglesigKeys) {
     )
 }
 
-async fn new_wallet() -> (Wallet, Online) {
+pub(super) async fn new_wallet() -> (Wallet, Online) {
     let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia]);
     let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let online = wallet.go_online(go_online_options(false)).await.unwrap();
@@ -815,4 +815,183 @@ async fn witness_receive_cleanup_payment_before_refusal() {
     assert_eq!(transfer_of(&rcv, &rid).status, TransferStatus::Failed);
     assert_only_btc_received(&mut rcv, &txid).await;
     blind_receive_result(&mut rcv, &rcv_online).await.unwrap();
+}
+
+/// A wallet with BTC to pay a receive.
+pub(super) async fn payer() -> (Wallet, Online) {
+    let (mut wallet, online) = new_wallet().await;
+    fund_and_sync(&mut wallet, &online, "1.0").await;
+    (wallet, online)
+}
+
+/// The payer pays the address of a witness receive of `r`, which sees the unconfirmed TX.
+/// Return the receive, the txid and the UTXO.
+async fn received(
+    r: &mut Wallet,
+    r_on: &Online,
+    p: &mut Wallet,
+    p_on: &Online,
+) -> (ReceiveData, String, Outpoint) {
+    let data = witness_rcv(
+        r,
+        r_on,
+        None,
+        Assignment::Any,
+        default_rcv_expiration(),
+        vec![transport_endpoint(PROXY_URL)],
+    )
+    .await
+    .unwrap();
+    let address = data.address.clone().unwrap();
+    let txid = p
+        .send_btc(p_on.clone(), address, 5000, 1, false)
+        .await
+        .unwrap();
+    wait_unconfirmed(&txid).await;
+    let utxo = sync_until_utxo_of_tx(r, r_on, &txid, true).await;
+    (data, txid, utxo.outpoint)
+}
+
+/// A UTXO of `r` the payer can replace. Its receive fails, so a blind receive can pick it.
+/// Return the UTXO and its txid.
+pub(super) async fn replaceable_utxo(
+    r: &mut Wallet,
+    r_on: &Online,
+    p: &mut Wallet,
+    p_on: &Online,
+) -> (Outpoint, String) {
+    let (data, txid, utxo) = received(r, r_on, p, p_on).await;
+    let failed = r
+        .fail_transfers(r_on.clone(), Some(data.batch_transfer_idx), false, true)
+        .await;
+    assert_eq!(failed, Ok(true));
+    (utxo, txid)
+}
+
+/// rgb-lib `receive_replaced` and `receive_replaced_by_tx_paying_same_address`: a new TX to the
+/// same address replaces the payment. One sync drops the old output and flags the new one.
+#[wasm_bindgen_test]
+async fn receive_replaced() {
+    let (mut r, r_on) = new_wallet().await;
+    let (mut p1, p1_on) = payer().await;
+    let (mut p2, p2_on) = payer().await;
+    let (data, first, received) = received(&mut r, &r_on, &mut p1, &p1_on).await;
+
+    let _hidden = hide_tx(&first);
+    // from another payer, so it does not spend the change of the hidden TX
+    let second = p2
+        .send_btc(p2_on.clone(), data.address.unwrap(), 3300, 1, false)
+        .await
+        .unwrap();
+    wait_unconfirmed(&second).await;
+    sync_keychains(&mut r, &r_on, SyncStrategy::FastSync).await;
+    assert!(
+        listed_utxo(&mut r, |u| u.outpoint == received)
+            .await
+            .is_none()
+    );
+    let new = listed_utxo(&mut r, |u| u.outpoint.txid == second)
+        .await
+        .unwrap();
+    assert!(new.exists);
+    let txo = r.database.get_txo(&new.outpoint).unwrap().unwrap();
+    assert!(txo.pending_witness);
+    // the colored balance comes from BDK and does not count the old output
+    let listed_sats: u64 = r
+        .list_unspents(None, false, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|u| u.utxo.colorable && u.utxo.exists)
+        .map(|u| u.utxo.btc_amount)
+        .sum();
+    let balance = r.get_btc_balance(None, true).await.unwrap();
+    assert_eq!(balance.colored.future, listed_sats);
+    reopened_checked(r).await;
+}
+
+/// A witness receive with an accepted consignment and a synced, unconfirmed output.
+async fn witness_received() -> (Wallet, Online, String) {
+    let (mut s, s_on) = sender().await;
+    let asset_id = issue(&s);
+    let (mut r, r_on) = new_wallet().await;
+    let rid = receive_witness(&mut r, &r_on, 100, PROXY_URL).await;
+    let map = HashMap::from([(asset_id, vec![recipient(&rid, 100, Some(1000), PROXY_URL)])]);
+    let (_, txid) = begin_end(&mut s, &s_on, map, false).await;
+    refresh(&mut r, &r_on).await;
+    wait_unconfirmed(&txid).await;
+    // the TXO of the accepted consignment does not exist until the TX is synced
+    sync_until_utxo_of_tx(&mut r, &r_on, &txid, true).await;
+    (r, r_on, txid)
+}
+
+/// rgb-lib `witness_receive_replaced` and `receive_tx_reported_again`: the TXO of a replaced TX
+/// does not exist. FastSync restores it when the indexer reports the TX again.
+#[wasm_bindgen_test]
+async fn witness_receive_replaced() {
+    let (mut r, r_on, txid) = witness_received().await;
+    let hidden = hide_tx(&txid);
+    sync_keychains(&mut r, &r_on, SyncStrategy::FastSync).await;
+    assert!(
+        !listed_utxo(&mut r, |u| u.outpoint.txid == txid)
+            .await
+            .unwrap()
+            .exists
+    );
+    let (mut r, r_on) = reopened_checked(r).await;
+    drop(hidden);
+    // a sighting in the second of the eviction keeps the TX evicted
+    sleep_ms(1100).await;
+    sync_until_utxo_of_tx(&mut r, &r_on, &txid, true).await;
+}
+
+/// rgb-lib `blinded_utxo_replaced`: the wallet refuses a consignment for a replaced blinded UTXO
+/// and does not register the asset.
+#[wasm_bindgen_test]
+async fn blinded_utxo_replaced() {
+    let (mut s, s_on) = sender().await;
+    let asset_id = issue(&s);
+    let (mut r, r_on) = new_wallet().await;
+    let (mut p, p_on) = payer().await;
+    let (utxo, ptx) = replaceable_utxo(&mut r, &r_on, &mut p, &p_on).await;
+    let data = blind_rcv(
+        &mut r,
+        &r_on,
+        None,
+        Assignment::Any,
+        default_rcv_expiration(),
+        vec![transport_endpoint(PROXY_URL)],
+    )
+    .await
+    .unwrap();
+
+    let _hidden = hide_tx(&ptx);
+    sync_keychains(&mut r, &r_on, SyncStrategy::FastSync).await;
+    assert!(listed_utxo(&mut r, |u| u.outpoint == utxo).await.is_none());
+
+    let map = HashMap::from([(
+        asset_id,
+        vec![recipient(&data.recipient_id, 100, None, PROXY_URL)],
+    )]);
+    let (_, txid) = begin_end(&mut s, &s_on, map, false).await;
+    refresh(&mut r, &r_on).await;
+    refresh(&mut s, &s_on).await;
+    assert_eq!(
+        transfer_of(&r, &data.recipient_id).status,
+        TransferStatus::Failed
+    );
+    let sent = s
+        .list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.kind == TransferKind::Send && t.txid.as_deref() == Some(txid.as_str()))
+        .unwrap();
+    assert_eq!(sent.status, TransferStatus::Failed);
+    assert!(
+        r.list_assets(vec![])
+            .unwrap()
+            .nia
+            .unwrap_or_default()
+            .is_empty()
+    );
 }

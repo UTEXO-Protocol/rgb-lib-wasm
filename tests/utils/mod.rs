@@ -2,7 +2,7 @@ use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
 use rgb_lib_wasm::wallet::{
     AssetFilter, DatabaseType, IndexerConfig, Online, OnlineOptions, Outpoint, ReceiveData,
     Recipient, SinglesigKeys, SyncKeychain, SyncOptions, SyncStrategy, Transfer, TransferScope,
-    Wallet, WalletData, WitnessData,
+    Utxo, Wallet, WalletData, WitnessData,
 };
 use rgb_lib_wasm::{
     AssetSchema, Assignment, BitcoinNetwork, Encryption, Error, ReceiveAmountPolicy, TransferStatus,
@@ -688,16 +688,19 @@ pub async fn rpc_post(url: &str, method: &str, params: serde_json::Value) -> ser
 /// Sync all revealed scripts of both keychains.
 #[allow(dead_code)]
 pub async fn full_sync(wallet: &mut Wallet, online: &Online) {
+    sync_keychains(wallet, online, SyncStrategy::FullSync).await;
+}
+
+/// Sync both keychains with `strategy`.
+#[allow(dead_code)]
+pub async fn sync_keychains(wallet: &mut Wallet, online: &Online, strategy: SyncStrategy) {
     for keychain in [
         SyncKeychain::Colored,
         SyncKeychain::Vanilla {
             lookback: INDEXER_SYNC_LOOKBACK,
         },
     ] {
-        let options = SyncOptions {
-            keychain,
-            strategy: SyncStrategy::FullSync,
-        };
+        let options = SyncOptions { keychain, strategy };
         wallet.sync(online.clone(), options).await.unwrap();
     }
 }
@@ -958,4 +961,105 @@ pub fn transfer_at(wallet: &Wallet, batch_transfer_idx: i32) -> Transfer {
         .into_iter()
         .find(|t| t.batch_transfer_idx == batch_transfer_idx)
         .unwrap()
+}
+
+/// Hide the TX `txid` in esplora answers until the guard drops.
+/// Script TX lists omit it and its lookups return 404.
+#[allow(dead_code)]
+#[must_use]
+pub fn hide_tx(txid: &str) -> HiddenTx {
+    js_sys::Function::new_with_args(
+        "txid, esplora",
+        "if (globalThis.__rgbHiddenTx === undefined) {
+            const next = globalThis.fetch;
+            globalThis.fetch = async function (input, init) {
+                const url = input instanceof Request ? input.url : String(input);
+                const hidden = globalThis.__rgbHiddenTx;
+                if (!hidden || !url.startsWith(esplora)) return next.call(this, input, init);
+                if (url.includes('/tx/' + hidden)) {
+                    const r = new Response('Transaction not found', { status: 404 });
+                    Object.defineProperty(r, 'url', { value: url });
+                    return r;
+                }
+                const res = await next.call(this, input, init);
+                if (!res.ok || !url.includes('/scripthash/') || !url.includes('/txs')) return res;
+                const list = (await res.json()).filter((tx) => tx.txid !== hidden);
+                const r = new Response(JSON.stringify(list), {
+                    status: res.status,
+                    headers: { 'content-type': 'application/json' },
+                });
+                // reqwest parses the response URL.
+                Object.defineProperty(r, 'url', { value: res.url });
+                return r;
+            };
+        }
+        globalThis.__rgbHiddenTx = txid;",
+    )
+    .call2(&JsValue::NULL, &txid.into(), &ESPLORA_URL.into())
+    .unwrap();
+    HiddenTx
+}
+
+/// Esplora reports the hidden TX again when this drops.
+#[allow(dead_code)]
+pub struct HiddenTx;
+
+impl Drop for HiddenTx {
+    fn drop(&mut self) {
+        run_js("globalThis.__rgbHiddenTx = null;");
+    }
+}
+
+/// The first UTXO the wallet lists that matches `wanted`, if any.
+#[allow(dead_code)]
+pub async fn listed_utxo(wallet: &mut Wallet, wanted: impl Fn(&Utxo) -> bool) -> Option<Utxo> {
+    wallet
+        .list_unspents(None, false, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|u| u.utxo)
+        .find(wanted)
+}
+
+/// FastSync until the wallet lists a UTXO of the TX `txid` with `exists`.
+#[allow(dead_code)]
+pub async fn sync_until_utxo_of_tx(
+    wallet: &mut Wallet,
+    online: &Online,
+    txid: &str,
+    exists: bool,
+) -> Utxo {
+    for _ in 0..60 {
+        sync_keychains(wallet, online, SyncStrategy::FastSync).await;
+        if let Some(utxo) = listed_utxo(wallet, |u| u.outpoint.txid == txid).await
+            && utxo.exists == exists
+        {
+            return utxo;
+        }
+        sleep_ms(500).await;
+    }
+    panic!("the UTXO of {txid} never had exists == {exists}");
+}
+
+/// Wait until the esplora mempool has the TX `txid`.
+#[allow(dead_code)]
+pub async fn wait_unconfirmed(txid: &str) {
+    let seen = poll_until(
+        30_000,
+        || async move { tx_confirmed(txid).await == Some(false) },
+    )
+    .await;
+    assert!(seen, "{txid} not in the esplora mempool");
+}
+
+/// Save the wallet, load it again and go online with the consistency check.
+#[allow(dead_code)]
+pub async fn reopened_checked(wallet: Wallet) -> (Wallet, Online) {
+    wallet.flush().await.unwrap();
+    let (wallet_data, keys) = (wallet.get_wallet_data(), wallet.get_keys());
+    drop(wallet);
+    let mut wallet = Wallet::new(wallet_data, keys).await.unwrap();
+    let online = wallet.go_online(go_online_options(false)).await.unwrap();
+    (wallet, online)
 }
