@@ -2217,18 +2217,24 @@ async fn create_utxos_exact_short_by_fee() {
 
 #[wasm_bindgen_test]
 async fn refresh_reports_proxy_failures_to_js() {
-    // Stub the `transfer.list` answers of the proxies on ports 2 to 5.
+    // Stub the proxies on ports 1 to 5. The proxy on port 3000 answers all but `transfer.list`.
     js_sys::eval(
         r#"if (!globalThis.__lookupFetch) {
             globalThis.__lookupFetch = globalThis.fetch;
             globalThis.fetch = async function (input, init) {
                 const orig = () => globalThis.__lookupFetch.call(this, input, init);
                 if (!(input instanceof Request)) return orig();
-                const stub = { '2': 'http', '3': 'jsonrpc', '4': 'invalid', '5': 'stall' }[new URL(input.url).port];
-                if (!stub) return orig();
+                const url = new URL(input.url);
+                const stub = { '1': 'down', '2': 'http', '3': 'jsonrpc', '4': 'invalid', '5': 'stall' }[url.port];
+                if (!stub || url.pathname !== '/json-rpc') return orig();
                 let method = null;
                 try { method = (await input.clone().json()).method; } catch (e) {}
-                if (method !== 'transfer.list') return orig();
+                if (method !== 'transfer.list') {
+                    const body = await input.clone().arrayBuffer();
+                    url.port = '3000';
+                    return globalThis.__lookupFetch.call(this, url.href, { method: input.method, headers: input.headers, body });
+                }
+                if (stub === 'down') return orig();
                 const headers = { 'content-type': 'application/json' };
                 let resp;
                 if (stub === 'http') resp = new Response('unavailable', { status: 503 });
@@ -2253,9 +2259,7 @@ async fn refresh_reports_proxy_failures_to_js() {
         let eps = if port == 6 {
             endpoints()
         } else {
-            let stub = format!("rpc://127.0.0.1:{port}/json-rpc");
-            serde_wasm_bindgen::to_value(&vec![stub.as_str(), "rpc://127.0.0.1:3000/json-rpc"])
-                .unwrap()
+            serde_wasm_bindgen::to_value(&vec![format!("rpc://127.0.0.1:{port}/json-rpc")]).unwrap()
         };
         let data = wallet
             .witness_receive(

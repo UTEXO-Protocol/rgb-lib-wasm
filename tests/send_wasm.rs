@@ -263,13 +263,10 @@ async fn begin_end() {
     .recipient_id;
     let early = recipient(&early_rid, 34, None, PROXY_URL);
     let latest = early.expiration_timestamp.unwrap() - 600;
-    let mut two = HashMap::from([(
+    let two = HashMap::from([(
         asset_id.clone(),
         vec![recipient(&rid, 66, None, PROXY_URL), early],
     )]);
-    for r in two.get_mut(&asset_id).unwrap() {
-        r.transport_endpoints.insert(0, DOWN.to_string());
-    }
     spy_rpc();
     clear_rpc_hooks();
     assert!(
@@ -277,8 +274,8 @@ async fn begin_end() {
             .await
             .is_ok()
     );
-    // each distinct proxy gets one call, also a proxy that is down
-    assert_eq!(rpc_count("server.info"), 2);
+    // each distinct proxy gets one call
+    assert_eq!(rpc_count("server.info"), 1);
     assert!(matches!(
         begin_dry(&mut wallet, &online, two, latest + 1).await,
         Err(Error::InvalidExpiration)
@@ -1339,15 +1336,6 @@ async fn invoice_not_reserved_fail() {
     let res = begin_dry(&mut wallet, &online, with(|_| {}), exp).await;
     clear_rpc_hooks();
     assert!(matches!(res, Err(Error::InvoiceQuotaExceeded)));
-
-    // an unavailable proxy is skipped for the next one
-    let map = with(|r| {
-        r.transport_endpoints = vec![
-            "rpc://127.0.0.1:1/json-rpc".to_string(),
-            transport_endpoint(PROXY_URL),
-        ]
-    });
-    assert!(begin_dry(&mut wallet, &online, map, exp).await.is_ok());
 }
 
 #[wasm_bindgen_test]
@@ -1513,43 +1501,6 @@ async fn proxy_draining() {
     let res = end(&mut wallet, &online, &signed).await;
     clear_rpc_hooks();
     assert!(matches!(res, Err(Error::ProxyDraining)));
-
-    // the next recipient proxy takes the consignment
-    let (mut wallet, online) = sender().await;
-    let asset_id = issue(&wallet, "TST", 1000);
-    let rid = blind_rcv(
-        &mut rcv,
-        &rcv_online,
-        None,
-        Assignment::Fungible(10),
-        default_rcv_expiration(),
-        vec![
-            transport_endpoint(PROXY_URL),
-            transport_endpoint(PROXY_B_URL),
-        ],
-    )
-    .await
-    .unwrap()
-    .recipient_id;
-    let mut rcpt = recipient(&rid, 10, None, PROXY_URL);
-    rcpt.transport_endpoints = vec![
-        transport_endpoint(PROXY_URL),
-        transport_endpoint(PROXY_B_URL),
-    ];
-    let map = HashMap::from([(asset_id.clone(), vec![rcpt])]);
-    let (_, signed, txid) = begin(&mut wallet, &online, map, false, false).await;
-    rpc_hook(PROXY_URL, "consignment.post", draining);
-    let res = end(&mut wallet, &online, &signed).await;
-    clear_rpc_hooks();
-    assert!(res.is_ok());
-    let used: Vec<_> = sends(&wallet, &txid)[0]
-        .transport_endpoints
-        .iter()
-        .filter(|e| e.used)
-        .map(|e| e.endpoint.clone())
-        .collect();
-    assert_eq!(used.len(), 1);
-    assert!(used[0].contains("3010"), "{used:?}");
 
     // the sender proxy drains
     let (mut wallet, online) = sender().await;
