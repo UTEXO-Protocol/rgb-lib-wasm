@@ -1235,6 +1235,28 @@ pub(crate) mod tests {
         })
     }
 
+    /// Insert a P2TR output at `index` in the PSBT and in the fascia witness transaction.
+    fn with_p2tr_output_at(psbt: &str, fascia: &[u8], index: usize) -> (String, Vec<u8>) {
+        let mut psbt = Psbt::from_str(psbt).unwrap();
+        let script = ScriptBuf::from_bytes([&[0x51, 0x20][..], &[0x01; 32]].concat());
+        assert!(script.is_p2tr());
+        psbt.unsigned_tx.output.insert(
+            index,
+            TxOut {
+                value: BdkAmount::from_sat(1000),
+                script_pubkey: script,
+            },
+        );
+        psbt.outputs.insert(index, Default::default());
+        let mut parsed = parse_fascia(fascia, u64::MAX).unwrap();
+        parsed.update_witness_tx(psbt.unsigned_tx.clone());
+        let bytes = parsed
+            .to_strict_serialized::<FILE_MAX_LEN>()
+            .unwrap()
+            .release();
+        (psbt.to_string(), bytes)
+    }
+
     /// Conceal the seals of the transition that another transition of the same bundle spends.
     /// The bundle ID does not change.
     pub(crate) fn conceal_split(fascia: &[u8]) -> Vec<u8> {
@@ -1604,6 +1626,18 @@ pub(crate) mod tests {
             BitcoinNetwork::Regtest,
         );
         assert_inspection_error(result, "does not match PSBT TXID");
+
+        // an opret commitment counts only in the first OP_RETURN or P2TR output
+        let outputs = Psbt::from_str(&psbt).unwrap().unsigned_tx.output;
+        let opret_vout = outputs
+            .iter()
+            .position(|o| o.script_pubkey.is_op_return())
+            .unwrap();
+        let (p, f) = with_p2tr_output_at(&psbt, fascia, outputs.len());
+        inspect_fascia(p, &f, Some(e), u64::MAX, u32::MAX, BitcoinNetwork::Regtest).unwrap();
+        let (p, f) = with_p2tr_output_at(&psbt, fascia, opret_vout);
+        let result = inspect_fascia(p, &f, Some(e), u64::MAX, u32::MAX, BitcoinNetwork::Regtest);
+        assert_inspection_error(result, "can only host a tapret1st commitment");
 
         // the bundle count check runs before the bundle inspection
         let result = fascia_inspection(
