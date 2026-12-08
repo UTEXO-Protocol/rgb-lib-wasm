@@ -1789,12 +1789,18 @@ impl Wallet {
     }
 
     fn _get_unspendable_bdk_outpoints(&self) -> Result<Vec<BdkOutPoint>, Error> {
-        Ok(self
+        let mut outpoints: Vec<BdkOutPoint> = self
             .database
             .iter_txos()?
             .into_iter()
             .map(BdkOutPoint::from)
-            .collect())
+            .collect();
+        // BDK can know a colored UTXO before the DB does. It can carry allocations.
+        outpoints.extend(
+            self.filter_unspents(KeychainKind::External)
+                .map(|u| u.outpoint),
+        );
+        Ok(outpoints)
     }
 
     fn _transfer_savepoint(&self) -> TransferSavepoint {
@@ -13926,6 +13932,23 @@ pub(crate) mod send_end_tests {
         assert_eq!(row_inputs, inputs);
         assert_eq!(wallet.get_reserved_vanilla_outpoints().unwrap(), inputs);
         assert_ne!(wallet.database.get_backup_info().unwrap(), before);
+    }
+
+    #[test]
+    fn send_btc_skips_colored_utxos_unknown_to_db() {
+        let (mut wallet, online) = setup();
+        let script = new_script(&mut wallet);
+        let txid = apply_tx_paying(&mut wallet, &[script]);
+        assert!(
+            wallet
+                .filter_unspents(KeychainKind::External)
+                .any(|u| u.outpoint.txid.to_string() == txid)
+        );
+        assert!(wallet.database.iter_txos().unwrap().is_empty());
+        let addr = wallet.get_address().unwrap();
+
+        let res = block_on(wallet.send_btc_begin(online, addr, 500, 1, true, true));
+        assert_eq!(insufficient(res).1, 0);
     }
 
     pub(super) fn fund_vanilla(wallet: &mut Wallet, sats: u64) {
