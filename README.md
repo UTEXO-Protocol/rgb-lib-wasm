@@ -264,6 +264,8 @@ const witness = await wallet.witnessReceive(online, null, { Fungible: 100 }, 'Wh
 const again = await wallet.witnessReceive(online, null, { Fungible: 50 }, 'Whatever', Math.floor(Date.now() / 1000) + 86400, ['rpc://localhost:3000/json-rpc'], 1, null, null, witness.address);
 ```
 
+A receive, and each recipient of a send, takes exactly 1 transport endpoint. Each proxy enforces the invoice quota on its own. More endpoints fail with `Invalid transport endpoints: library supports at max 1 transport endpoints`.
+
 `address` is the address a witness receive pays. It is `null` for a blind receive.
 A witness receive can reuse a revealed colored address:
 - Each receive has its own invoice. One batch cannot pay two invoices on the same address.
