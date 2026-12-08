@@ -931,6 +931,15 @@ pub(crate) enum TryFailBatchTransferOutcome {
 struct TransferSavepoint {
     database: RgbLibDb,
     stock: Option<MemRgbStore>,
+    releases: usize,
+}
+
+/// A proxy release that waits for a save of the state that holds it.
+pub(crate) struct PendingRelease {
+    proxy_url: String,
+    transfer_id: String,
+    recipient_seed: Vec<u8>,
+    delete: bool,
 }
 
 /// Proxy context needed to receive (and decrypt) a consignment via a proxy server.
@@ -1796,6 +1805,7 @@ impl Wallet {
                 .borrow()
                 .as_ref()
                 .map(|s| s.as_store().clone()),
+            releases: self.pending_releases.len(),
         }
     }
 
@@ -1803,6 +1813,7 @@ impl Wallet {
     fn _rollback_transfer(&mut self, savepoint: TransferSavepoint) {
         self.database = Arc::new(savepoint.database);
         *self.rgb_stock.borrow_mut() = savepoint.stock.map(Stock::with);
+        self.pending_releases.truncate(savepoint.releases);
     }
 
     /// Clear the pending witness flag of the TXOs at `outpoints` or that pay one of `scripts`.
@@ -5304,6 +5315,40 @@ impl Wallet {
         Ok(true)
     }
 
+    /// Queue a [`Self::release_transfer_data`] call for the next save of the state.
+    /// After a rollback the wallet may still need the proxy data.
+    fn release_transfer_data_on_commit(
+        &mut self,
+        proxy_url: &str,
+        transfer_id: &str,
+        recipient_seed: &[u8],
+        delete: bool,
+    ) {
+        self.pending_releases.push(PendingRelease {
+            proxy_url: proxy_url.to_string(),
+            transfer_id: transfer_id.to_string(),
+            recipient_seed: recipient_seed.to_vec(),
+            delete,
+        });
+    }
+
+    /// Run the releases of a saved state. With `shielded`, an abort does not stop them.
+    pub(crate) async fn release_committed_transfers(&mut self, shielded: bool) {
+        for r in std::mem::take(&mut self.pending_releases) {
+            let release = self.release_transfer_data(
+                &r.proxy_url,
+                &r.transfer_id,
+                &r.recipient_seed,
+                r.delete,
+            );
+            if shielded {
+                crate::abort::shield(release).await;
+            } else {
+                release.await;
+            }
+        }
+    }
+
     /// Let the proxy delete the data of a handled transfer (`transfer.retrieved`).
     /// With `delete`, also free its invoice quota slot (`transfer.delete`). Failures are only logged.
     async fn release_transfer_data(
@@ -5966,8 +6011,7 @@ impl Wallet {
                     &data.transfer_id,
                     &recipient_seed,
                     res.as_ref(),
-                )
-                .await;
+                );
                 return Ok(res);
             };
             self.record_received_consignment(&transfer, &data, consignment)?;
@@ -5990,8 +6034,7 @@ impl Wallet {
             &data.transfer_id,
             &recipient_seed,
             res.as_ref(),
-        )
-        .await;
+        );
         Ok(res)
     }
 
@@ -6066,11 +6109,11 @@ impl Wallet {
         Ok(())
     }
 
-    /// After the ACK or refusal (`handled`), let the proxy delete the transfer data.
+    /// After the ACK or refusal (`handled`), let the proxy delete the transfer data after the save.
     /// The transfer still counts in the invoice quota.
     /// A refused reusable transfer is deleted instead, which frees its quota slot.
-    async fn release_handled_transfer(
-        &self,
+    fn release_handled_transfer(
+        &mut self,
         transfer: &DbTransfer,
         proxy_url: &str,
         transfer_id: &str,
@@ -6081,8 +6124,7 @@ impl Wallet {
             return;
         };
         let delete = transfer.invoice_idx.is_some() && updated.status == TransferStatus::Failed;
-        self.release_transfer_data(proxy_url, transfer_id, recipient_seed, delete)
-            .await;
+        self.release_transfer_data_on_commit(proxy_url, transfer_id, recipient_seed, delete);
     }
 
     /// Find new transfers of live reusable invoices (of `asset_id`, if given) on their proxies.
@@ -6157,13 +6199,12 @@ impl Wallet {
                 };
                 for (transfer_id, state) in listed {
                     if failed.contains(&transfer_id) {
-                        self.release_transfer_data(
+                        self.release_transfer_data_on_commit(
                             &te.endpoint,
                             &transfer_id,
                             &recipient_seed,
                             true,
-                        )
-                        .await;
+                        );
                         continue;
                     }
                     if state != ProxyTransferState::Pending
@@ -16415,6 +16456,174 @@ pub(crate) mod send_end_tests {
     }
 
     #[test]
+    fn refresh_releases_handled_transfer_on_commit() {
+        let (mut wallet, online) = setup();
+        let mut server = mockito::Server::new();
+        let (idx, rid) = seed_proxy_receive(&mut wallet, &[server.url()]);
+        let list = rpc_mock(&mut server, "transfer.list", &list_body(&valid_tid(&rid))).expect(2);
+        let body = consignment_body(&server);
+        let consignment = rpc_mock(&mut server, "consignment.get", &body).expect(2);
+        let nack = nack_mock(&mut server).expect(2);
+        let retrieved = rpc_mock(&mut server, "transfer.retrieved", TRUE_BODY).expect(0);
+        // a refresh that rolls back keeps the proxy data
+        block_on(assert_no_partial_change(
+            &mut wallet,
+            "refresh",
+            0,
+            async |w| w.refresh(online, None, vec![], true).await,
+        ));
+        assert_eq!(status(&wallet, idx), TransferStatus::WaitingCounterparty);
+        retrieved.assert();
+        retrieved.remove();
+        let retrieved = rpc_mock(&mut server, "transfer.retrieved", TRUE_BODY).expect(1);
+        let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+        assert_eq!(res[&idx].updated_status, Some(TransferStatus::Failed));
+        assert_eq!(status(&wallet, idx), TransferStatus::Failed);
+        retrieved.assert();
+        list.assert();
+        consignment.assert();
+        nack.assert();
+    }
+
+    #[test]
+    fn refresh_deletes_failed_invoice_transfer_on_commit() {
+        let (mut wallet, online) = setup();
+        let mut server = mockito::Server::new();
+        let (idx, rid) = seed_proxy_receive(&mut wallet, &[server.url()]);
+        link_invoice(&wallet, idx, 2, now().unix_timestamp() + 7200);
+        mark_transfer_found(&wallet, idx, &rid);
+        let mut batch = DbBatchTransferActMod {
+            idx: ActiveValue::Set(idx),
+            status: ActiveValue::Set(TransferStatus::Failed),
+            ..Default::default()
+        };
+        wallet.database.update_batch_transfer(&mut batch).unwrap();
+        let list = rpc_mock(&mut server, "transfer.list", &list_body(&valid_tid(&rid))).expect(2);
+        let delete = rpc_mock(&mut server, "transfer.delete", TRUE_BODY).expect(0);
+        // a refresh that rolls back leaves the deletion to the next refresh
+        block_on(assert_no_partial_change(
+            &mut wallet,
+            "refresh",
+            0,
+            async |w| w.refresh(online, None, vec![], true).await,
+        ));
+        delete.assert();
+        delete.remove();
+        let delete = rpc_mock(&mut server, "transfer.delete", TRUE_BODY).expect(1);
+        block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+        delete.assert();
+        list.assert();
+    }
+
+    #[test]
+    fn failed_save_keeps_releases_for_the_next_save() {
+        let (mut wallet, online) = setup();
+        let mut server = mockito::Server::new();
+        let (idx, rid) = seed_proxy_receive(&mut wallet, &[server.url()]);
+        let list = rpc_mock(&mut server, "transfer.list", &list_body(&valid_tid(&rid))).expect(1);
+        let body = consignment_body(&server);
+        let consignment = rpc_mock(&mut server, "consignment.get", &body).expect(1);
+        let nack = nack_mock(&mut server).expect(1);
+        let retrieved = rpc_mock(&mut server, "transfer.retrieved", TRUE_BODY).expect(0);
+        crate::utils::FAULT.with(|f| f.set(Some("flush")));
+        let res = block_on(wallet.refresh(online, None, vec![], true));
+        crate::utils::FAULT.with(|f| f.set(None));
+        assert_eq!(
+            res.err(),
+            Some(Error::Internal {
+                details: s!("fault injected in flush")
+            })
+        );
+        // the handled state stays in memory
+        assert_eq!(status(&wallet, idx), TransferStatus::Failed);
+        retrieved.assert();
+        retrieved.remove();
+        // the next save runs the release
+        let retrieved = rpc_mock(&mut server, "transfer.retrieved", TRUE_BODY).expect(1);
+        block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+        retrieved.assert();
+        list.assert();
+        consignment.assert();
+        nack.assert();
+    }
+
+    #[test]
+    fn abort_after_the_save_keeps_the_releases() {
+        let (mut wallet, online) = setup();
+        let c = Arc::new(crate::AbortController::new());
+        let mut servers = [mockito::Server::new(), mockito::Server::new()];
+        let mut idxs = vec![];
+        let mut mocks = vec![];
+        for server in &mut servers {
+            let (idx, rid) = seed_proxy_receive(&mut wallet, &[server.url()]);
+            idxs.push(idx);
+            let body = consignment_body(server);
+            mocks.push(rpc_mock(
+                server,
+                "transfer.list",
+                &list_body(&valid_tid(&rid)),
+            ));
+            mocks.push(rpc_mock(server, "consignment.get", &body));
+            mocks.push(nack_mock(server));
+            let fire = c.clone();
+            // the signal fires as the proxy answers the release
+            mocks.push(
+                server
+                    .mock("POST", "/")
+                    .match_body(mockito::Matcher::Regex(s!("transfer.retrieved")))
+                    .with_header("content-type", "application/json")
+                    .with_body_from_request(move |_| {
+                        fire.abort();
+                        TRUE_BODY.as_bytes().to_vec()
+                    })
+                    .expect(1)
+                    .create(),
+            );
+        }
+        let res = block_on(wallet.with_abort(Some(c.signal()), async |w| {
+            w.refresh(online, None, vec![], true).await
+        }));
+        assert!(res.is_ok());
+        assert!(c.signal().aborted());
+        for idx in idxs {
+            assert_eq!(status(&wallet, idx), TransferStatus::Failed);
+        }
+        for mock in mocks {
+            mock.assert();
+        }
+    }
+
+    #[test]
+    fn rollback_and_restore_drop_releases() {
+        let (mut wallet, _) = setup();
+        let ids = |w: &Wallet| -> Vec<String> {
+            w.pending_releases
+                .iter()
+                .map(|r| r.transfer_id.clone())
+                .collect()
+        };
+        wallet.release_transfer_data_on_commit(ENDPOINT, "t1", &RECIPIENT_SEED, false);
+        let savepoint = wallet._transfer_savepoint();
+        wallet.release_transfer_data_on_commit(ENDPOINT, "t2", &RECIPIENT_SEED, false);
+        wallet._rollback_transfer(savepoint);
+        assert_eq!(ids(&wallet), vec![s!("t1")]);
+        let cp = wallet.checkpoint("x");
+        wallet.release_transfer_data_on_commit(ENDPOINT, "t3", &RECIPIENT_SEED, false);
+        let failed = Err::<(), _>(Error::Internal { details: s!("x") });
+        let _ = wallet.commit_in_memory(cp, failed, |_| false);
+        assert_eq!(ids(&wallet), vec![s!("t1")]);
+        // a restore replaces the state that holds the releases
+        *wallet.rgb_stock.borrow_mut() = Some(crate::utils::MemStock::default());
+        let mut invalid = wallet.snapshot().unwrap();
+        invalid.rgb_store = s!("not base64!");
+        assert!(wallet.restore_from_snapshot(invalid).is_err());
+        assert_eq!(ids(&wallet), vec![s!("t1")]);
+        let snapshot = wallet.snapshot().unwrap();
+        wallet.restore_from_snapshot(snapshot).unwrap();
+        assert!(ids(&wallet).is_empty());
+    }
+
+    #[test]
     fn reconcile_keeps_live_invoice_script() {
         let (mut wallet, _) = setup();
         let script = new_script(&mut wallet);
@@ -19987,26 +20196,27 @@ pub(crate) mod send_end_tests {
             "ack.post",
             r#"{"jsonrpc":"2.0","id":null,"result":{"result":true}}"#,
         );
-        let fire = c.clone();
+        // an aborted call sends no release
         let release = post
             .mock("POST", "/")
             .match_body(mockito::Matcher::Regex(s!(r"transfer\.(retrieved|delete)")))
+            .expect(0)
+            .create();
+        let mut other_post = mockito::Server::new();
+        let fire = c.clone();
+        // the signal fires at the NACK of the second batch
+        let _other_post = other_post
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex(s!("ack.post")))
             .with_header("content-type", "application/json")
             .with_body_from_request(move |_| {
                 fire.abort();
-                br#"{"jsonrpc":"2.0","id":null,"result":true}"#.to_vec()
+                br#"{"jsonrpc":"2.0","id":null,"result":{"result":true}}"#.to_vec()
             })
-            .expect(1)
             .create();
         let expired = now().unix_timestamp() - 3600;
         let receive = seed_witness_consignment(&mut wallet, &post.url(), expired);
-        let other = seed_batch(
-            &wallet,
-            "t",
-            TransferStatus::WaitingCounterparty,
-            true,
-            Some(expired),
-        );
+        let other = seed_witness_consignment(&mut wallet, &other_post.url(), expired);
 
         let res = block_on(wallet.with_abort(Some(c.signal()), async |w| {
             w.fail_transfers(online, None, false, true).await
