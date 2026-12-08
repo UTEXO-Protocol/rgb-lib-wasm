@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use wasm_bindgen_test::*;
 
 use super::test_bfa::utils::*;
+use super::test_receive::{new_wallet, payer, replaceable_utxo};
 use super::test_send::{ResetMocks, issue, nia_wallet};
 use crate::api::proxy_v1::{PostConsignmentData, ProxyClient, post_consignment_message};
 use crate::encryption::{gen_ed25519, invoice_id, sign_ed25519, transfer_id};
@@ -683,4 +684,43 @@ async fn reusable_blind_invoice_any_asset() {
 #[wasm_bindgen_test]
 async fn reusable_witness_invoice_any_asset() {
     send_assets_to_reusable_invoice(true).await;
+}
+
+/// rgb-lib `reusable_blind_invoice_utxo_replaced`: the TX of the blinded UTXO is replaced after
+/// one accepted payment. The wallet refuses the next payment.
+#[wasm_bindgen_test]
+async fn reusable_blind_invoice_utxo_replaced() {
+    let _reset = ResetMocks;
+    let (mut s, s_on) = nia_wallet(5).await;
+    // an allocation per transfer, as the change of a pending transfer is not spendable yet
+    let asset_id = issue(&s, vec![AMOUNT, AMOUNT * 2]);
+    let (mut r, r_on) = new_wallet().await;
+    let (mut p, p_on) = payer().await;
+    let (utxo, ptx) = replaceable_utxo(&mut r, &r_on, &mut p, &p_on).await;
+
+    let data = reusable_receive(&mut r, &r_on, false, 2, None, default_rcv_expiration()).await;
+    let rcp = reuse_recipient(&data, false);
+    let txid_1 = send_result(&mut s, &s_on, &asset_id, rcp.clone())
+        .await
+        .unwrap();
+    refresh(&mut r, &r_on).await;
+    refresh(&mut s, &s_on).await;
+    assert_eq!(
+        sent_status(&s, &txid_1),
+        TransferStatus::WaitingConfirmations
+    );
+
+    let _hidden = hide_tx(&ptx);
+    sync_keychains(&mut r, &r_on, SyncStrategy::FastSync).await;
+    assert!(
+        !listed_utxo(&mut r, |u| u.outpoint == utxo)
+            .await
+            .unwrap()
+            .exists
+    );
+
+    let txid_2 = send_result(&mut s, &s_on, &asset_id, rcp).await.unwrap();
+    refresh(&mut r, &r_on).await;
+    refresh(&mut s, &s_on).await;
+    assert_eq!(sent_status(&s, &txid_2), TransferStatus::Failed);
 }
