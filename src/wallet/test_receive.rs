@@ -6,6 +6,7 @@ use wasm_bindgen_test::*;
 
 use super::offline::MOCK_MAX_TRANSPORT_ENDPOINTS;
 use super::test_bfa::utils::*;
+use bdk_wallet::KeychainKind;
 use rgb_lib_wasm::bitcoin::psbt::Psbt;
 use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
 use rgb_lib_wasm::no_wallet::script_buf_from_recipient_id;
@@ -510,7 +511,23 @@ async fn donation_receive_broadcasts_signed_tx() {
         vec![recipient(&rid, 66, Some(2000), PROXY_URL)],
     )]);
     // a donation embeds the signed TX in the consignment, which the recipient broadcasts
-    begin_end(&mut wallet_a, &online_a, map, true).await;
+    let (_, txid) = begin_end(&mut wallet_a, &online_a, map, true).await;
+
+    // BDK knows the donation and the DB does not. send_btc does not spend it.
+    let tx = wallet_a.broadcast_txs.last().unwrap().clone();
+    wallet_b.bdk_wallet.apply_unconfirmed_txs([(tx, 0)]);
+    assert!(
+        wallet_b
+            .filter_unspents(KeychainKind::External)
+            .any(|u| u.outpoint.txid.to_string() == txid)
+    );
+    assert!(wallet_b.database.iter_txos().unwrap().is_empty());
+    let address = wallet_a.get_address().unwrap();
+    let res = wallet_b.send_btc(online_b, address, 500, 1, false).await;
+    assert!(
+        matches!(res, Err(Error::InsufficientBitcoins { available: 0, .. })),
+        "{res:?}"
+    );
 
     refresh(&mut wallet_b, &online_b).await;
     assert_eq!(
@@ -518,7 +535,23 @@ async fn donation_receive_broadcasts_signed_tx() {
         TransferStatus::WaitingConfirmations
     );
     settle(&mut wallet_b, &online_b, std::slice::from_ref(&rid)).await;
-    assert_eq!(wallet_b.get_asset_balance(asset_id).unwrap().settled, 66);
+    assert_eq!(
+        wallet_b
+            .get_asset_balance(asset_id.clone())
+            .unwrap()
+            .settled,
+        66
+    );
+    let unspents = wallet_b.list_unspents(None, false, true).await.unwrap();
+    let unspent = unspents
+        .iter()
+        .find(|u| u.utxo.outpoint.txid == txid)
+        .unwrap();
+    assert!(unspent.rgb_allocations.iter().any(|a| {
+        a.asset_id.as_ref() == Some(&asset_id)
+            && a.assignment == Assignment::Fungible(66)
+            && a.settled
+    }));
 }
 
 // The witness that pays the receiver is on chain, but a witness in its history is not: the
