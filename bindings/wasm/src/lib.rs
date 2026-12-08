@@ -834,7 +834,7 @@ impl WasmWallet {
     /// `receiveAmountPolicy` is "Whatever", "Exact" or "AtLeast": how the received amount is
     /// checked. "Exact" and "AtLeast" need a non-zero amount.
     /// `expirationTimestamp` is a UTC timestamp in seconds, as a BigInt or a safe-integer Number.
-    /// `transportEndpoints` is a JS array of endpoint strings.
+    /// `transportEndpoints` is a JS array with exactly 1 endpoint string.
     /// `encryption` is "Required" (default), "Unsupported" or "Optional".
     /// `quota` is the number of transfers the invoice can receive (default 1).
     #[wasm_bindgen(js_name = "blindReceive", unchecked_return_type = "ReceiveData")]

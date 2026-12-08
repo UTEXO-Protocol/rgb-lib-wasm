@@ -46,6 +46,15 @@ pub(crate) fn max_utxo_asset_allocations() -> usize {
     MAX_UTXO_ASSET_ALLOCATIONS
 }
 
+/// Maximum number of transport endpoints (see [`MAX_TRANSPORT_ENDPOINTS`]).
+pub(crate) fn max_transport_endpoints() -> usize {
+    #[cfg(test)]
+    if let Some(max_transport_endpoints) = MOCK_MAX_TRANSPORT_ENDPOINTS.with_borrow(|m| *m) {
+        return max_transport_endpoints;
+    }
+    MAX_TRANSPORT_ENDPOINTS
+}
+
 /// Minimum `retention_grace_secs` a recipient requires from the sender proxy to ACK a transfer.
 /// A transfer whose sender proxy grants less is NACKed.
 #[cfg(feature = "esplora")]
@@ -62,7 +71,11 @@ pub(crate) const MAX_POW_DIFFICULTY: u32 = 28;
 
 pub(crate) const NUM_KNOWN_SCHEMAS: usize = 3;
 
-pub(crate) const MAX_TRANSPORT_ENDPOINTS: usize = 3;
+/// Maximum number of transport endpoints of an invoice or recipient: each proxy enforces the quota
+/// of an invoice on its own, so with more than one the invoice could receive more transfers than
+/// its quota, and the recipient would miss the extra donations, broadcast without waiting for an
+/// ACK
+pub(crate) const MAX_TRANSPORT_ENDPOINTS: usize = 1;
 
 /// Max size, in bytes, of a contract that [`import_contract`](Wallet::import_contract) accepts.
 pub(crate) const MAX_CONTRACT_SIZE: u64 = 16 * 1024 * 1024;
@@ -107,6 +120,8 @@ thread_local! {
     pub(crate) static MOCK_IFA_LINK_RIGHT: std::cell::RefCell<Option<BuilderSeal<BlindSeal<RgbTxid>>>> =
         const { std::cell::RefCell::new(None) };
     pub(crate) static MOCK_MAX_UTXO_ASSET_ALLOCATIONS: std::cell::RefCell<Option<usize>> =
+        const { std::cell::RefCell::new(None) };
+    pub(crate) static MOCK_MAX_TRANSPORT_ENDPOINTS: std::cell::RefCell<Option<usize>> =
         const { std::cell::RefCell::new(None) };
     /// Media of the next asset issued, if set.
     pub(crate) static MOCK_ISSUE_MEDIA: std::cell::RefCell<Option<Attachment>> =
@@ -604,7 +619,7 @@ pub struct Recipient {
     pub witness_data: Option<WitnessData>,
     /// RGB assignment
     pub assignment: Assignment,
-    /// Transport endpoints
+    /// Transport endpoints (at most 1, as each proxy enforces the invoice quota on its own)
     pub transport_endpoints: Vec<String>,
     /// Recipient's Ed25519 public key (hex-encoded), taken from the invoice `pk` field.
     pub public_key: Option<String>,
@@ -1661,10 +1676,11 @@ impl Wallet {
                 details: s!("must provide at least a transport endpoint"),
             });
         }
-        if transport_endpoints.len() > MAX_TRANSPORT_ENDPOINTS {
+        let max_transport_endpoints = max_transport_endpoints();
+        if transport_endpoints.len() > max_transport_endpoints {
             return Err(Error::InvalidTransportEndpoints {
                 details: format!(
-                    "library supports at max {MAX_TRANSPORT_ENDPOINTS} transport endpoints"
+                    "library supports at max {max_transport_endpoints} transport endpoints"
                 ),
             });
         }
@@ -4546,9 +4562,8 @@ impl Wallet {
     /// invoice and the transfer.
     ///
     /// Each endpoint in the provided `transport_endpoints` list will be used as RGB data exchange
-    /// medium. The list needs to contain at least 1 endpoint and a maximum of 3. Strings
-    /// specifying invalid endpoints and duplicate ones will cause an error to be raised. A valid
-    /// endpoint string encodes an
+    /// medium. The list needs exactly 1 endpoint, as each proxy enforces the invoice quota on its
+    /// own. An invalid endpoint string causes an error. A valid endpoint string encodes an
     /// [`RgbTransport`](https://docs.rs/rgb-invoicing/latest/rgbinvoice/enum.RgbTransport.html).
     /// At the moment the only supported variant is JsonRpc (e.g. `rpc://127.0.0.1` or
     /// `rpcs://example.com`).
@@ -4659,9 +4674,8 @@ impl Wallet {
     /// invoice and the transfer.
     ///
     /// Each endpoint in the provided `transport_endpoints` list will be used as RGB data exchange
-    /// medium. The list needs to contain at least 1 endpoint and a maximum of 3. Strings
-    /// specifying invalid endpoints and duplicate ones will cause an error to be raised. A valid
-    /// endpoint string encodes an
+    /// medium. The list needs exactly 1 endpoint, as each proxy enforces the invoice quota on its
+    /// own. An invalid endpoint string causes an error. A valid endpoint string encodes an
     /// [`RgbTransport`](https://docs.rs/rgb-invoicing/latest/rgbinvoice/enum.RgbTransport.html).
     /// At the moment the only supported variant is JsonRpc (e.g. `rpc://127.0.0.1` or
     /// `rpcs://example.com`).
@@ -6386,7 +6400,7 @@ mod receive_expiration_tests {
     }
 
     #[test]
-    fn reuse_fail() {
+    fn receive_fail() {
         let mut wallet = make_test_wallet();
         let online = online(&mut wallet);
         let exp = now().unix_timestamp() as u64 + 100_000;
@@ -6424,29 +6438,48 @@ mod receive_expiration_tests {
                     rcv.await
                 }
             });
-            match res {
-                Err(Error::InvalidQuota { details }) => details,
-                other => panic!("unexpected {other:?}"),
-            }
+            res.unwrap_err().to_string()
         };
+        add_fake_txos(&wallet);
+        let e = |n: u16| format!("rpc://127.0.0.1:{n}/json-rpc");
         for witness in [false, true] {
             assert_eq!(
                 receive(&mut wallet, witness, endpoints.clone(), Some(0)),
-                "must be at least 1"
+                "Invalid quota: must be at least 1"
             );
             assert_eq!(
                 receive(&mut wallet, witness, vec![], Some(2)),
-                "a reusable invoice requires transport endpoints"
+                "Invalid quota: a reusable invoice requires transport endpoints"
+            );
+            assert_eq!(
+                receive(&mut wallet, witness, vec![e(3000), e(3001)], None),
+                "Invalid transport endpoints: library supports at max 1 transport endpoints"
+            );
+            // a raised limit shows in the error and lets duplicates reach their check
+            MOCK_MAX_TRANSPORT_ENDPOINTS.set(Some(3));
+            let too_many = receive(&mut wallet, witness, (3000..=3003).map(e).collect(), None);
+            let duplicate = receive(&mut wallet, witness, vec![e(3000), e(3000)], None);
+            MOCK_MAX_TRANSPORT_ENDPOINTS.set(None);
+            assert_eq!(
+                too_many,
+                "Invalid transport endpoints: library supports at max 3 transport endpoints"
+            );
+            assert_eq!(
+                duplicate,
+                "Invalid transport endpoints: no duplicate transport endpoints allowed"
             );
         }
         assert_eq!(
             receive(&mut wallet, false, endpoints.clone(), Some(max + 1)),
-            format!("a blind invoice can receive at most {max} transfers")
+            format!("Invalid quota: a blind invoice can receive at most {max} transfers")
         );
         MOCK_MAX_UTXO_ASSET_ALLOCATIONS.set(Some(2));
         let details = receive(&mut wallet, false, endpoints, Some(3));
         MOCK_MAX_UTXO_ASSET_ALLOCATIONS.set(None);
-        assert_eq!(details, "a blind invoice can receive at most 2 transfers");
+        assert_eq!(
+            details,
+            "Invalid quota: a blind invoice can receive at most 2 transfers"
+        );
         assert!(wallet.database.iter_batch_transfers().unwrap().is_empty());
     }
 
@@ -6570,6 +6603,8 @@ mod receive_expiration_tests {
         let (server, mocks) = proxy_with_quota(3, 100);
         let (long_server, long_mocks) = proxy_with_quota(3, 300);
         let exp = now().unix_timestamp() + 100_000;
+        // two proxies need a raised limit
+        MOCK_MAX_TRANSPORT_ENDPOINTS.set(Some(2));
         let data = crate::block_on(wallet.create_receive_data(
             Some(online.clone()),
             None,
@@ -6584,8 +6619,9 @@ mod receive_expiration_tests {
             None,
             3,
             None,
-        ))
-        .unwrap();
+        ));
+        MOCK_MAX_TRANSPORT_ENDPOINTS.set(None);
+        let data = data.unwrap();
         long_mocks[1].assert();
         // The longest proxy retention grace sets the deadline.
         let deadline = exp + 300 + i64::from(PROXY_CLOCK_SKEW_MARGIN_SECS);
