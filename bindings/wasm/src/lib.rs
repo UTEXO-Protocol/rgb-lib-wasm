@@ -1387,6 +1387,8 @@ impl WasmWallet {
     ///
     /// `consignment` is the consignment bytes the sender handed over. `media` holds the bytes of
     /// the media an unknown asset needs; each one matches an attachment by its SHA-256 digest.
+    /// An attachment the wallet already has needs no bytes. A missing attachment fails the
+    /// receive.
     #[wasm_bindgen(
         js_name = "provideOutOfBandConsignment",
         unchecked_return_type = "RefreshResult"
