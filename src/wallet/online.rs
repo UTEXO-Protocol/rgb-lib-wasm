@@ -7582,6 +7582,13 @@ impl Wallet {
     /// [`TransferStatus::WaitingCounterparty`] batch transfer, identified by its `recipient_id`,
     /// after the ACK has been received out-of-band.
     ///
+    /// Incoming transfers and historical sends with the same recipient ID are ignored. If several
+    /// pending outgoing out-of-band sends match, returns [`Error::CannotProvideOutOfBandAck`]
+    /// without recording an ACK, since the recipient ID alone cannot identify the intended send.
+    /// This happens e.g. when a batch still waiting for other recipients' ACKs and a later send
+    /// both go to this recipient. Fail one of the sends with
+    /// [`fail_transfers`](Wallet::fail_transfers), or wait for it to complete, then call this again.
+    ///
     /// This is the out-of-band counterpart of the proxy ACK flow driven by
     /// [`refresh`](Wallet::refresh). The batch is broadcast only once every recipient has ACKed
     /// through this call. A batch waiting for ACKs cannot (temporarily, see
@@ -7620,40 +7627,58 @@ impl Wallet {
         recipient_id: String,
     ) -> Result<Option<OperationResult>, Error> {
         let db_data = self.database.get_db_data(false)?;
-        let transfer = db_data
+        let mut found = false;
+        let mut outgoing = false;
+        let mut pending = false;
+        let mut candidate = None;
+        // Several transfers can share a recipient ID. Only one pending send can take the ACK.
+        for transfer in db_data
             .transfers
             .iter()
-            .find(|t| t.recipient_id.as_deref() == Some(recipient_id.as_str()))
-            .cloned()
-            .ok_or(Error::CannotProvideOutOfBandAck {
-                details: s!("no transfer found for the provided recipient ID"),
-            })?;
-        let (_, batch_transfer) =
-            transfer.related_transfers(&db_data.asset_transfers, &db_data.batch_transfers)?;
-        if transfer.incoming {
-            return Err(Error::CannotProvideOutOfBandAck {
-                details: s!("only outgoing transfers can be ACKed"),
-            });
-        }
-        if batch_transfer.status != TransferStatus::WaitingCounterparty {
-            return Err(Error::CannotProvideOutOfBandAck {
-                details: s!("only WaitingCounterparty transfers can be ACKed"),
-            });
-        }
-        // A sender proxy row alone does not make the recipient automated.
-        let tte_data = self
-            .database
-            .get_transfer_transport_endpoints_data(transfer.idx)?;
-        if tte_data
-            .iter()
-            .any(|(tte, _)| tte.kind == TransportEndpointKind::RecipientProxy)
+            .filter(|t| t.recipient_id.as_deref() == Some(recipient_id.as_str()))
         {
-            return Err(Error::CannotProvideOutOfBandAck {
-                details: s!(
-                    "recipient uses an automated transport; use refresh() to complete it instead"
-                ),
-            });
+            found = true;
+            let (_, batch_transfer) =
+                transfer.related_transfers(&db_data.asset_transfers, &db_data.batch_transfers)?;
+            if transfer.incoming {
+                continue;
+            }
+            outgoing = true;
+            if batch_transfer.status != TransferStatus::WaitingCounterparty {
+                continue;
+            }
+            pending = true;
+            // A sender proxy row alone does not make the recipient automated.
+            let tte_data = self
+                .database
+                .get_transfer_transport_endpoints_data(transfer.idx)?;
+            if tte_data
+                .iter()
+                .any(|(tte, _)| tte.kind == TransportEndpointKind::RecipientProxy)
+            {
+                continue;
+            }
+            if candidate.is_some() {
+                return Err(Error::CannotProvideOutOfBandAck {
+                    details: s!("recipient ID matches several pending sends"),
+                });
+            }
+            candidate = Some((transfer.clone(), batch_transfer));
         }
+        let (transfer, batch_transfer) =
+            candidate.ok_or_else(|| Error::CannotProvideOutOfBandAck {
+                details: if !found {
+                    s!("no transfer found for the provided recipient ID")
+                } else if !outgoing {
+                    s!("only outgoing transfers can be ACKed")
+                } else if !pending {
+                    s!("only WaitingCounterparty transfers can be ACKed")
+                } else {
+                    s!(
+                        "recipient uses an automated transport; use refresh() to complete it instead"
+                    )
+                },
+            })?;
         // Read the entropy now: the broadcast drops the batch info.
         let txid = batch_transfer
             .txid
@@ -13635,6 +13660,54 @@ pub(crate) mod send_end_tests {
             .transfers
             .pop()
             .unwrap()
+    }
+
+    #[test]
+    fn out_of_band_ack_skips_a_proxy_send() {
+        let (mut wallet, _) = setup();
+        seed_batch(&wallet, "failed", TransferStatus::Failed, false, None);
+        let proxy = seed_batch(
+            &wallet,
+            "proxy",
+            TransferStatus::WaitingCounterparty,
+            false,
+            None,
+        );
+        let endpoint = LocalTransportEndpoint {
+            transport_type: TransportType::JsonRpc,
+            endpoint: ENDPOINT.to_string(),
+            used: false,
+            usable: true,
+        };
+        let idx = batch_transfer_row(&wallet, proxy).idx;
+        wallet
+            .save_transfer_transport_endpoint(idx, &endpoint)
+            .unwrap();
+        // A failed send does not hide the pending proxy send.
+        assert_eq!(
+            block_on(wallet._provide_out_of_band_ack(s!("recipient"))).map(|_| ()),
+            Err(Error::CannotProvideOutOfBandAck {
+                details: s!(
+                    "recipient uses an automated transport; use refresh() to complete it instead"
+                )
+            })
+        );
+        let oob = seed_batch(
+            &wallet,
+            "oob",
+            TransferStatus::WaitingCounterparty,
+            false,
+            None,
+        );
+        // A sender proxy row alone keeps the send eligible.
+        let oob_idx = batch_transfer_row(&wallet, oob).idx;
+        wallet
+            .save_sender_transport_endpoint(oob_idx, ENDPOINT)
+            .unwrap();
+        assert_eq!(
+            block_on(wallet._provide_out_of_band_ack(s!("recipient"))).map(|_| ()),
+            Err(Error::MissingTransferArtifacts { txid: s!("oob") })
+        );
     }
 
     fn ttes_used(wallet: &Wallet, batch_idx: i32) -> Vec<bool> {
