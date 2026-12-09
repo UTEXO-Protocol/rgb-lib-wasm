@@ -332,6 +332,7 @@ async fn import_contract_reject_list() {
             bitcoin_network: BitcoinNetwork::Regtest,
             offchain_txid: None,
             expected_asset_id: None,
+            inspect: None,
         };
         let bytes = &bytes;
         async move {
@@ -365,6 +366,7 @@ async fn import_contract_reject_list() {
         bitcoin_network: BitcoinNetwork::Regtest,
         offchain_txid: Some(txid),
         expected_asset_id: None,
+        inspect: None,
     };
     assert_eq!(
         validate_consignment_with_resolver(

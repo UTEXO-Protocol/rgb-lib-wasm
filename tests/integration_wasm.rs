@@ -788,6 +788,7 @@ async fn test_full_wallet_flow() {
             bitcoin_network: BitcoinNetwork::Regtest,
             offchain_txid: Some(send_result.txid.clone()),
             expected_asset_id: None,
+            inspect: None,
         },
     )
     .await

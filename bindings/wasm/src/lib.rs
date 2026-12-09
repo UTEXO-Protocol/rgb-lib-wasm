@@ -145,6 +145,18 @@ fn set_close_method(obj: &JsValue, close_method: &impl std::fmt::Debug) -> Resul
     Ok(())
 }
 
+/// Set `closeMethod` on each witness of the JS inspection `inspection`.
+fn set_close_methods(
+    inspection: &JsValue,
+    witnesses: &[rgb_lib_wasm::no_wallet::RgbInspection],
+) -> Result<(), JsValue> {
+    let js_witnesses = js_sys::Array::from(&js_sys::Reflect::get(inspection, &"witnesses".into())?);
+    for (i, witness) in witnesses.iter().enumerate() {
+        set_close_method(&js_witnesses.get(i as u32), &witness.close_method)?;
+    }
+    Ok(())
+}
+
 /// Convert a refresh result to a `Map` from the batch transfer index to
 /// `{ updatedStatus, failure }`.
 fn refresh_result_to_js(result: RefreshResult) -> Result<JsValue, JsValue> {
@@ -2187,6 +2199,7 @@ pub async fn fill_spv_proofs(
 
 /// Validate a consignment without a wallet, as rgb-lib does.
 /// `evmRpcUrls` maps an EVM chain ID to its RPC URL.
+/// `options.inspect` takes a bundle filter, as `inspectConsignment` does; the result then has the inspection.
 #[wasm_bindgen(
     js_name = "validateConsignment",
     unchecked_return_type = "ConsignmentValidation"
@@ -2225,7 +2238,14 @@ pub async fn validate_consignment(
         ),
     )
     .await?;
-    to_js(&validation)
+    let js = to_js(&validation)?;
+    if let Some(inspection) = &validation.inspection {
+        set_close_methods(
+            &js_sys::Reflect::get(&js, &"inspection".into())?,
+            &inspection.witnesses,
+        )?;
+    }
+    Ok(js)
 }
 
 /// Inspect an RGB consignment (raw bytes) without a wallet.
@@ -2244,10 +2264,7 @@ pub fn inspect_consignment(
     let inspection = rgb_lib_wasm::no_wallet::inspect_consignment(consignment_bytes, bundle_filter)
         .map_err(js_err)?;
     let js = to_js(&inspection)?;
-    let witnesses = js_sys::Array::from(&js_sys::Reflect::get(&js, &"witnesses".into())?);
-    for (i, witness) in inspection.witnesses.iter().enumerate() {
-        set_close_method(&witnesses.get(i as u32), &witness.close_method)?;
-    }
+    set_close_methods(&js, &inspection.witnesses)?;
     Ok(js)
 }
 

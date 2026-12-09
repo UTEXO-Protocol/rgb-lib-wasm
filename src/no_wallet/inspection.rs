@@ -31,7 +31,7 @@ impl TryFrom<RgbOpout> for Opout {
 }
 
 /// Information about an RGB input being spent.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct RgbInputInfo {
     /// The operation output the input spends, which the bundle of the spending transition commits
@@ -47,7 +47,7 @@ pub struct RgbInputInfo {
 }
 
 /// Information about an RGB output destination.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct RgbOutputInfo {
     /// The output TXID (if the seal is revealed)
@@ -99,7 +99,7 @@ pub enum TransitionMetadata {
 }
 
 /// Information about an RGB transition.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct RgbTransitionInfo {
     /// The transition type
@@ -117,7 +117,7 @@ pub struct RgbTransitionInfo {
 }
 
 /// Information about an RGB operation.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct RgbOperationInfo {
     /// ID of the asset being operated on
@@ -140,7 +140,7 @@ impl RgbOperationInfo {
 }
 
 /// Result of inspecting the RGB operations committed by a witness transaction.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct RgbInspection {
     /// ID of the witness transaction
@@ -245,7 +245,7 @@ impl From<RejectListLocation> for RgbRejectListInfo {
 }
 
 /// Information about the genesis of an RGB asset.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct RgbGenesisInfo {
     /// Chain and network the asset is issued on, as in RGB invoices (e.g. `bc` for Bitcoin mainnet,
@@ -288,7 +288,7 @@ pub struct RgbGenesisInfo {
 }
 
 /// Result of inspecting an RGB consignment.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct ConsignmentInspection {
     /// ID of the consignment
@@ -320,6 +320,60 @@ pub enum BundleFilter {
     Witness(String),
 }
 
+/// The bundles of a consignment that a [`BundleFilter`] selects.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum BundleSelection {
+    /// All the consignment bundles
+    All,
+    /// The bundles that hold a terminal operation of the consignment
+    Terminals,
+    /// The bundle that the witness transaction with the given ID commits
+    Witness(Txid),
+}
+
+impl TryFrom<&BundleFilter> for BundleSelection {
+    type Error = Error;
+
+    fn try_from(bundle_filter: &BundleFilter) -> Result<Self, Self::Error> {
+        Ok(match bundle_filter {
+            BundleFilter::All => Self::All,
+            BundleFilter::Terminals => Self::Terminals,
+            BundleFilter::Witness(txid) => {
+                Self::Witness(Txid::from_str(txid).map_err(|_| Error::InvalidTxid)?)
+            }
+        })
+    }
+}
+
+impl BundleSelection {
+    /// Return whether the selection has the bundle of the given witness, which holds a
+    /// terminal operation or not.
+    fn selects(&self, witness_id: Txid, has_terminals: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Terminals => has_terminals,
+            Self::Witness(selected_id) => *selected_id == witness_id,
+        }
+    }
+
+    /// Refuse a selection of one witness that the consignment does not have.
+    pub(crate) fn check_witness<const TRANSFER: bool>(
+        &self,
+        consignment: &Consignment<TRANSFER>,
+    ) -> Result<(), Error> {
+        if let Self::Witness(witness_id) = self
+            && !consignment
+                .bundled_witnesses()
+                .any(|bw| bw.witness_id() == *witness_id)
+        {
+            return Err(Error::RgbInspection {
+                details: format!("witness {witness_id} not found in the consignment"),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Inspect an RGB consignment (transfer or contract) given as bytes.
 ///
 /// Shows the asset and the transitions committed by the witness transactions of the bundles the
@@ -327,46 +381,30 @@ pub enum BundleFilter {
 ///
 /// The witness transactions must commit to the inspected transitions. This does not validate the
 /// consignment, and it does not mean the witness transactions are broadcast.
+/// Validation can also return this inspection for the consignment it validates, see [`ValidationOptions::inspect`].
 pub fn inspect_consignment(
     consignment_bytes: &[u8],
     bundle_filter: BundleFilter,
 ) -> Result<ConsignmentInspection, Error> {
-    let witness_id = match &bundle_filter {
-        BundleFilter::Witness(txid) => Some(Txid::from_str(txid).map_err(|_| Error::InvalidTxid)?),
-        BundleFilter::All | BundleFilter::Terminals => None,
-    };
-    let selected = |txid: Txid, has_terminals: bool| match bundle_filter {
-        BundleFilter::All => true,
-        BundleFilter::Terminals => has_terminals,
-        BundleFilter::Witness(_) => Some(txid) == witness_id,
-    };
+    let selection = BundleSelection::try_from(&bundle_filter)?;
 
-    let inspection = match UniversalFile::load(consignment_bytes) {
-        Ok(UniversalFile::Transfer(consignment)) => consignment_inspection(&consignment, selected),
-        Ok(UniversalFile::Contract(consignment)) => consignment_inspection(&consignment, selected),
+    match UniversalFile::load(consignment_bytes) {
+        Ok(UniversalFile::Transfer(consignment)) => consignment_inspection(&consignment, selection),
+        Ok(UniversalFile::Contract(consignment)) => consignment_inspection(&consignment, selection),
         Ok(UniversalFile::SchemaDefinition(_)) => Err(Error::InvalidConsignment),
         // validated consignments have their own file type, but they're checked as any other: the
         // file doesn't prove it has been validated
         Err(LoadError::InvalidMagic) => {
             if let Some(consignment) = valid_consignment::<true>(consignment_bytes) {
-                consignment_inspection(&consignment, selected)
+                consignment_inspection(&consignment, selection)
             } else if let Some(consignment) = valid_consignment::<false>(consignment_bytes) {
-                consignment_inspection(&consignment, selected)
+                consignment_inspection(&consignment, selection)
             } else {
                 Err(Error::InvalidConsignment)
             }
         }
         Err(_) => Err(Error::InvalidConsignment),
-    }?;
-
-    if let Some(witness_id) = witness_id
-        && inspection.witnesses.is_empty()
-    {
-        return Err(Error::RgbInspection {
-            details: format!("witness {witness_id} not found in the consignment"),
-        });
     }
-    Ok(inspection)
 }
 
 /// Read a validated consignment file (`ValidConsignment::load_file` of rgb-ops) from bytes.
@@ -388,13 +426,14 @@ pub(crate) fn valid_consignment<const TRANSFER: bool>(
     Some(consignment)
 }
 
-/// Build the inspection details of a consignment, inspecting the bundles selected by the given
-/// function (called with their witness TXID and whether they hold a terminal operation) and
-/// checking the witness transactions commit to the inspected transitions.
-fn consignment_inspection<const TRANSFER: bool>(
+/// Build the inspection of a consignment for the bundles of the given selection. Refuse a
+/// selection of a witness that the consignment does not have, and check that the witness
+/// transactions commit to the inspected transitions.
+pub(crate) fn consignment_inspection<const TRANSFER: bool>(
     consignment: &Consignment<TRANSFER>,
-    selected: impl Fn(Txid, bool) -> bool,
+    selection: BundleSelection,
 ) -> Result<ConsignmentInspection, Error> {
+    selection.check_witness(consignment)?;
     let contract_id = consignment.contract_id();
     let asset_schema = AssetSchema::from_schema_id(consignment.schema_id())?;
     let genesis = genesis_info(contract_id, asset_schema, &consignment.genesis)?;
@@ -448,7 +487,7 @@ fn consignment_inspection<const TRANSFER: bool>(
             .known_transitions
             .iter()
             .any(|kt| terminal_ops.contains(&kt.opid));
-        if !selected(txid, has_terminals) {
+        if !selection.selects(txid, has_terminals) {
             continue;
         }
         let tx = &witness_bundle.tx;
@@ -1675,8 +1714,23 @@ pub(crate) mod tests {
         let result = inspect_consignment(&bytes, BundleFilter::Terminals);
         assert_inspection_error(result, "unknown input");
 
-        let result = inspect_consignment(SEND, BundleFilter::Witness("00".repeat(32)));
-        assert_inspection_error(result, "not found");
+        // an absent witness is refused before the genesis is read
+        let mut consignment = RgbTransfer::load(SEND).unwrap();
+        assert!(
+            consignment
+                .genesis
+                .globals
+                .remove(&GS_TERMS)
+                .unwrap()
+                .is_some()
+        );
+        let mut no_terms = vec![];
+        consignment.save(&mut no_terms).unwrap();
+        assert_inspection_error(inspect_consignment(&no_terms, BundleFilter::All), "missing");
+        for bytes in [SEND, &no_terms] {
+            let result = inspect_consignment(bytes, BundleFilter::Witness("00".repeat(32)));
+            assert_inspection_error(result, "not found");
+        }
 
         // a bundle not committed by its witness
         let bytes = forged(&t2, |witness_bundle| {

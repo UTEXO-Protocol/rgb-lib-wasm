@@ -499,8 +499,9 @@ await checkProxyUrl('http://localhost:3000/json-rpc');
 const protocol = await checkIndexerUrl('http://localhost:8094/regtest/api', 'Regtest');
 
 // Validate a consignment without a wallet. The offchainTxid witness comes from the consignment.
-// The result has consignmentId, isTransfer, assetId, assetSchema, safeHeight, witnesses and warnings.
-const validation = await validateConsignment(consignmentBytes, { Esplora: { url: 'http://localhost:8094/regtest/api' } }, new Map([[31337n, 'http://localhost:8545']]), 1, { bitcoinNetwork: 'Regtest', offchainTxid: txid });
+// The result has consignmentId, isTransfer, assetId, assetSchema, safeHeight, witnesses, warnings and inspection.
+// inspect takes the filter of inspectConsignment; without it, inspection is null.
+const validation = await validateConsignment(consignmentBytes, { Esplora: { url: 'http://localhost:8094/regtest/api' } }, new Map([[31337n, 'http://localhost:8545']]), 1, { bitcoinNetwork: 'Regtest', offchainTxid: txid, inspect: 'Terminals' });
 
 // Inspect an RGB consignment without a wallet
 // the filter is 'All', 'Terminals' or { Witness: txid }
@@ -540,7 +541,7 @@ To protect a wallet:
 | `restoreBackup(bytes, password, dataDir)` | Restore an encrypted backup into `dataDir` (async); open it with `Wallet.load` |
 | `checkProxyUrl(url, signal?)` | Validate an RGB proxy server URL |
 | `checkIndexerUrl(url, network, signal?)` | Validate an indexer URL for the network and return its protocol ('Esplora') |
-| `validateConsignment(bytes, indexerConfig, evmRpcUrls, minConfirmations, options, signal?)` | Validate a consignment without a wallet, as rgb-lib does. It checks each witness except `offchainTxid` against the chain. It checks mint claims through the EVM RPC, and checks the reject list. It returns `ConsignmentValidation` |
+| `validateConsignment(bytes, indexerConfig, evmRpcUrls, minConfirmations, options, signal?)` | Validate a consignment without a wallet, as rgb-lib does. It checks each witness except `offchainTxid` against the chain. It checks mint claims through the EVM RPC, and checks the reject list. It returns `ConsignmentValidation`. With `options.inspect` (a bundle filter, as in `inspectConsignment`), it also inspects the valid consignment and returns the result in `inspection`. |
 | `inspectConsignment(bytes, bundleFilter)` | Inspect an RGB consignment without a wallet |
 | `inspectFascia(psbt, fascia, entropy?, maxFasciaSize, maxBundles, network)` | Check that a PSBT commits to the fascia of its RGB operation and inspect the operation, without a wallet. Refuses a fascia larger than `maxFasciaSize` bytes (`bigint \| number`) or with more than `maxBundles` bundles |
 | `fillSpvProofs(bytes, indexerConfig, signal?)` | Fill in the SPV proofs a transfer consignment misses, from an esplora indexer. `indexerConfig` is `{ Esplora: { url } }`. Returns `{ withoutProof, rewritten, consignment }` |

@@ -676,6 +676,7 @@ async fn bfa_mint_settles_and_is_spendable() {
         bitcoin_network: BitcoinNetwork::Regtest,
         offchain_txid: Some(txid.clone()),
         expected_asset_id: None,
+        inspect: None,
     };
     for lock in [false, true] {
         if lock {
@@ -1105,6 +1106,7 @@ async fn bfa_mint_history_refused_by_reject_list() {
             bitcoin_network: BitcoinNetwork::Regtest,
             offchain_txid: None,
             expected_asset_id: None,
+            inspect: None,
         },
     )
     .await;

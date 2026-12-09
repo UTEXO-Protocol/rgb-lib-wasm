@@ -1980,6 +1980,7 @@ async fn validate_consignment_reads_arguments() {
     )
     .unwrap();
     let valid = validate(map(), options(None, None)).await;
+    let inspected = validate(map(), js(r#"{"bitcoinNetwork":"Regtest","inspect":"All"}"#)).await;
     js_sys::eval("globalThis.fetch = globalThis.__origFetch;").unwrap();
     let valid = valid.unwrap();
     assert_eq!(prop(&valid, "isTransfer"), JsValue::TRUE);
@@ -1989,6 +1990,18 @@ async fn validate_consignment_reads_arguments() {
     assert_eq!(witnesses.length(), 2);
     let mined = prop(&prop(&witnesses.get(0), "status"), "mined");
     assert!(prop(&mined, "timestamp").is_bigint());
+    assert!(prop(&valid, "inspection").is_null());
+    let inspection = prop(&inspected.unwrap(), "inspection");
+    let witnesses: js_sys::Array = prop(&inspection, "witnesses").dyn_into().unwrap();
+    assert_eq!(witnesses.length(), 2);
+    for witness in witnesses.iter() {
+        assert_eq!(
+            prop(&witness, "closeMethod"),
+            JsValue::from_str("OpretFirst")
+        );
+    }
+    assert!(ts_decl("ValidationOptions").contains("inspect?: BundleFilter | null;"));
+    assert!(ts_decl("ConsignmentValidation").contains("inspection: ConsignmentInspection | null;"));
 }
 
 #[wasm_bindgen_test]

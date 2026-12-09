@@ -846,9 +846,9 @@ fn field_sets() {
         recipient_id, asset_schema, asset_id, assignment, assignment_name, network,
         expiration_timestamp, transport_endpoints, public_key, encryption, unknown_query_params
     } }
-    fields! { no_wallet::ValidationOptions { bitcoin_network, offchain_txid, expected_asset_id } }
+    fields! { no_wallet::ValidationOptions { bitcoin_network, offchain_txid, expected_asset_id, inspect } }
     fields! { no_wallet::ConsignmentValidation {
-        consignment_id, is_transfer, asset_id, asset_schema, safe_height, witnesses, warnings
+        consignment_id, is_transfer, asset_id, asset_schema, safe_height, witnesses, warnings, inspection
     } }
     fields! { no_wallet::ValidatedWitness { txid, status, from_consignment } }
     fields! { no_wallet::EvmRejectListEntry { opout, reject } }
