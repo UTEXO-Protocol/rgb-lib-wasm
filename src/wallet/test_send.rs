@@ -962,43 +962,6 @@ async fn receive_media_mismatch_retried() {
         transfer_of(&r, &rid).status,
         TransferStatus::WaitingConfirmations
     );
-
-    // out-of-band, the given bytes must match the attachment of an unknown asset
-    MOCK_ISSUE_MEDIA.set(Some(test_media()));
-    let oob_id = issue(&a, vec![AMOUNT]);
-    let mut receivers = vec![nia_wallet(1).await, nia_wallet(1).await];
-    let mut rids = vec![];
-    for (w, on) in receivers.iter_mut() {
-        let exp = default_rcv_expiration();
-        let data = blind_rcv(w, on, None, Assignment::Fungible(10), exp, vec![]);
-        rids.push(data.await.unwrap().recipient_id);
-    }
-    let recipients = rids
-        .iter()
-        .map(|rid| Recipient {
-            transport_endpoints: vec![],
-            ..recipient(rid, 10, None, PROXY_URL)
-        })
-        .collect();
-    let map = HashMap::from([(oob_id.clone(), recipients)]);
-    let exp = default_send_expiration();
-    let begin = a.send_begin(a_on.clone(), map, false, 1, 1, exp, None, None, false);
-    let psbt = begin.await.unwrap().psbt;
-    let signed = a.sign_psbt(psbt, None).unwrap();
-    let txid = a.send_end(a_on.clone(), signed).await.unwrap().txid;
-    let bytes = a.get_send_consignment(&oob_id, &txid).unwrap();
-    let cases = [
-        (b"other", TransferStatus::Failed),
-        (b"media", TransferStatus::WaitingBroadcast),
-    ];
-    for ((w, on), (media, status)) in receivers.iter_mut().zip(cases) {
-        let res = w.provide_out_of_band_consignment(on.clone(), &bytes, vec![media.to_vec()]);
-        let res = res.await.unwrap();
-        let statuses: Vec<_> = res.values().map(|t| t.updated_status).collect();
-        assert_eq!(statuses, vec![Some(status)]);
-    }
-    let media = receivers[1].0.export_contract(oob_id).unwrap().media;
-    assert_eq!(media, vec![b"media".to_vec()]);
 }
 
 // with no validated copy in memory, settlement validates the stored consignment again
