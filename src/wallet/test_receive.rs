@@ -543,6 +543,23 @@ async fn donation_receive_broadcasts_signed_tx() {
         transfer_of(&wallet_b, &rid).status,
         TransferStatus::WaitingConfirmations
     );
+    // the receive counts its received amount only, not the requested one
+    let expected = Balance {
+        settled: 0,
+        future: 66,
+        spendable: 0,
+    };
+    assert_eq!(
+        wallet_b.get_asset_balance(asset_id.clone()).unwrap(),
+        expected
+    );
+    let nia = wallet_b
+        .list_assets(vec![AssetSchema::Nia])
+        .unwrap()
+        .nia
+        .unwrap();
+    assert_eq!(nia.len(), 1);
+    assert_eq!(nia[0].balance, expected);
     settle(&mut wallet_b, &online_b, std::slice::from_ref(&rid)).await;
     assert_eq!(
         wallet_b
