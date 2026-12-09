@@ -5578,6 +5578,29 @@ pub(crate) mod test_wallet {
         }
     }
 
+    /// Sign the inputs of `psbt` that spend wallet outputs known to BDK.
+    #[cfg(all(feature = "esplora", not(target_arch = "wasm32")))]
+    pub(crate) fn sign_own_inputs(wallet: &Wallet, psbt: &mut Psbt) {
+        for (input, txin) in psbt.inputs.iter_mut().zip(&psbt.unsigned_tx.input) {
+            if let Some(txout) = wallet.bdk_wallet.tx_graph().get_txout(txin.previous_output) {
+                input.witness_utxo = Some(txout.clone());
+            }
+        }
+        let sign_options = SignOptions {
+            trust_witness_utxo: true,
+            ..Default::default()
+        };
+        wallet._sign_psbt(psbt, Some(sign_options)).unwrap();
+    }
+
+    /// Return `tx` with the inputs that spend wallet outputs signed.
+    #[cfg(all(feature = "esplora", not(target_arch = "wasm32")))]
+    pub(crate) fn sign_tx(wallet: &Wallet, tx: BdkTransaction) -> BdkTransaction {
+        let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
+        sign_own_inputs(wallet, &mut psbt);
+        psbt.extract_tx_unchecked_fee_rate()
+    }
+
     /// Helper: build a minimal Wallet for native tests.
     ///
     /// Bypasses `Wallet::new` (which requires RGB schema import / js-sys)
