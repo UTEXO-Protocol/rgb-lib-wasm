@@ -861,7 +861,15 @@ pub enum Error {
         details: String,
     },
 
-    /// The proxy's registered signed TX for this operation was previously cleared
+    /// An earlier attempt to end the send could not post a consignment and revoked the signed TX
+    /// on the sender proxy. The send cannot complete: a new send is needed.
+    #[error("Send cancelled")]
+    SendCancelled,
+
+    /// The proxy's registered signed TX for this operation was previously cleared.
+    ///
+    /// The wallet does not return it: ending a send whose signed TX was cleared returns
+    /// [`Error::SendCancelled`].
     #[error("Signed TX was cleared")]
     SignedTxCleared,
 
@@ -1398,11 +1406,12 @@ mod tests {
     }
 
     #[test]
-    fn resolver_error_codes_in_ts() {
+    fn error_codes_in_ts() {
         const TYPES_TS: &str = include_str!("../bindings/wasm/src/types.d.ts");
         for (e, code) in [
             (Error::NoClaimResolver, "NoClaimResolver"),
             (Error::NoRejectListResolver, "NoRejectListResolver"),
+            (Error::SendCancelled, "SendCancelled"),
         ] {
             assert_eq!(serde_json::to_value(&e).unwrap().as_str(), Some(code));
             assert!(

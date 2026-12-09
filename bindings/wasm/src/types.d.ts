@@ -112,6 +112,7 @@ export type RgbLibErrorVariant =
         | "ProxyTxAlreadyReleased"
         | "RecipientIDAlreadyUsed"
         | "RecipientIDDuplicated"
+        | "SendCancelled"
         | "SignedTxCleared"
         | "TooHighInflationAmounts"
         | "TooHighIssuanceAmounts"
