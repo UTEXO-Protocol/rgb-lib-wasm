@@ -2273,6 +2273,8 @@ pub fn inspect_consignment(
 ///
 /// `maxFasciaSize` (a BigInt or a safe-integer Number) limits the fascia size in bytes.
 /// `maxBundles` (number) limits the bundle count.
+/// `assetSchemas` maps asset IDs to schemas, or is `null`. Only the structure of the transitions
+/// of the assets in the map is checked; each operation reports its `checkedSchema`.
 #[wasm_bindgen(js_name = "inspectFascia", unchecked_return_type = "RgbInspection")]
 pub fn inspect_fascia(
     psbt: &str,
@@ -2283,10 +2285,17 @@ pub fn inspect_fascia(
     #[wasm_bindgen(js_name = "maxBundles", unchecked_param_type = "number")] max_bundles: JsValue,
     #[wasm_bindgen(js_name = "bitcoinNetwork", unchecked_param_type = "BitcoinNetwork")]
     network: &str,
+    #[wasm_bindgen(
+        js_name = "assetSchemas",
+        unchecked_param_type = "Record<string, AssetSchema> | null"
+    )]
+    asset_schemas: JsValue,
 ) -> Result<JsValue, JsValue> {
     let max_bundles: u32 = from_js(max_bundles, "maxBundles")?;
     let entropy: Option<u64> = from_js(entropy, "entropy")?;
     let max_fascia_size: u64 = from_js(max_fascia_size, "max fascia size")?;
+    let asset_schemas: Option<HashMap<String, rgb_lib_wasm::AssetSchema>> =
+        from_js(asset_schemas, "asset schemas")?;
     let bitcoin_network = js_to_network(network)?;
     let inspection = rgb_lib_wasm::no_wallet::inspect_fascia(
         psbt.to_string(),
@@ -2295,6 +2304,7 @@ pub fn inspect_fascia(
         max_fascia_size,
         max_bundles,
         bitcoin_network,
+        asset_schemas,
     )
     .map_err(js_err)?;
     let js = to_js(&inspection)?;

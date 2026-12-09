@@ -55,6 +55,7 @@
           "asset_id": "rgb:gl3u_jnj-m7KujbW-tU59uBA-~s4jdzd-ScrrneH-mS~owiw",
           "committed_transition_count": 1,
           "committed_input_count": 1,
+          "checked_schema": null,
           "transitions": [
             {
               "type": "Inflate",
@@ -122,6 +123,7 @@
           "asset_id": "rgb:gl3u_jnj-m7KujbW-tU59uBA-~s4jdzd-ScrrneH-mS~owiw",
           "committed_transition_count": 1,
           "committed_input_count": 2,
+          "checked_schema": null,
           "transitions": [
             {
               "type": "Transfer",

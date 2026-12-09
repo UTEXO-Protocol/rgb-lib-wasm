@@ -7,6 +7,7 @@
       "asset_id": "rgb:ZXsMuQVB-gxcdN6t-enipkTA-OfL8Dw~-gBG8NN~-7MOqJDk",
       "committed_transition_count": 2,
       "committed_input_count": 2,
+      "checked_schema": null,
       "transitions": [
         {
           "type": "Transfer",

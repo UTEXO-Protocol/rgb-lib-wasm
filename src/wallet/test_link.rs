@@ -3,7 +3,7 @@ use wasm_bindgen_test::*;
 use super::test_bfa::utils::*;
 use super::test_bfa::*;
 use super::test_burn::*;
-use super::test_send::consignment;
+use super::test_send::{consignment, inspect_schema_rules};
 use crate::database::enums::RecipientTypeFull;
 use crate::no_wallet::recipient_id_from_script_buf;
 use crate::wallet::offline::MOCK_IFA_LINK_RIGHT;
@@ -383,6 +383,18 @@ async fn link_right_sent_beside_fungible() {
             TypeOfTransition::TransferLink as u8
         ]
     );
+    let types = inspect_schema_rules(
+        &a,
+        &begin.psbt,
+        &begin.details.fascia,
+        begin.details.entropy,
+        &asset_id,
+        AssetSchema::Ifa,
+    );
+    assert_eq!(
+        types,
+        vec![TypeOfTransition::Transfer, TypeOfTransition::TransferLink]
+    );
     let link = transitions
         .iter()
         .find(|t| t.r#type == TypeOfTransition::TransferLink)
@@ -582,6 +594,15 @@ async fn link_begin_end() {
         TransferStatus::Initiated
     );
     assert_eq!(metadata_links(&wallet, &asset_id), (None, None));
+    let types = inspect_schema_rules(
+        &wallet,
+        &begin.psbt,
+        &begin.details.fascia,
+        begin.details.entropy,
+        &asset_id,
+        AssetSchema::Ifa,
+    );
+    assert_eq!(types, vec![TypeOfTransition::Link]);
     let before = last_operation(&wallet);
     let signed = wallet.sign_psbt(begin.psbt, None).unwrap();
     let res = wallet.link_end(online.clone(), signed).await.unwrap();

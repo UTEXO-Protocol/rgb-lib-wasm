@@ -2950,6 +2950,13 @@ impl Wallet {
 
     /// Inspect a PSBT and fascia with wallet ownership and schema details.
     ///
+    /// The transitions are checked against the schema of their asset: their structure, and the
+    /// validation scripts of the schema on the allocations they spend, which the stock gives. Each
+    /// operation reports the schema it was checked against (`checked_schema`). The claims the
+    /// scripts push, like the lock of a BFA mint, are not confirmed.
+    ///
+    /// A fascia has to disclose every transition its bundles commit to.
+    ///
     /// A fascia longer than `max_fascia_size` bytes gives [`Error::FileTooLarge`], and a fascia
     /// with more than `max_bundles` bundles gives [`Error::RgbInspection`].
     pub fn inspect_fascia(
@@ -3009,8 +3016,10 @@ impl Wallet {
             entropy,
             max_bundles,
             |contract_id, bundle, witness_tx| {
-                // collect the RGB inputs allocated in stock to the spent outputs
+                // collect the RGB inputs allocated in stock to the spent outputs, with the state
+                // they carry, which the validation scripts read
                 let mut stock_inputs = HashMap::new();
+                let mut stock_states = HashMap::new();
                 if let Ok(ass_map) =
                     runtime.contract_assignments_for(contract_id, prev_outputs.iter().copied())
                 {
@@ -3019,11 +3028,46 @@ impl Wallet {
                         for (opout, state) in opout_state_map {
                             let assignment = Assignment::from_opout_and_state(opout, &state);
                             stock_inputs.insert(opout, (outpoint, assignment));
+                            let state = match state {
+                                AllocatedState::Void => RevealedState::Void,
+                                AllocatedState::Amount(value) => RevealedState::Fungible(value),
+                                AllocatedState::Data(data) => RevealedState::Structured(data),
+                            };
+                            stock_states.insert(opout, state);
                         }
                     }
                 }
 
-                // the bundle must spend all the stock inputs, else they are lost
+                let chain_net = runtime.genesis(contract_id)?.chain_net;
+                let asset_schema = AssetSchema::get_from_contract_id(contract_id, &runtime)?;
+                let is_ours = |seal: &BuilderSeal<GraphSeal>| {
+                    Some(match seal {
+                        BuilderSeal::Revealed(seal) => {
+                            is_revealed_seal_ours(seal.txid, seal.vout.into_u32())
+                        }
+                        BuilderSeal::Concealed(seal) => runtime
+                            .stock
+                            .as_store()
+                            .seal_of_secret(*seal)
+                            .unwrap_or(None)
+                            .is_some(),
+                    })
+                };
+                let mut operation = bundle_info(
+                    contract_id,
+                    Some(asset_schema),
+                    chain_net,
+                    bundle,
+                    witness_tx,
+                    true,
+                    true,
+                    |opout| stock_inputs.get(&opout).cloned(),
+                    is_ours,
+                    |_| None,
+                )?;
+
+                // the bundle must spend all the stock inputs, else they are lost. It runs after
+                // the bundle is inspected, so that an undisclosed transition is reported as such
                 let bundle_input_opouts: HashSet<_> = bundle
                     .known_transitions
                     .iter()
@@ -3042,32 +3086,21 @@ impl Wallet {
                     });
                 }
 
-                let chain_net = runtime.genesis(contract_id)?.chain_net;
-                let asset_schema = AssetSchema::get_from_contract_id(contract_id, &runtime)?;
-                let is_ours = |seal: &BuilderSeal<GraphSeal>| {
-                    Some(match seal {
-                        BuilderSeal::Revealed(seal) => {
-                            is_revealed_seal_ours(seal.txid, seal.vout.into_u32())
-                        }
-                        BuilderSeal::Concealed(seal) => runtime
-                            .stock
-                            .as_store()
-                            .seal_of_secret(*seal)
-                            .unwrap_or(None)
-                            .is_some(),
-                    })
-                };
-                bundle_info(
+                // the transitions must follow the schema of their asset, else the seals of the
+                // spent allocations would close over transitions no one accepts
+                let schema_rules = asset_schema.schema_rules();
+                let structures = check_bundle_structure(
                     contract_id,
-                    Some(asset_schema),
-                    chain_net,
+                    &schema_rules,
                     bundle,
-                    witness_tx,
-                    true,
-                    |opout| stock_inputs.get(&opout).cloned(),
-                    is_ours,
-                    |_| None,
-                )
+                    witness_tx.compute_txid(),
+                )?;
+                check_bundle_scripts(contract_id, &schema_rules, bundle, &structures, |opout| {
+                    stock_states.get(&opout).cloned()
+                })?;
+                operation.checked_schema = Some(asset_schema);
+
+                Ok(operation)
             },
         )?;
         info!(self.logger, "Fascia inspection completed");

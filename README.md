@@ -508,7 +508,7 @@ const validation = await validateConsignment(consignmentBytes, { Esplora: { url:
 const inspection = inspectConsignment(consignmentBytes, 'Terminals');
 
 // Inspect the PSBT and fascia of a *Begin result without a wallet (entropy is optional; max fascia size in bytes and max bundle count)
-const fasciaInspection = inspectFascia(begin.psbt, begin.details.fascia, begin.details.entropy, 1048576n, 10, 'Regtest');
+const fasciaInspection = inspectFascia(begin.psbt, begin.details.fascia, begin.details.entropy, 1048576n, 10, 'Regtest', null);
 
 // Fill in the SPV proofs a transfer consignment misses, from an esplora indexer
 // consignment is null when no proof was set
@@ -543,7 +543,7 @@ To protect a wallet:
 | `checkIndexerUrl(url, network, signal?)` | Validate an indexer URL for the network and return its protocol ('Esplora') |
 | `validateConsignment(bytes, indexerConfig, evmRpcUrls, minConfirmations, options, signal?)` | Validate a consignment without a wallet, as rgb-lib does. It checks each witness except `offchainTxid` against the chain. It checks mint claims through the EVM RPC, and checks the reject list. It returns `ConsignmentValidation`. With `options.inspect` (a bundle filter, as in `inspectConsignment`), it also inspects the valid consignment and returns the result in `inspection`. |
 | `inspectConsignment(bytes, bundleFilter)` | Inspect an RGB consignment without a wallet |
-| `inspectFascia(psbt, fascia, entropy?, maxFasciaSize, maxBundles, network)` | Check that a PSBT commits to the fascia of its RGB operation and inspect the operation, without a wallet. Refuses a fascia larger than `maxFasciaSize` bytes (`bigint \| number`) or with more than `maxBundles` bundles |
+| `inspectFascia(psbt, fascia, entropy?, maxFasciaSize, maxBundles, network, assetSchemas)` | Check that a PSBT commits to the fascia of its RGB operation and inspect the operation, without a wallet. Refuses a fascia larger than `maxFasciaSize` bytes (`bigint \| number`), with more than `maxBundles` bundles, or not disclosing every transition its bundles commit to. `assetSchemas` (`Record<string, AssetSchema> \| null`) holds the schemas of the assets to check: only the structure of their transitions is checked, and each operation reports its `checkedSchema` (`null` when unchecked) |
 | `fillSpvProofs(bytes, indexerConfig, signal?)` | Fill in the SPV proofs a transfer consignment misses, from an esplora indexer. `indexerConfig` is `{ Esplora: { url } }`. Returns `{ withoutProof, rewritten, consignment }` |
 
 Rust callers can use `no_wallet::validate_consignment_with_resolver`, with their own synchronous witness, claim and reject list resolvers. It takes the consignment bytes in place of a path, because a browser has no files. A resolver cannot block on network I/O in a browser, so it must already hold its data. JavaScript does not export it, as the rgb-lib bindings do not. UDA and CFA consignments give `UnknownRgbSchema`, because this library does not support these schemas.
@@ -629,7 +629,7 @@ Network and witness version arguments take the exact names: `'Mainnet'`, `'Testn
 | `signPsbt(psbt, signOptions?)` | no | Sign a PSBT. `signOptions` (`SignOptions`) takes `trustWitnessUtxo`, `assumeHeight`, `allowAllSighashes`, `tryFinalize`, `signWithTapInternalKey`, `allowGrinding`; an omitted field takes the BDK default |
 | `finalizePsbt(psbt)` | no | Finalize a signed PSBT |
 | `inspectPsbt(psbt)` | no | Inspect a PSBT: inputs, outputs, totals, fee, signature count and size, with the wallet's own ones marked. In JS, the amounts, totals, fee and size are BigInt |
-| `inspectFascia(psbt, fascia, entropy?, maxFasciaSize, maxBundles)` | no | Check that a PSBT commits to the fascia this wallet built and inspect the operation, with spent allocations and the wallet's outputs. `entropy` is a BigInt, a safe-integer Number or null. Refuses a fascia larger than `maxFasciaSize` bytes (`bigint \| number`) or with more than `maxBundles` bundles |
+| `inspectFascia(psbt, fascia, entropy?, maxFasciaSize, maxBundles)` | no | Check that a PSBT commits to the fascia this wallet built and inspect the operation, with spent allocations and the wallet's outputs. Checks the transitions against the schema rules of their assets. `entropy` is a BigInt, a safe-integer Number or null. Refuses a fascia larger than `maxFasciaSize` bytes (`bigint \| number`) or with more than `maxBundles` bundles |
 | `backup(password)` | no | Create encrypted backup (returns bytes) |
 | `backupInfo()` | no | Check if backup is needed |
 | `configureVssBackup(url, storeId, key)` | no | Configure VSS cloud backup. `key` is a `Uint8Array(32)` |

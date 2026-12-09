@@ -309,12 +309,24 @@ fn method_signatures() {
         fn(&'a [u8], &'a str, &'a str) -> Result<(), Error>
     );
     sig!(
+        RgbInspection::has_unchecked_operations,
+        fn(&RgbInspection) -> bool
+    );
+    sig!(
         inspect_consignment,
         fn(&[u8], BundleFilter) -> Result<ConsignmentInspection, Error>
     );
     sig!(
         inspect_fascia,
-        fn(String, &[u8], Option<u64>, u64, u32, BitcoinNetwork) -> Result<RgbInspection, Error>
+        fn(
+            String,
+            &[u8],
+            Option<u64>,
+            u64,
+            u32,
+            BitcoinNetwork,
+            Option<HashMap<String, AssetSchema>>,
+        ) -> Result<RgbInspection, Error>
     );
     sig!(
         validate_consignment_with_resolver,
@@ -828,7 +840,7 @@ fn field_sets() {
     } }
     fields! { no_wallet::RgbTransitionInfo { opid, r#type, inputs, outputs, globals, metadata } }
     fields! { no_wallet::RgbOperationInfo {
-        asset_id, committed_transition_count, committed_input_count, transitions
+        asset_id, committed_transition_count, committed_input_count, transitions, checked_schema
     } }
     fields! { no_wallet::RgbInspection { txid, close_method, commitment_hex, operations } }
     fields! { no_wallet::RgbMediaInfo { digest, mime } }
