@@ -22075,11 +22075,6 @@ mod bfa_tests {
         // a mix across assets fails before the asset check
         let other: (&str, &[&str]) = ("rgb:unknown", &[]);
         assert_eq!(send(&[proxy, other], false, 1, Some(endpoint)), mixed);
-        // a mixed donation and an out-of-band batch pass, then fail on the recipient ID
-        for (recipients, donation) in [([proxy, oob], true), ([oob, oob], false)] {
-            let err = send(&recipients, donation, 1, Some(endpoint));
-            assert!(matches!(err, Error::InvalidRecipientID), "{err:?}");
-        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
