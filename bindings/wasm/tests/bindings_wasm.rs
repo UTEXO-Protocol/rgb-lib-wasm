@@ -3345,3 +3345,208 @@ async fn integer_arguments_out_of_range_are_refused() {
     assert_eq!(prop(&e, "code"), "BatchTransferNotFound");
     assert_eq!(prop(&e, "idx"), JsValue::from(7));
 }
+
+// A single-use blind or witness receive.
+async fn receive(
+    wallet: &WasmWallet,
+    online: JsValue,
+    exp: JsValue,
+    endpoints: JsValue,
+    blind: bool,
+) -> Result<JsValue, JsValue> {
+    let one = JsValue::from(1);
+    let u = JsValue::UNDEFINED;
+    if blind {
+        let rcv = wallet.blind_receive(
+            online,
+            None,
+            any(),
+            whatever(),
+            exp,
+            endpoints,
+            one,
+            None,
+            u,
+            None,
+        );
+        rcv.await
+    } else {
+        let rcv = wallet.witness_receive(
+            online,
+            None,
+            any(),
+            whatever(),
+            exp,
+            endpoints,
+            one,
+            None,
+            u,
+            None,
+            None,
+        );
+        rcv.await
+    }
+}
+
+#[wasm_bindgen_test]
+async fn out_of_band_receive() {
+    let (wallet, online) = funded_wallet(vec![AssetSchema::Nia]).await;
+    let exp = JsValue::from_f64((now_secs() + 100_000) as f64);
+    let none = || serde_wasm_bindgen::to_value(&Vec::<String>::new()).unwrap();
+    let mut witness_address = None;
+    for blind in [true, false] {
+        for online in [JsValue::NULL, online.clone()] {
+            let data = receive(&wallet, online, exp.clone(), none(), blind)
+                .await
+                .unwrap();
+            let data: ReceiveData = serde_wasm_bindgen::from_value(data).unwrap();
+            let invoice_data = WasmInvoice::new(&data.invoice)
+                .unwrap()
+                .invoice_data()
+                .unwrap();
+            let endpoints = js_sys::Reflect::get(&invoice_data, &"transportEndpoints".into());
+            assert_eq!(js_sys::Array::from(&endpoints.unwrap()).length(), 0);
+            if !blind {
+                witness_address = data.address.clone();
+            }
+        }
+        let e = receive(&wallet, JsValue::NULL, exp.clone(), endpoints(), blind).await;
+        assert_eq!(code(&e.unwrap_err()), "OnlineNeeded");
+        let past = JsValue::from_f64((now_secs() - 1) as f64);
+        let e = receive(&wallet, JsValue::NULL, past, none(), blind).await;
+        assert_eq!(code(&e.unwrap_err()), "InvalidExpiration");
+    }
+    let all = || serde_wasm_bindgen::to_value(&AssetFilter::AnyOrNone).unwrap();
+    let scope = serde_wasm_bindgen::to_value(&TransferScope::All).unwrap();
+    let transfers = js_sys::Array::from(&wallet.list_transfers(all(), scope).unwrap());
+    assert_eq!(transfers.length(), 4);
+    for t in transfers.iter() {
+        let endpoints = js_sys::Reflect::get(&t, &"transportEndpoints".into()).unwrap();
+        assert_eq!(js_sys::Array::from(&endpoints).length(), 0);
+    }
+    // the wallet refuses the address before it contacts a proxy
+    let e = wallet
+        .witness_receive(
+            online,
+            None,
+            any(),
+            whatever(),
+            exp,
+            endpoints(),
+            JsValue::from(1),
+            None,
+            JsValue::UNDEFINED,
+            witness_address,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err(e),
+        "Cannot reuse address: an earlier witness receive on it used the out-of-band exchange"
+    );
+}
+
+// An out-of-band transfer through JS: the sender hands over the consignment and records the ACKs.
+#[wasm_bindgen_test]
+async fn out_of_band_transfer_through_js() {
+    let (sender, sender_online) = funded_wallet(vec![AssetSchema::Nia]).await;
+    let amounts = serde_wasm_bindgen::to_value(&vec![1000u64]).unwrap();
+    let asset = sender
+        .issue_asset_nia("NIA", "Nia", JsValue::from(0), amounts)
+        .unwrap();
+    let asset_id = prop(&asset, "assetId");
+    let (receiver, receiver_online) = funded_wallet(vec![AssetSchema::Nia]).await;
+    let exp = JsValue::from_f64((now_secs() + 100_000) as f64);
+    let none = || serde_wasm_bindgen::to_value(&Vec::<String>::new()).unwrap();
+    let blind = receive(&receiver, JsValue::NULL, exp.clone(), none(), true);
+    let blind = blind.await.unwrap();
+    let witness = receive(&receiver, JsValue::NULL, exp, none(), false);
+    let witness = witness.await.unwrap();
+    let build = js_sys::Function::new_with_args(
+        "assetId, blind, witness, a100, a200",
+        "return { [assetId]: [ \
+         { recipientId: blind.recipientId, assignment: a100, transportEndpoints: [], \
+           encryption: 'Required' }, \
+         { recipientId: witness.recipientId, assignment: a200, transportEndpoints: [], \
+           witnessData: { amountSat: 1000, blinding: 7777 }, encryption: 'Required' } ] };",
+    );
+    let a100 = serde_wasm_bindgen::to_value(&Assignment::Fungible(100)).unwrap();
+    let a200 = serde_wasm_bindgen::to_value(&Assignment::Fungible(200)).unwrap();
+    let args = js_sys::Array::of5(&asset_id, &blind, &witness, &a100, &a200);
+    let map = build.apply(&JsValue::NULL, &args).unwrap();
+    let exp = JsValue::from_f64((now_secs() + 3600) as f64);
+    let begin = sender.send_begin(
+        sender_online.clone(),
+        map,
+        false,
+        n(1),
+        JsValue::from(1),
+        exp,
+        None,
+        JsValue::UNDEFINED,
+        false,
+        None,
+    );
+    let psbt = prop(&begin.await.unwrap(), "psbt").as_string().unwrap();
+    let signed = sender.sign_psbt(&psbt, None).unwrap();
+    let sent = sender
+        .send_end(sender_online.clone(), &signed)
+        .await
+        .unwrap();
+
+    let all = serde_wasm_bindgen::to_value(&AssetFilter::AnyOrNone).unwrap();
+    let scope = serde_wasm_bindgen::to_value(&TransferScope::All).unwrap();
+    let transfers = js_sys::Array::from(&sender.list_transfers(all, scope).unwrap());
+    let txid = prop(&sent, "txid").as_string();
+    let outgoing: Vec<JsValue> = transfers
+        .iter()
+        .filter(|t| prop(t, "txid").as_string() == txid)
+        .collect();
+    assert_eq!(outgoing.len(), 2);
+    for t in &outgoing {
+        let endpoints = js_sys::Array::from(&prop(t, "transportEndpoints"));
+        assert_eq!(endpoints.length(), 0);
+        assert!(prop(t, "senderTransportEndpoint").is_null());
+    }
+
+    let bytes = sender.get_consignment(prop(&outgoing[0], "idx")).unwrap();
+    let bytes = js_sys::Uint8Array::new(&bytes);
+    // call the exported JS methods
+    let sender = JsValue::from(sender);
+    let receiver = JsValue::from(receiver);
+    let call = async |w: &JsValue, name: &str, args: &[JsValue]| {
+        let p = method(w, name, args).unwrap();
+        wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(p)).await
+    };
+    let consignment = "provideOutOfBandConsignment";
+    let media = JsValue::from(js_sys::Array::new());
+    let args = [receiver_online.clone(), bytes.into(), media.clone()];
+    let provided = call(&receiver, consignment, &args).await.unwrap();
+    let provided: js_sys::Map = provided.dyn_into().unwrap();
+    assert_eq!(provided.size(), 2);
+    for data in [&blind, &witness] {
+        let entry = provided.get(&prop(data, "batchTransferIdx"));
+        let status = prop(&entry, "updatedStatus").as_string();
+        assert_eq!(status.as_deref(), Some("WaitingBroadcast"));
+        assert!(prop(&entry, "failure").is_null());
+    }
+
+    let ack = async |recipient_id: JsValue| {
+        let args = [sender_online.clone(), recipient_id];
+        call(&sender, "provideOutOfBandAck", &args).await
+    };
+    let rid = |data: &JsValue| prop(data, "recipientId");
+    assert!(ack(rid(&blind)).await.unwrap().is_null());
+    let res = ack(rid(&witness)).await.unwrap();
+    for key in ["txid", "batchTransferIdx", "entropy"] {
+        assert!(prop(&res, key).loose_eq(&prop(&sent, key)), "{key}");
+    }
+
+    let e = ack("unknown".into()).await.unwrap_err();
+    assert_eq!(code(&e), "CannotProvideOutOfBandAck");
+    let bad = js_sys::Uint8Array::from(&[1u8, 2, 3][..]);
+    let args = [receiver_online, bad.into(), media];
+    let e = call(&receiver, consignment, &args).await.unwrap_err();
+    assert_eq!(code(&e), "InvalidConsignment");
+}

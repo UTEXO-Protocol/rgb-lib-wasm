@@ -666,6 +666,16 @@ pub fn rpc_count(method: &str) -> u32 {
     rpc_calls(method).len() as u32
 }
 
+/// The number of proxy calls seen since the last [`clear_rpc_hooks`], 0 without the spy.
+#[allow(dead_code)]
+pub fn rpc_total() -> u32 {
+    let calls = js_sys::Reflect::get(&js_sys::global(), &"__rgbCalls".into()).unwrap();
+    if calls.is_undefined() {
+        return 0;
+    }
+    js_sys::Array::from(&calls).length()
+}
+
 /// Call a JSON-RPC method of a proxy directly.
 #[allow(dead_code)]
 pub async fn rpc_post(url: &str, method: &str, params: serde_json::Value) -> serde_json::Value {
