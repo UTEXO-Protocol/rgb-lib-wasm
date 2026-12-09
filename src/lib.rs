@@ -118,7 +118,7 @@ use amplify::{
 };
 #[cfg(feature = "esplora")]
 use base64::{Engine as _, engine::general_purpose};
-#[cfg(feature = "esplora")]
+#[cfg(any(feature = "esplora", all(test, not(target_arch = "wasm32"))))]
 use bdk_wallet::bitcoin::TxMerkleNode;
 use bdk_wallet::bitcoin::Txid;
 use bdk_wallet::bitcoin::block::Header as BlockHeader;

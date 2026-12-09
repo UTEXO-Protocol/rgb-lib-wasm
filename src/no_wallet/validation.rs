@@ -67,8 +67,11 @@ pub struct ValidatedWitness {
 }
 
 /// Status of a witness transaction of a validated consignment, see [`ValidatedWitness::status`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(
+    feature = "camel_case",
+    serde(rename_all = "camelCase", rename_all_fields = "camelCase")
+)]
 pub enum WitnessValidationStatus {
     /// Mined in a block
     Mined {
@@ -76,6 +79,22 @@ pub enum WitnessValidationStatus {
         height: u32,
         /// Timestamp of the block
         timestamp: i64,
+        /// Hash of the block, if the witness transaction has been proven mined in it by the SPV
+        /// proof the consignment carries for it, `None` otherwise.
+        ///
+        /// A consignment may list the witness transaction with more than one bundle, each with
+        /// an SPV proof of its own or with none: the first one listing it is the one the
+        /// validation goes by, so the proofs the other ones carry are neither verified nor
+        /// reported.
+        ///
+        /// The hash is not reported for a witness transaction that has been looked up instead, as
+        /// it carries no SPV proof, its proof is invalid (see
+        /// [`ValidationWarning::InvalidSpvProof`]) or the resolver doesn't provide block headers.
+        /// It's not reported either if more than one header the resolver provided for that
+        /// height has the block's timestamp and verifies the proof (competing blocks with the
+        /// same transactions), as the one the witness transaction was proven mined in can't be
+        /// told apart
+        block_hash: Option<String>,
     },
     /// Not mined: in the mempool, or an unbroadcast witness from the consignment
     Tentative,
@@ -85,13 +104,27 @@ pub enum WitnessValidationStatus {
     Archived,
 }
 
-impl From<WitnessOrd> for WitnessValidationStatus {
-    fn from(ord: WitnessOrd) -> Self {
+impl WitnessValidationStatus {
+    /// The status of a witness resolved with `ord`, given the headers at the height of its SPV
+    /// proof that verify the proof.
+    fn new(ord: WitnessOrd, proving_headers: &[&BlockHeader]) -> Self {
         match ord {
-            WitnessOrd::Mined(pos) => Self::Mined {
-                height: pos.height().get(),
-                timestamp: pos.timestamp(),
-            },
+            WitnessOrd::Mined(pos) => {
+                // the proof was verified against the header with this timestamp. When more
+                // headers have it, the block is unknown.
+                let mut headers = proving_headers
+                    .iter()
+                    .filter(|header| i64::from(header.time) == pos.timestamp());
+                let block_hash = match (headers.next(), headers.next()) {
+                    (Some(header), None) => Some(header.block_hash().to_string()),
+                    _ => None,
+                };
+                Self::Mined {
+                    height: pos.height().get(),
+                    timestamp: pos.timestamp(),
+                    block_hash,
+                }
+            }
             WitnessOrd::Tentative => Self::Tentative,
             WitnessOrd::Ignored => Self::Ignored,
             WitnessOrd::Archived => Self::Archived,
@@ -101,7 +134,10 @@ impl From<WitnessOrd> for WitnessValidationStatus {
 
 /// A warning of a validated consignment, see [`ConsignmentValidation::warnings`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
+#[cfg_attr(
+    feature = "camel_case",
+    serde(rename_all = "camelCase", rename_all_fields = "camelCase")
+)]
 pub enum ValidationWarning {
     /// Witness transactions mined above the [`ConsignmentValidation::safe_height`], or not mined
     UnsafeHistory {
@@ -147,20 +183,58 @@ impl From<&Warning> for ValidationWarning {
 }
 
 impl ConsignmentValidation {
+    /// Report the validated consignment. `block_headers` are the block headers fetched while
+    /// resolving the witnesses, by height.
     fn new<const TRANSFER: bool>(
         valid: &ValidConsignment<TRANSFER>,
         asset_schema: AssetSchema,
         safe_height: Option<NonZeroU32>,
         offchain_id: Option<RgbTxid>,
+        block_headers: &HashMap<NonZeroU32, Vec<BlockHeader>>,
         inspection: Option<ConsignmentInspection>,
     ) -> Self {
         let status = valid.validation_status();
+        // a proof proves its witness unless a warning reports it invalid or its header is unknown
+        let invalid_spv_proofs: HashSet<RgbTxid> = status
+            .warnings
+            .iter()
+            .filter_map(|warning| match warning {
+                Warning::InvalidSpvProof(_, txid) => Some(*txid),
+                _ => None,
+            })
+            .collect();
+        // the validation resolves a witness by the first bundle that lists it, so only that proof
+        // is verified
+        let mut proving_headers: HashMap<RgbTxid, Vec<&BlockHeader>> = HashMap::new();
+        for bw in valid.bundled_witnesses() {
+            let txid = bw.witness_id();
+            proving_headers.entry(txid).or_insert_with(|| {
+                let Some(spv_proof) = bw.spv_proof.as_ref() else {
+                    return vec![];
+                };
+                if invalid_spv_proofs.contains(&txid) {
+                    return vec![];
+                }
+                // a reorg during the resolution can give more headers for one height
+                block_headers
+                    .get(&spv_proof.block_height)
+                    .map_or(vec![], |headers| {
+                        headers
+                            .iter()
+                            .filter(|header| spv_proof.validate(txid, header).is_ok())
+                            .collect()
+                    })
+            });
+        }
         let mut witnesses: Vec<ValidatedWitness> = status
             .tx_ord_map
             .iter()
             .map(|(txid, ord)| ValidatedWitness {
                 txid: txid.to_string(),
-                status: (*ord).into(),
+                status: WitnessValidationStatus::new(
+                    *ord,
+                    proving_headers.get(txid).map_or(&[], Vec::as_slice),
+                ),
                 from_consignment: offchain_id == Some(*txid),
             })
             .collect();
@@ -208,6 +282,31 @@ impl From<RejectListLocation> for RejectListSource {
 /// valid, as [`inspect_consignment`] does, and return the result in
 /// [`ConsignmentValidation::inspection`]. If the valid consignment cannot be inspected, return
 /// the inspection error (normally [`Error::RgbInspection`]).
+///
+/// <div class="warning">
+///
+/// A consignment that passes the reject list check can still reveal allocations that the check
+/// did not cover.
+///
+/// The check covers only the terminal operations and their history. The builder of the
+/// consignment decides which operations are terminal: an operation stops being terminal when a
+/// bundle of the consignment spends any of its outputs (for example its change). An output
+/// that such an operation leaves unspent (for example the output to a recipient) gets partial
+/// cover at most:
+/// - the check never checks the output itself, so it misses a reject list entry for it
+/// - the check walks the history of the output only from the terminal operations that descend
+///   from its operation, so it misses a rejected opout when an allowed opout is on each path
+///   between them
+/// - the check does not walk the history when no terminal operation descends from its
+///   operation, for example when a concealed transition spends the change. Nothing is checked
+///   in place of a concealed transition
+///
+/// To rely on the check for an allocation, make sure that the inspection of the validated
+/// consignment (see [`ValidationOptions::inspect`]) reports it as terminal (see
+/// [`RgbOutputInfo::is_terminal`]). <https://github.com/RGB-Tools/rgb-lib/issues/162> tracks
+/// this limit.
+///
+/// </div>
 #[cfg(feature = "esplora")]
 pub async fn validate_consignment(
     consignment_bytes: &[u8],
@@ -288,7 +387,8 @@ pub trait ResolveRejectList {
 ///
 /// The claim resolver is needed only if the consignment has claims. The reject list resolver is
 /// needed only if the asset has a reject list. A missing one gives [`Error::NoClaimResolver`] or
-/// [`Error::NoRejectListResolver`].
+/// [`Error::NoRejectListResolver`]. The reject list check does not cover every allocation that
+/// the consignment reveals (see [`RgbOutputInfo::is_terminal`]).
 ///
 /// The claim resolver confirms a mint only when its lock is final, made for the claim's
 /// [`LockId`] and amount, and included before the block that the mint commits to. Otherwise the
@@ -457,12 +557,15 @@ async fn validate_loaded<const TRANSFER: bool>(
         offchain_id,
     )
     .await?;
+    // the valid consignment gives only the position of a mined witness, so keep the headers to
+    // report the block hash
+    let resolver = HeaderKeepingResolver::new(&chain);
     pending
         .pending()
         .resolve_all(&OffchainResolverWasm {
             witness_id: offchain_id,
             consignment,
-            fallback: &chain,
+            fallback: &resolver,
         })
         .map_err(Wallet::validation_error)?;
     let valid = pending.finalize();
@@ -483,6 +586,7 @@ async fn validate_loaded<const TRANSFER: bool>(
         asset_schema,
         safe_height,
         offchain_id,
+        &resolver.block_headers.into_inner(),
         inspection,
     ))
 }
@@ -526,12 +630,15 @@ fn validate_loaded_with_resolver<const TRANSFER: bool>(
         }
     }
 
+    // the valid consignment gives only the position of a mined witness, so keep the headers to
+    // report the block hash
+    let resolver = HeaderKeepingResolver::new(resolver);
     pending
         .pending()
         .resolve_all(&OffchainResolverWasm {
             witness_id: offchain_id,
             consignment,
-            fallback: resolver,
+            fallback: &resolver,
         })
         .map_err(Wallet::validation_error)?;
     let valid = pending.finalize();
@@ -560,6 +667,7 @@ fn validate_loaded_with_resolver<const TRANSFER: bool>(
         asset_schema,
         safe_height,
         offchain_id,
+        &resolver.block_headers.into_inner(),
         inspection,
     ))
 }
@@ -577,6 +685,40 @@ impl ResolveClaim for DynClaimResolver<'_> {
         claim: &Claim,
     ) -> Result<bool, ClaimResolverError> {
         self.0.is_confirmed(location, claim)
+    }
+}
+
+/// Witness resolver that keeps the distinct block headers the inner resolver gives, by height. A
+/// height can be asked more than once, and a reorg can change its block.
+struct HeaderKeepingResolver<'r> {
+    inner: &'r dyn ResolveWitness,
+    block_headers: RefCell<HashMap<NonZeroU32, Vec<BlockHeader>>>,
+}
+
+impl<'r> HeaderKeepingResolver<'r> {
+    fn new(inner: &'r dyn ResolveWitness) -> Self {
+        Self {
+            inner,
+            block_headers: RefCell::new(HashMap::new()),
+        }
+    }
+}
+
+impl ResolveWitness for HeaderKeepingResolver<'_> {
+    fn resolve_witness(&self, witness_id: RgbTxid) -> Result<WitnessStatus, WitnessResolverError> {
+        self.inner.resolve_witness(witness_id)
+    }
+    fn get_block_header(&self, height: NonZeroU32) -> Result<BlockHeader, WitnessResolverError> {
+        let header = self.inner.get_block_header(height)?;
+        let mut block_headers = self.block_headers.borrow_mut();
+        let headers = block_headers.entry(height).or_default();
+        if !headers.contains(&header) {
+            headers.push(header);
+        }
+        Ok(header)
+    }
+    fn check_chain_net(&self, chain_net: ChainNet) -> Result<(), WitnessResolverError> {
+        self.inner.check_chain_net(chain_net)
     }
 }
 
@@ -858,7 +1000,21 @@ pub(crate) fn resolve_claims<const TRANSFER: bool, R: ResolveClaim>(
     Ok(unconfirmed)
 }
 
-/// Check the inputs and outputs of the terminal operations against the reject list.
+/// Check the inputs and outputs of the terminal operations against the reject list. The
+/// terminal operations are the transitions that nothing in the consignment builds on. The
+/// genesis is never one, even if nothing spends its outputs.
+///
+/// Known limit: the builder of the consignment decides which operations are terminal. Any
+/// spent output of an operation makes it non-terminal, also when a concealed transition
+/// spends it: its inputs count as spent, but nothing is checked in its place.
+///
+/// The check checks an output of a non-terminal operation only when an operation that the
+/// walk reaches spends it, so it never checks the unspent ones. It walks their history only
+/// when a terminal operation descends from their operation through known transitions, along
+/// a path with no allowed opout. So it does not check that history when each such path has an
+/// allowed opout, or when there is no such path: all the spent outputs of the operation are
+/// spent by concealed transitions, or by known transitions that are non-terminal in the same
+/// way. See <https://github.com/RGB-Tools/rgb-lib/issues/162>.
 pub(crate) fn check_terminal_opouts<const TRANSFER: bool>(
     consignment: &ValidConsignment<TRANSFER>,
     reject_opouts: &HashSet<RgbOpout>,
@@ -901,11 +1057,13 @@ pub(crate) mod tests {
     #[cfg(feature = "esplora")]
     use crate::wallet::online::fake_esplora;
     use bdk_wallet::bitcoin::{CompactTarget, block::Version, consensus::serialize};
-    use std::cell::RefCell;
+    use std::cell::Cell;
     use std::sync::Mutex;
 
     const SEND_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/inspection/send.rgbc");
     const MINT_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/inspection/mint.rgbc");
+    /// An IFA burn: its bundle has the split and the burn that spends it.
+    const BURN_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/inspection/burn.rgbc");
     pub(crate) const REGTEST: &[u8] =
         b"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206";
     const MAINNET: &[u8] = b"000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f";
@@ -925,10 +1083,11 @@ pub(crate) mod tests {
         let mined = WitnessValidationStatus::Mined {
             height: 1,
             timestamp: 2,
+            block_hash: Some(s!("h")),
         };
         assert_eq!(
             serde_json::to_string(&mined).unwrap(),
-            r#"{"mined":{"height":1,"timestamp":2}}"#
+            r#"{"mined":{"height":1,"timestamp":2,"blockHash":"h"}}"#
         );
         let spv = ValidationWarning::InvalidSpvProof {
             bundle_id: s!("b"),
@@ -936,7 +1095,7 @@ pub(crate) mod tests {
         };
         assert_eq!(
             serde_json::to_string(&spv).unwrap(),
-            r#"{"invalidSpvProof":{"bundle_id":"b","txid":"t"}}"#
+            r#"{"invalidSpvProof":{"bundleId":"b","txid":"t"}}"#
         );
     }
 
@@ -1089,25 +1248,31 @@ pub(crate) mod tests {
         bytes
     }
 
-    #[cfg(feature = "esplora")]
-    pub(crate) fn with_proof(height: u32, txid: RgbTxid) -> (Vec<u8>, BlockHeader) {
-        let mut transfer = send();
-        transfer.modify_bundle(txid, |wb| {
-            wb.spv_proof = Some(SpvProof {
-                block_height: NonZeroU32::new(height).unwrap(),
-                pos: 0,
-                merkle: Confined::try_from(vec![]).unwrap(),
-            })
-        });
-        let header = BlockHeader {
+    /// The proof that a TX is the only one in its block.
+    fn empty_path_proof(height: u32, pos: u32) -> SpvProof {
+        SpvProof {
+            block_height: NonZeroU32::new(height).unwrap(),
+            pos,
+            merkle: Confined::try_from(vec![]).unwrap(),
+        }
+    }
+
+    /// The header of a block with `txid` as its only TX.
+    fn only_tx_header(txid: RgbTxid) -> BlockHeader {
+        BlockHeader {
             version: Version::ONE,
             prev_blockhash: BlockHash::all_zeros(),
             merkle_root: TxMerkleNode::from_byte_array(txid.to_byte_array()),
             time: TIME,
             bits: CompactTarget::from_consensus(0x207fffff),
             nonce: 0,
-        };
-        (save(transfer), header)
+        }
+    }
+
+    pub(crate) fn with_proof(height: u32, txid: RgbTxid) -> (Vec<u8>, BlockHeader) {
+        let mut transfer = send();
+        transfer.modify_bundle(txid, |wb| wb.spv_proof = Some(empty_path_proof(height, 0)));
+        (save(transfer), only_tx_header(txid))
     }
 
     fn mined(txid: RgbTxid, height: u32) -> ValidatedWitness {
@@ -1116,6 +1281,19 @@ pub(crate) mod tests {
             status: WitnessValidationStatus::Mined {
                 height,
                 timestamp: TIME as i64,
+                block_hash: None,
+            },
+            from_consignment: false,
+        }
+    }
+
+    fn proven(txid: RgbTxid, height: u32, header: &BlockHeader) -> ValidatedWitness {
+        ValidatedWitness {
+            txid: txid.to_string(),
+            status: WitnessValidationStatus::Mined {
+                height,
+                timestamp: header.time as i64,
+                block_hash: Some(header.block_hash().to_string()),
             },
             from_consignment: false,
         }
@@ -1134,20 +1312,39 @@ pub(crate) mod tests {
         matches!(result, Err(Error::Network { .. }))
     }
 
-    /// A witness resolver that knows the given TXs.
+    /// A witness resolver that knows the given TXs. It gives the headers one per request, then
+    /// the last one.
     struct Witnesses {
         txs: HashMap<RgbTxid, (bitcoin::Transaction, WitnessOrd)>,
         chain_net_ok: bool,
+        headers: Vec<BlockHeader>,
+        header_requests: Cell<usize>,
+        lookups: RefCell<Vec<RgbTxid>>,
+    }
+
+    impl Witnesses {
+        fn with_headers(mut self, headers: Vec<BlockHeader>) -> Self {
+            self.headers = headers;
+            self
+        }
     }
 
     impl ResolveWitness for Witnesses {
         fn resolve_witness(&self, id: RgbTxid) -> Result<WitnessStatus, WitnessResolverError> {
+            self.lookups.borrow_mut().push(id);
             Ok(self
                 .txs
                 .get(&id)
                 .map_or(WitnessStatus::Unresolved, |(tx, ord)| {
                     WitnessStatus::Resolved(tx.clone(), *ord)
                 }))
+        }
+        fn get_block_header(&self, _: NonZeroU32) -> Result<BlockHeader, WitnessResolverError> {
+            let r = self.header_requests.replace(self.header_requests.get() + 1);
+            self.headers
+                .get(r.min(self.headers.len().saturating_sub(1)))
+                .copied()
+                .ok_or(WitnessResolverError::NotSupported)
         }
         fn check_chain_net(&self, _: ChainNet) -> Result<(), WitnessResolverError> {
             if self.chain_net_ok {
@@ -1168,7 +1365,13 @@ pub(crate) mod tests {
                 Some((bw.witness_id(), (bw.tx.clone(), WitnessOrd::Mined(pos))))
             })
             .collect();
-        Witnesses { txs, chain_net_ok }
+        Witnesses {
+            txs,
+            chain_net_ok,
+            headers: vec![],
+            header_requests: Cell::new(0),
+            lookups: RefCell::new(vec![]),
+        }
     }
 
     fn regtest(offchain_txid: Option<String>) -> ValidationOptions {
@@ -1467,7 +1670,7 @@ pub(crate) mod tests {
         let valid = validate(&bytes, &indexer, None, None).unwrap();
         assert_eq!(
             valid.witnesses,
-            sorted(vec![mined(terminal, 110), mined(history, 7)])
+            sorted(vec![mined(terminal, 110), proven(history, 7, &header)])
         );
         assert!(valid.warnings.is_empty());
         assert_eq!(hits(&requests, history), 0);
@@ -1769,6 +1972,277 @@ pub(crate) mod tests {
             ),
             Err(Error::InvalidConsignment)
         );
+    }
+
+    #[test]
+    fn validate_consignment_with_resolver_block_hash() {
+        let (terminal, history) = witnesses();
+        let (bytes, header) = with_proof(100, history);
+        let transfer = RgbTransfer::load(&bytes[..]).unwrap();
+        let run = |witnesses: &Witnesses| {
+            validate_consignment_with_resolver(&bytes, witnesses, None, None, None, &regtest(None))
+                .unwrap()
+        };
+        let invalid_spv_proof = |valid: &ConsignmentValidation| {
+            matches!(
+                valid.warnings.as_slice(),
+                [ValidationWarning::InvalidSpvProof { txid, .. }] if *txid == history.to_string()
+            )
+        };
+        let status = |valid: &ConsignmentValidation| {
+            valid
+                .witnesses
+                .iter()
+                .find(|w| w.txid == history.to_string())
+                .unwrap()
+                .clone()
+        };
+
+        // a valid proof gives the hash of its block, a witness with no proof gives none
+        let valid = run(&chain(&transfer, &[(terminal, 110)], true).with_headers(vec![header]));
+        assert_eq!(
+            valid.witnesses,
+            sorted(vec![mined(terminal, 110), proven(history, 100, &header)])
+        );
+        assert!(valid.warnings.is_empty());
+
+        // an invalid proof gives no hash, also when the lookup finds the witness at its time
+        let known = || chain(&transfer, &[(terminal, 110), (history, 100)], true);
+        let mut other = header;
+        other.merkle_root = TxMerkleNode::all_zeros();
+        other.time = TIME + 1;
+        let valid = run(&known().with_headers(vec![other]));
+        assert_eq!(status(&valid), mined(history, 100));
+        assert!(invalid_spv_proof(&valid));
+        other.time = TIME;
+        let valid = run(&known().with_headers(vec![other]));
+        assert_eq!(status(&valid), mined(history, 100));
+        assert!(invalid_spv_proof(&valid));
+
+        // a resolver with no headers gives no hash
+        let valid = run(&known());
+        assert_eq!(status(&valid), mined(history, 100));
+        assert!(valid.warnings.is_empty());
+    }
+
+    #[test]
+    fn validate_consignment_with_resolver_competing_headers() {
+        let (terminal, history) = witnesses();
+        let mut transfer = send();
+        for txid in [history, terminal] {
+            transfer.modify_bundle(txid, |wb| wb.spv_proof = Some(empty_path_proof(100, 0)));
+        }
+        let bytes = save(transfer.clone());
+        // the terminal proof never verifies, so the validation looks the terminal up
+        let header = only_tx_header(history);
+        let status_with = |headers: Vec<BlockHeader>| {
+            let witnesses = chain(&transfer, &[(terminal, 100)], true).with_headers(headers);
+            let valid = validate_consignment_with_resolver(
+                &bytes,
+                &witnesses,
+                None,
+                None,
+                None,
+                &regtest(None),
+            )
+            .unwrap();
+            assert_eq!(witnesses.header_requests.get(), 2);
+            assert!(matches!(
+                valid.warnings.as_slice(),
+                [ValidationWarning::InvalidSpvProof { txid, .. }] if *txid == terminal.to_string()
+            ));
+            let status = |txid: RgbTxid| {
+                valid
+                    .witnesses
+                    .iter()
+                    .find(|w| w.txid == txid.to_string())
+                    .unwrap()
+                    .status
+                    .clone()
+            };
+            assert_eq!(status(terminal), mined(terminal, 100).status);
+            status(history)
+        };
+        let proven_status = |header: &BlockHeader| proven(history, 100, header).status;
+
+        assert_eq!(status_with(vec![header, header]), proven_status(&header));
+        // the timestamp tells which header verified the proof
+        let mut later = header;
+        later.time += 1;
+        let status = status_with(vec![header, later]);
+        assert!([proven_status(&header), proven_status(&later)].contains(&status));
+        // two headers with the same timestamp give no hash
+        let mut competing = header;
+        competing.nonce += 1;
+        assert_eq!(
+            status_with(vec![header, competing]),
+            WitnessValidationStatus::Mined {
+                height: 100,
+                timestamp: header.time as i64,
+                block_hash: None,
+            }
+        );
+
+        // both witnesses in one block: a header that fails a proof gives no hash to any witness
+        let mut transfer = send();
+        transfer.modify_bundle(history, |wb| {
+            wb.spv_proof = Some(SpvProof {
+                merkle: Confined::try_from(vec![TxMerkleNode::from_byte_array(
+                    terminal.to_byte_array(),
+                )])
+                .unwrap(),
+                ..empty_path_proof(100, 0)
+            })
+        });
+        transfer.modify_bundle(terminal, |wb| {
+            wb.spv_proof = Some(SpvProof {
+                merkle: Confined::try_from(vec![TxMerkleNode::from_byte_array(
+                    history.to_byte_array(),
+                )])
+                .unwrap(),
+                ..empty_path_proof(100, 1)
+            })
+        });
+        let mut block = header;
+        block.merkle_root = TxMerkleNode::from_raw_hash(
+            bitcoin::merkle_tree::calculate_root([history, terminal].into_iter())
+                .unwrap()
+                .to_raw_hash(),
+        );
+        let mut other = block;
+        other.merkle_root = TxMerkleNode::all_zeros();
+        let witnesses = chain(&transfer, &[(terminal, 100), (history, 100)], true)
+            .with_headers(vec![block, other]);
+        let valid = validate_consignment_with_resolver(
+            &save(transfer),
+            &witnesses,
+            None,
+            None,
+            None,
+            &regtest(None),
+        )
+        .unwrap();
+        assert_eq!(witnesses.header_requests.get(), 2);
+        // the validation looks up only the witness whose proof fails
+        let [failed] = witnesses.lookups.borrow()[..] else {
+            panic!("expected one lookup");
+        };
+        assert!(matches!(
+            valid.warnings.as_slice(),
+            [ValidationWarning::InvalidSpvProof { txid, .. }] if *txid == failed.to_string()
+        ));
+        let passed = if failed == history { terminal } else { history };
+        assert_eq!(
+            sorted(valid.witnesses),
+            sorted(vec![mined(failed, 100), proven(passed, 100, &block)])
+        );
+    }
+
+    #[test]
+    fn validate_consignment_with_resolver_witness_listed_twice() {
+        let burn = RgbTransfer::load(BURN_FIXTURE).unwrap();
+        let [original] = &burn.bundles[..] else {
+            panic!("expected the bundle of the burn only");
+        };
+        let witness_id = original.witness_id();
+        // the split comes first, as the burn spends it
+        let mut opids: Vec<(bool, OpId)> = original
+            .bundle
+            .known_transitions
+            .iter()
+            .map(|kt| (kt.transition.transition_type == TS_BURN, kt.opid))
+            .collect();
+        opids.sort();
+        assert!(matches!(&opids[..], [(false, _), (true, _)]));
+        let valid = Some(empty_path_proof(100, 0));
+        // the block of an empty path has no TX at position 1
+        let invalid = Some(empty_path_proof(100, 1));
+        let header = only_tx_header(witness_id);
+
+        // the witness in two bundles, each with one of the transitions and the given proof
+        let listed_twice = |proofs: [Option<SpvProof>; 2]| {
+            let bundles: Vec<_> = opids
+                .iter()
+                .zip(proofs)
+                .map(|((_, opid), proof)| {
+                    let mut wb = original.clone();
+                    wb.bundle = wb.bundle.to_concealed_except(*opid).unwrap();
+                    wb.spv_proof = proof;
+                    wb
+                })
+                .collect();
+            let mut transfer = burn.clone();
+            transfer.bundles = Confined::try_from(bundles).unwrap();
+            transfer
+        };
+        let validate_with = |proofs: [Option<SpvProof>; 2], witnesses: &Witnesses| {
+            let valid = validate_consignment_with_resolver(
+                &save(listed_twice(proofs)),
+                witnesses,
+                None,
+                None,
+                None,
+                &regtest(None),
+            )
+            .unwrap();
+            let [witness] = &valid.witnesses[..] else {
+                panic!("expected the witness of the burn only");
+            };
+            assert_eq!(witness.txid, witness_id.to_string());
+            (witness.status.clone(), valid.warnings)
+        };
+        let unknown = chain(&burn, &[], true).with_headers(vec![header]);
+        let known = || chain(&burn, &[(witness_id, 100)], true).with_headers(vec![header]);
+        let looked_up = mined(witness_id, 100).status;
+
+        // the proof of the first bundle gives the hash, whatever the second bundle has
+        for second in [valid.clone(), invalid.clone(), None] {
+            let (status, warnings) = validate_with([valid.clone(), second], &unknown);
+            assert_eq!(status, proven(witness_id, 100, &header).status);
+            assert!(warnings.is_empty());
+        }
+        // with no valid proof in the first bundle, the lookup gives no hash
+        let (status, warnings) = validate_with([None, valid.clone()], &known());
+        assert_eq!(status, looked_up);
+        assert!(warnings.is_empty());
+        let (status, warnings) = validate_with([invalid, valid.clone()], &known());
+        assert_eq!(status, looked_up);
+        assert!(matches!(
+            warnings.as_slice(),
+            [ValidationWarning::InvalidSpvProof { txid, .. }] if *txid == witness_id.to_string()
+        ));
+
+        // a known header that verifies a proof gives no hash when the validation did not verify it
+        let block_headers = HashMap::from([(NonZeroU32::new(100).unwrap(), vec![header])]);
+        let with_known_header = |proofs: [Option<SpvProof>; 2], witnesses: &Witnesses| {
+            let transfer = listed_twice(proofs);
+            let (schema, mut pending) =
+                validate_start(&transfer, None, None, None, None, &regtest(None)).unwrap();
+            pending
+                .pending()
+                .resolve_all(&OffchainResolverWasm {
+                    witness_id: None,
+                    consignment: &transfer,
+                    fallback: witnesses,
+                })
+                .unwrap();
+            let valid = pending.finalize();
+            ConsignmentValidation::new(&valid, schema, None, None, &block_headers, None)
+        };
+        // the second proof
+        let validation = with_known_header([None, valid.clone()], &known());
+        assert_eq!(validation.witnesses, vec![mined(witness_id, 100)]);
+        assert!(validation.warnings.is_empty());
+        // a proof that the resolved header failed
+        let mut wrong = header;
+        wrong.merkle_root = TxMerkleNode::all_zeros();
+        let witnesses = chain(&burn, &[(witness_id, 100)], true).with_headers(vec![wrong]);
+        let validation = with_known_header([valid, None], &witnesses);
+        assert_eq!(validation.witnesses, vec![mined(witness_id, 100)]);
+        assert!(matches!(
+            validation.warnings.as_slice(),
+            [ValidationWarning::InvalidSpvProof { txid, .. }] if *txid == witness_id.to_string()
+        ));
     }
 
     #[test]

@@ -16,7 +16,8 @@ use crate::no_wallet::inspection::tests::{
     bump_nonce, fascia_with_bumped_nonce, unbalanced_transfer,
 };
 use crate::no_wallet::{
-    RgbTransitionInfo, SpvProofFill, WitnessWithoutProof, fill_spv_proofs, inspect_fascia,
+    RgbTransitionInfo, SpvProofFill, ValidationOptions, ValidationWarning, WitnessValidationStatus,
+    WitnessWithoutProof, fill_spv_proofs, inspect_fascia, validate_consignment,
 };
 use crate::utils::{ABORT_AT, BROADCAST_TXIDS, INDEXER_SYNCS, TRANSITION_BUILDERS_LOADED};
 use crate::wallet::idb_store::{load_snapshot, save_snapshot};
@@ -2289,7 +2290,19 @@ async fn spv_proofs() {
             .resolve_witness(RgbTxid::from_str(&txid_2).unwrap())
             .is_err()
     );
-    assert!(resolver.get_block_header(proof_2.block_height).is_ok());
+    // the proof is verified against the block header, so the validation reports its hash
+    let block_hash_2 = resolver
+        .get_block_header(proof_2.block_height)
+        .unwrap()
+        .block_hash()
+        .to_string();
+    let (status, warnings) = validated_status(&filled, &txid_2).await;
+    assert!(matches!(
+        status,
+        WitnessValidationStatus::Mined { height, block_hash: Some(hash), .. }
+            if height == proof_2.block_height.get() && hash == block_hash_2
+    ));
+    assert!(warnings.is_empty());
 
     // a second fill looks up nothing and returns no bytes
     refuse_tx_lookups(&[&txid_1, &txid_2]);
@@ -2309,17 +2322,59 @@ async fn spv_proofs() {
         consignment.save(&mut bytes).unwrap();
         bytes
     };
-    let stale = edited(|bw| bw.spv_proof.as_mut().unwrap().pos += 1);
+    // a changed sibling makes the proof invalid. A changed position does not always do it
+    let stale = edited(|bw| {
+        let proof = bw.spv_proof.as_mut().unwrap();
+        let mut nodes: Vec<TxMerkleNode> = proof.merkle.iter().copied().collect();
+        nodes[0] = TxMerkleNode::from_byte_array(nodes[0].to_byte_array().map(|b| !b));
+        proof.merkle = Confined::try_from(nodes).unwrap();
+    });
     assert_eq!(
         fill_spv_proofs(&stale, &esplora_config()).await.unwrap(),
         (empty, None)
     );
+    let (status, warnings) = validated_status(&stale, &txid_2).await;
+    assert!(matches!(
+        warnings.as_slice(),
+        [ValidationWarning::InvalidSpvProof { txid, .. }] if *txid == txid_2
+    ));
+    assert!(matches!(
+        status,
+        WitnessValidationStatus::Mined { height, block_hash: None, .. }
+            if height == proof_2.block_height.get()
+    ));
 
     // a dropped proof is set again
     let dropped = edited(|bw| bw.spv_proof = None);
     let (fill, refilled) = fill_spv_proofs(&dropped, &esplora_config()).await.unwrap();
     assert!(fill.rewritten);
     assert_eq!(proof_of(&refilled.unwrap(), &txid_2), Some(proof_2));
+}
+
+async fn validated_status(
+    bytes: &[u8],
+    txid: &str,
+) -> (WitnessValidationStatus, Vec<ValidationWarning>) {
+    let validation = validate_consignment(
+        bytes,
+        &esplora_config(),
+        &HashMap::new(),
+        None,
+        &ValidationOptions {
+            bitcoin_network: BitcoinNetwork::Regtest,
+            offchain_txid: None,
+            expected_asset_id: None,
+            inspect: None,
+        },
+    )
+    .await
+    .unwrap();
+    let witness = validation
+        .witnesses
+        .iter()
+        .find(|w| w.txid == txid)
+        .unwrap();
+    (witness.status.clone(), validation.warnings)
 }
 
 fn proof_of(bytes: &[u8], txid: &str) -> Option<SpvProof> {
