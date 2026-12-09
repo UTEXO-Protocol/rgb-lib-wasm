@@ -4,11 +4,13 @@ use super::offline::{
     MOCK_ISSUE_MEDIA, MOCK_MAX_TRANSPORT_ENDPOINTS, MOCK_MAX_UTXO_ASSET_ALLOCATIONS,
 };
 use super::online::{
-    MOCK_ACCEPT_MULTIPLE_ALLOCATIONS, MOCK_ACK_PENDING, MOCK_SPAM_HIDDEN_SPENDS,
-    MOCK_SPAM_RECIPIENT_ASSIGNMENTS, RECEIVED_CONSIGNMENT_VALIDATIONS, UTXO_SIZE, tx_inputs,
+    MOCK_ACCEPT_MULTIPLE_ALLOCATIONS, MOCK_ACK_PENDING, MOCK_BROADCAST_FAIL,
+    MOCK_SPAM_HIDDEN_SPENDS, MOCK_SPAM_RECIPIENT_ASSIGNMENTS, RECEIVED_CONSIGNMENT_VALIDATIONS,
+    UTXO_SIZE, tx_inputs,
 };
 use super::test_bfa::utils::*;
 use super::test_bfa::{funded_wallet, s, send, send_and_settle, settle_both, wallet_data};
+use super::test_receive::new_wallet;
 use crate::database::memory_db::{ActiveValue, DbBatchTransferActMod, DbTransferActMod};
 use crate::no_wallet::inspection::tests::{bump_nonce, fascia_with_bumped_nonce};
 use crate::no_wallet::{
@@ -21,8 +23,8 @@ use crate::wallet::online::assert_abort_restores;
 use crate::wallet::rust_only::{AssetColoringInfo, ColoringInfo};
 use crate::wallet::{
     AssetFilter, AssignmentsCollection, Balance, Online, OperationResult, Outpoint, ReceiveData,
-    Recipient, RefreshFilter, RefreshTransferStatus, RgbAllocation, SinglesigKeys, Transfer,
-    TransferScope, Unspent, Wallet, WalletData,
+    Recipient, RefreshFilter, RefreshTransferStatus, RefreshedTransfer, RgbAllocation,
+    SinglesigKeys, Transfer, TransferScope, Unspent, Wallet, WalletData,
 };
 use crate::{
     AbortController, AssetSchema, Assignment, Attachment, BitcoinNetwork, Bytes32, Encryption,
@@ -60,6 +62,7 @@ impl Drop for ResetMocks {
         MOCK_MAX_UTXO_ASSET_ALLOCATIONS.set(None);
         MOCK_ACCEPT_MULTIPLE_ALLOCATIONS.set(false);
         MOCK_ACK_PENDING.set(false);
+        MOCK_BROADCAST_FAIL.set(false);
         MOCK_ISSUE_MEDIA.set(None);
         MOCK_MAX_TRANSPORT_ENDPOINTS.set(None);
     }
@@ -3627,4 +3630,240 @@ async fn out_of_band_ack_on_expired_batch() {
         assert_eq!(ack_flags(wallet, &rids), vec![Some(true), None]);
     }
     assert!(a.broadcast_txs.is_empty());
+}
+
+const FEE_TEXT: &str = "Fee exceeds maximum configured by user (maxfeerate)";
+
+/// Begin and sign a send of `AMOUNT` of a new NIA to `data` (witness data unless `blind`).
+/// Return the asset ID, the signed PSBT and its txid.
+async fn begin_to_receive(
+    wallet: &mut Wallet,
+    online: &Online,
+    data: &ReceiveData,
+    blind: bool,
+    donation: bool,
+) -> (String, String, String) {
+    let asset_id = issue(wallet, vec![AMOUNT]);
+    let map = HashMap::from([(
+        asset_id.clone(),
+        vec![recipient(
+            &data.recipient_id,
+            AMOUNT,
+            (!blind).then_some(1000),
+            PROXY_URL,
+        )],
+    )]);
+    let unsigned = begin_map(wallet, online, map, donation).await.unwrap();
+    let signed = wallet.sign_psbt(unsigned, None).unwrap();
+    let txid = Psbt::from_str(&signed)
+        .unwrap()
+        .unsigned_tx
+        .compute_txid()
+        .to_string();
+    (asset_id, signed, txid)
+}
+
+async fn witness_receive(wallet: &mut Wallet, online: &Online) -> ReceiveData {
+    witness_rcv(
+        wallet,
+        online,
+        None,
+        Assignment::Any,
+        default_rcv_expiration(),
+        vec![transport_endpoint(PROXY_URL)],
+    )
+    .await
+    .unwrap()
+}
+
+// a fee error of the recipient's broadcast after the ACK keeps the receive, which settles when the
+// TX is broadcast elsewhere
+#[wasm_bindgen_test]
+async fn fee_error_after_ack_settles_when_broadcast_elsewhere() {
+    let _reset = ResetMocks;
+    clear_rpc_hooks();
+    let (mut wallet, online) = nia_wallet(5).await;
+    for blind in [false, true] {
+        let (mut rcv, rcv_online) = nia_wallet(5).await;
+        let data = if blind {
+            blind_rcv(
+                &mut rcv,
+                &rcv_online,
+                None,
+                Assignment::Any,
+                default_rcv_expiration(),
+                vec![transport_endpoint(PROXY_URL)],
+            )
+            .await
+            .unwrap()
+        } else {
+            witness_receive(&mut rcv, &rcv_online).await
+        };
+        let rid = data.recipient_id.clone();
+        let (asset_id, signed, txid) =
+            begin_to_receive(&mut wallet, &online, &data, blind, false).await;
+        wallet.send_end(online.clone(), signed).await.unwrap();
+
+        // the fail ACKs the receive, which releases the TX with a broadcast deadline
+        reject_broadcasts(FEE_TEXT);
+        let res = rcv
+            .fail_transfers(
+                rcv_online.clone(),
+                Some(data.batch_transfer_idx),
+                false,
+                false,
+            )
+            .await;
+        assert_eq!(res, Err(Error::CannotFailBatchTransfer));
+        assert_eq!(
+            transfer_of(&rcv, &rid).status,
+            TransferStatus::WaitingConfirmations
+        );
+
+        // the sender broadcasts the TX
+        clear_rpc_hooks();
+        refresh(&mut wallet, &online).await;
+        wait_unconfirmed(&txid).await;
+        reject_broadcasts(FEE_TEXT);
+        settle(&mut rcv, &rcv_online, &[rid]).await;
+        clear_rpc_hooks();
+        assert_eq!(balance(&rcv, &asset_id).settled, AMOUNT);
+    }
+}
+
+// a broadcast error after an ACK with a broadcast deadline keeps the receive, and the next refresh
+// broadcasts the TX again
+#[wasm_bindgen_test]
+async fn broadcast_error_after_ack_with_deadline_is_retried() {
+    let _reset = ResetMocks;
+    clear_rpc_hooks();
+    let (mut wallet, online) = nia_wallet(5).await;
+    let (mut rcv, rcv_online) = new_wallet().await;
+    let data = witness_receive(&mut rcv, &rcv_online).await;
+    let idx = data.batch_transfer_idx;
+    let (asset_id, signed, txid) =
+        begin_to_receive(&mut wallet, &online, &data, false, false).await;
+    wallet.send_end(online.clone(), signed).await.unwrap();
+
+    MOCK_BROADCAST_FAIL.replace(true);
+    let res = rcv
+        .refresh(rcv_online.clone(), None, vec![], false)
+        .await
+        .unwrap();
+    assert!(!MOCK_BROADCAST_FAIL.take());
+    assert_eq!(
+        res[&idx],
+        RefreshedTransfer {
+            updated_status: Some(TransferStatus::WaitingConfirmations),
+            failure: None,
+        }
+    );
+    let batch = rcv.database.iter_batch_transfers().unwrap();
+    let batch = batch.into_iter().find(|b| b.idx == idx).unwrap();
+    assert!(batch.broadcast_deadline.is_some());
+
+    // the sender does not refresh, so only the recipient can broadcast the TX
+    let res = rcv
+        .refresh(rcv_online.clone(), None, vec![], false)
+        .await
+        .unwrap();
+    assert_eq!(
+        res[&idx],
+        RefreshedTransfer {
+            updated_status: None,
+            failure: None,
+        }
+    );
+    wait_unconfirmed(&txid).await;
+    settle(&mut rcv, &rcv_online, &[data.recipient_id]).await;
+    assert_eq!(balance(&rcv, &asset_id).settled, AMOUNT);
+}
+
+// a broadcast error without a broadcast deadline fails the refresh and keeps the receive as it was
+#[wasm_bindgen_test]
+async fn broadcast_error_after_ack_without_deadline_fails_refresh() {
+    let _reset = ResetMocks;
+    clear_rpc_hooks();
+    let (mut wallet, online) = nia_wallet(5).await;
+    let (mut rcv, rcv_online) = new_wallet().await;
+    let data = witness_receive(&mut rcv, &rcv_online).await;
+    let idx = data.batch_transfer_idx;
+    let rid = data.recipient_id.clone();
+    let (asset_id, signed, _) = begin_to_receive(&mut wallet, &online, &data, false, true).await;
+    wallet.send_end(online.clone(), signed).await.unwrap();
+
+    MOCK_BROADCAST_FAIL.replace(true);
+    let res = rcv
+        .refresh(rcv_online.clone(), None, vec![], false)
+        .await
+        .unwrap();
+    assert!(!MOCK_BROADCAST_FAIL.take());
+    assert_eq!(res[&idx].updated_status, None);
+    assert!(
+        matches!(res[&idx].failure, Some(Error::FailedBroadcast { .. })),
+        "{res:?}"
+    );
+    assert_eq!(
+        transfer_of(&rcv, &rid).status,
+        TransferStatus::WaitingCounterparty
+    );
+    let transfers = rcv.database.iter_transfers().unwrap();
+    let transfer = transfers
+        .into_iter()
+        .find(|t| t.recipient_id.as_deref() == Some(rid.as_str()))
+        .unwrap();
+    assert_eq!(transfer.ack, None);
+
+    let res = rcv
+        .refresh(rcv_online.clone(), None, vec![], false)
+        .await
+        .unwrap();
+    assert_eq!(
+        res[&idx],
+        RefreshedTransfer {
+            updated_status: Some(TransferStatus::WaitingConfirmations),
+            failure: None,
+        }
+    );
+    settle(&mut rcv, &rcv_online, &[rid]).await;
+    assert_eq!(balance(&rcv, &asset_id).settled, AMOUNT);
+}
+
+// a fee error without a broadcast deadline stops a fail of the receive before its expiration, as
+// the TX may still be broadcast elsewhere
+#[wasm_bindgen_test]
+async fn fee_error_without_deadline_cannot_fail_before_expiration() {
+    let _reset = ResetMocks;
+    clear_rpc_hooks();
+    let (mut wallet, online) = nia_wallet(5).await;
+    let (mut rcv, rcv_online) = new_wallet().await;
+    let data = witness_receive(&mut rcv, &rcv_online).await;
+    let rid = data.recipient_id.clone();
+    let (asset_id, signed, txid) = begin_to_receive(&mut wallet, &online, &data, false, true).await;
+    // the consignment, with the signed TX, is posted before the sender broadcasts the TX
+    reject_broadcasts(FEE_TEXT);
+    let res = wallet.send_end(online.clone(), signed.clone()).await;
+    assert!(matches!(res, Err(Error::MaxFeeExceeded { .. })), "{res:?}");
+
+    let res = rcv
+        .fail_transfers(
+            rcv_online.clone(),
+            Some(data.batch_transfer_idx),
+            false,
+            false,
+        )
+        .await;
+    assert!(matches!(res, Err(Error::MaxFeeExceeded { .. })), "{res:?}");
+    assert_eq!(
+        transfer_of(&rcv, &rid).status,
+        TransferStatus::WaitingCounterparty
+    );
+
+    // another party broadcasts the TX
+    clear_rpc_hooks();
+    let tx = Psbt::from_str(&signed).unwrap().extract_tx().unwrap();
+    wallet.indexer().broadcast(&tx).await.unwrap();
+    wait_unconfirmed(&txid).await;
+    settle(&mut rcv, &rcv_online, &[rid]).await;
+    assert_eq!(balance(&rcv, &asset_id).settled, AMOUNT);
 }

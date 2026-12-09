@@ -37,6 +37,9 @@ thread_local! {
     // test mock: keep a processed receive in WaitingCounterparty with no ACK
     pub(crate) static MOCK_ACK_PENDING: std::cell::RefCell<bool> =
         const { std::cell::RefCell::new(false) };
+    // test mock: fail the next broadcast with an error that is not a fee error
+    pub(crate) static MOCK_BROADCAST_FAIL: std::cell::RefCell<bool> =
+        const { std::cell::RefCell::new(false) };
 }
 
 // test mock: move part of the recipient amount to `num` extra assignments of `amount` to the
@@ -3626,6 +3629,12 @@ impl Wallet {
         fault_point("broadcast")?;
         let txid = tx.compute_txid().to_string();
         #[cfg(test)]
+        if MOCK_BROADCAST_FAIL.take() {
+            return Err(Error::FailedBroadcast {
+                details: s!("mocked broadcast failure"),
+            });
+        }
+        #[cfg(test)]
         crate::utils::BROADCAST_TXIDS.with_borrow_mut(|b| b.push(txid.clone()));
         let indexer = self.indexer();
         let e = match crate::abort::write(async {
@@ -5005,6 +5014,11 @@ impl Wallet {
 
     /// Decrypt the released signed TX, verify it, save it so it can be broadcast again until the
     /// broadcast deadline and broadcast it.
+    ///
+    /// With a broadcast deadline, a failed broadcast doesn't fail the refresh: the ACK released the
+    /// TX, which the sender may still broadcast, and the refresh broadcasts it again until the
+    /// deadline, failing the transfer if it isn't confirmed by then. Without one, the error is
+    /// returned and the transfer can only be failed once expired (see `fail_transfers`).
     async fn broadcast_received_tx(
         &mut self,
         transfer: &DbTransfer,
@@ -5012,6 +5026,7 @@ impl Wallet {
         signed_tx_hash: &str,
         sender_pubkey_hex: &str,
         recipient_seed: &[u8],
+        has_broadcast_deadline: bool,
     ) -> Result<(), Error> {
         let enc = general_purpose::STANDARD
             .decode(signed_tx_b64)
@@ -5029,8 +5044,17 @@ impl Wallet {
             })?;
         self.received_signed_txs
             .insert(self.get_receive_dir(transfer), tx_bytes);
-        self._broadcast_tx(tx).await?;
-        Ok(())
+        match self._broadcast_tx(tx).await {
+            Ok(_) => Ok(()),
+            Err(e) if has_broadcast_deadline => {
+                warn!(
+                    self.logger,
+                    "Failed to broadcast the released TX, will retry until the broadcast deadline: {e}"
+                );
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Broadcast again the signed TX released to a recipient, if saved, e.g. after it was evicted
@@ -5468,12 +5492,12 @@ impl Wallet {
 
         // the shared deadline for broadcasting the TX, after which (plus a confirmation margin)
         // the transfer is failed if the TX is not confirmed
+        let mut has_broadcast_deadline = false;
         if let Some(grace) = retention_grace {
-            updated_batch_transfer.broadcast_deadline = ActiveValue::Set(broadcast_deadline(
-                res.expires_at.as_deref(),
-                grace,
-                batch_transfer.expiration,
-            ));
+            let deadline =
+                broadcast_deadline(res.expires_at.as_deref(), grace, batch_transfer.expiration);
+            has_broadcast_deadline = deadline.is_some();
+            updated_batch_transfer.broadcast_deadline = ActiveValue::Set(deadline);
         }
 
         match (res.signed_tx, res.signed_tx_hash, res.sender_pk) {
@@ -5485,6 +5509,7 @@ impl Wallet {
                     &signed_tx_hash,
                     &sender_pubkey,
                     recipient_seed,
+                    has_broadcast_deadline,
                 )
                 .await?;
                 updated_batch_transfer.status =
@@ -8242,6 +8267,7 @@ impl Wallet {
                     &signed_tx_hash,
                     &sender_pubkey,
                     &recipient_seed,
+                    batch_transfer.broadcast_deadline.is_some() || deadline_changed,
                 )
                 .await?;
                 updated_batch_transfer.status =
@@ -8784,11 +8810,12 @@ impl Wallet {
             ._refresh_transfer_async(batch_transfer, db_data, &[], true)
             .await;
         let updated_batch_transfer = match refreshed {
-            Err(Error::MinFeeNotMet { txid: _ }) | Err(Error::MaxFeeExceeded { txid: _ }) => {
-                // an outgoing transfer keeps the ACKs the refresh stored
-                if incoming {
-                    self._rollback_transfer(savepoint);
-                }
+            // our own broadcast of an outgoing TX was refused for its fee. An incoming TX may
+            // still be broadcast by others (released by the sender proxy, or carried by a
+            // donation's consignment): it's handled below, failing the transfer only once expired
+            Err(Error::MinFeeNotMet { txid: _ }) | Err(Error::MaxFeeExceeded { txid: _ })
+                if !incoming =>
+            {
                 Ok(None)
             }
             // the sender proxy lost the operation or serves an invalid ACK signature: the
@@ -8937,6 +8964,12 @@ impl Wallet {
     /// A transfer in status [`TransferStatus::WaitingBroadcast`] can be failed only once expired:
     /// past its broadcast deadline plus the confirmation margin (sender-proxy ACK), else past its
     /// invoice expiration.
+    ///
+    /// If refreshing the transfer fails, the error is returned and the transfer is not failed
+    /// until it has expired, as the error could be transient. This includes a receive whose TX the
+    /// wallet's node refuses for its fee ([`Error::MinFeeNotMet`], [`Error::MaxFeeExceeded`]), as
+    /// the TX may still be broadcast elsewhere. The same fee errors don't prevent failing an
+    /// outgoing transfer.
     pub async fn fail_transfers(
         &mut self,
         online: Online,
@@ -13155,6 +13188,38 @@ pub(crate) mod send_end_tests {
             .with_header("content-type", "application/json")
             .with_body(body)
             .create()
+    }
+
+    const FEE_CAP: &[u8] = b"Fee exceeds maximum configured by user (maxfeerate)";
+
+    // an esplora that refuses every broadcast for its fee and knows no TX
+    fn fee_refusing_esplora() -> String {
+        let route = esplora_route(None);
+        fake_esplora(move |p| {
+            if p.ends_with("/tx") {
+                ("400 Bad Request", FEE_CAP.to_vec())
+            } else {
+                route(p)
+            }
+        })
+    }
+
+    // a TX that a sender with OPERATION_SEED releases to RECIPIENT_SEED: (signed_tx,
+    // signed_tx_hash, sender_pk)
+    fn released_tx() -> (String, String, String) {
+        let tx_bytes = raw_tx(&dummy_psbt().0);
+        let hash = hex::encode(sha256_digest(&tx_bytes));
+        let (k, h) =
+            Wallet::shared_key_and_hash(&OPERATION_SEED, &hex::encode(recipient_pubkey()), &hash)
+                .unwrap();
+        let b64 = general_purpose::STANDARD.encode(encrypt_blob(&tx_bytes, &k, &h).unwrap());
+        (b64, hash, sender_pk())
+    }
+
+    // the ack.post fields that release `released_tx()`
+    fn released_fields() -> String {
+        let (tx, hash, pk) = released_tx();
+        format!(r#","signed_tx":"{tx}","signed_tx_hash":"{hash}","sender_pk":"{pk}""#)
     }
 
     fn recipient(id: &str, used: bool, usable: bool) -> LocalRecipient {
@@ -18323,22 +18388,25 @@ pub(crate) mod send_end_tests {
     fn wait_broadcast_refuses_untrusted_expires_at() {
         let now = now().unix_timestamp();
         let expiration = now + 3600;
-        for (expires_at, expected) in [
-            (
-                expiration - i64::from(INVOICE_EXPIRATION_MARGIN_SECS),
-                Some(expiration - i64::from(INVOICE_EXPIRATION_MARGIN_SECS) + 100),
-            ),
-            (expiration + 1, None),
-            (i64::MAX - 100, None),
+        let accepted = expiration - i64::from(INVOICE_EXPIRATION_MARGIN_SECS);
+        // (released, expires_at, stored deadline, expected deadline)
+        for (released, expires_at, stored, expected) in [
+            (false, accepted, None, Some(accepted + 100)),
+            (false, expiration + 1, None, None),
+            (false, i64::MAX - 100, None, None),
+            (true, accepted, None, Some(accepted + 100)),
+            (true, expiration + 1, Some(now + 1000), Some(now + 1000)),
+            (true, expiration + 1, None, None),
         ] {
-            let (mut wallet, online) = setup_at(&fake_esplora(esplora_route(None)));
+            let (mut wallet, online) = setup_at(&fee_refusing_esplora());
             let mut server = mockito::Server::new();
             let _info = rpc_mock(&mut server, "server.info", INFO_BODY);
+            let release = if released { released_fields() } else { s!("") };
             let ack = rpc_mock(
                 &mut server,
                 "ack.post",
                 &format!(
-                    r#"{{"jsonrpc":"2.0","id":null,"result":{{"result":true,"expires_at":"{expires_at}"}}}}"#
+                    r#"{{"jsonrpc":"2.0","id":null,"result":{{"result":true,"expires_at":"{expires_at}"{release}}}}}"#
                 ),
             );
             let idx = seed_batch(
@@ -18351,6 +18419,7 @@ pub(crate) mod send_end_tests {
             let mut batch = DbBatchTransferActMod {
                 idx: ActiveValue::Set(idx),
                 operation_secret_key: ActiveValue::Set(Some(RECIPIENT_SEED.to_vec())),
+                broadcast_deadline: ActiveValue::Set(stored),
                 ..Default::default()
             };
             wallet.database.update_batch_transfer(&mut batch).unwrap();
@@ -18363,8 +18432,6 @@ pub(crate) mod send_end_tests {
                 .save_sender_transport_endpoint(transfer.idx, &server.url())
                 .unwrap();
             let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
-            assert_eq!(res[&idx].updated_status, None);
-            assert_eq!(status(&wallet, idx), TransferStatus::WaitingBroadcast);
             let saved = wallet
                 .database
                 .iter_batch_transfers()
@@ -18374,6 +18441,32 @@ pub(crate) mod send_end_tests {
                 .unwrap()
                 .broadcast_deadline;
             assert_eq!(saved, expected, "expires_at {expires_at}");
+            // with a deadline, the refused broadcast of the released TX is retried until then
+            if released && expected.is_some() {
+                assert_eq!(
+                    res[&idx],
+                    RefreshedTransfer {
+                        updated_status: Some(TransferStatus::WaitingConfirmations),
+                        failure: None,
+                    }
+                );
+                assert_eq!(status(&wallet, idx), TransferStatus::WaitingConfirmations);
+                assert!(
+                    wallet
+                        .received_signed_txs
+                        .contains_key(&wallet.get_receive_dir(&transfer))
+                );
+                continue;
+            }
+            assert_eq!(res[&idx].updated_status, None);
+            assert_eq!(status(&wallet, idx), TransferStatus::WaitingBroadcast);
+            if released {
+                assert!(
+                    matches!(res[&idx].failure, Some(Error::MaxFeeExceeded { .. })),
+                    "{res:?}"
+                );
+                continue;
+            }
             if expected.is_some() {
                 continue;
             }
@@ -18403,18 +18496,22 @@ pub(crate) mod send_end_tests {
         let now = now().unix_timestamp();
         let expiration = now + 3600;
         let accepted = expiration - i64::from(INVOICE_EXPIRATION_MARGIN_SECS);
-        for (expires_at, invoice_expiration, expected) in [
-            (accepted, Some(expiration), Some(accepted + 100)),
-            (expiration + 1, Some(expiration), None),
-            (accepted, None, None),
+        // (released, expires_at, invoice expiration, expected deadline)
+        for (released, expires_at, invoice_expiration, expected) in [
+            (false, accepted, Some(expiration), Some(accepted + 100)),
+            (false, expiration + 1, Some(expiration), None),
+            (false, accepted, None, None),
+            (true, accepted, Some(expiration), Some(accepted + 100)),
+            (true, expiration + 1, Some(expiration), None),
         ] {
-            let (mut wallet, _) = setup();
+            let (mut wallet, _) = setup_at(&fee_refusing_esplora());
             let mut server = mockito::Server::new();
+            let release = if released { released_fields() } else { s!("") };
             let _ack = rpc_mock(
                 &mut server,
                 "ack.post",
                 &format!(
-                    r#"{{"jsonrpc":"2.0","id":null,"result":{{"result":true,"expires_at":"{expires_at}"}}}}"#
+                    r#"{{"jsonrpc":"2.0","id":null,"result":{{"result":true,"expires_at":"{expires_at}"{release}}}}}"#
                 ),
             );
             let idx = seed_batch(
@@ -18450,15 +18547,104 @@ pub(crate) mod send_end_tests {
                 &RECIPIENT_SEED,
                 Some(100),
                 None,
-            ))
-            .unwrap()
-            .unwrap();
-            assert_eq!(res.status, TransferStatus::WaitingBroadcast);
+            ));
+            // the proxy accepts the ACK and releases the TX, the broadcast fails, and without a
+            // deadline ack_consignment returns the error
+            if released && expected.is_none() {
+                assert!(matches!(res, Err(Error::MaxFeeExceeded { .. })), "{res:?}");
+                continue;
+            }
+            let res = res.unwrap().unwrap();
+            let status = if released {
+                TransferStatus::WaitingConfirmations
+            } else {
+                TransferStatus::WaitingBroadcast
+            };
+            assert_eq!(res.status, status);
             assert_eq!(
                 res.broadcast_deadline, expected,
                 "expires_at {expires_at}, invoice expiration {invoice_expiration:?}"
             );
         }
+    }
+
+    // an abort that cuts the broadcast of a released TX keeps the receive, which sends it again
+    #[test]
+    fn released_tx_kept_when_an_abort_cuts_its_broadcast() {
+        let paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded = paths.clone();
+        let route = esplora_route(None);
+        let (mut wallet, online) = setup_at(&fake_esplora(move |p| {
+            recorded.lock().unwrap().push(p.to_string());
+            if p.ends_with("/tx") {
+                ("200 OK", b"ok".to_vec())
+            } else {
+                route(p)
+            }
+        }));
+        let now = now().unix_timestamp();
+        let mut server = mockito::Server::new();
+        let _info = rpc_mock(&mut server, "server.info", INFO_BODY);
+        let _ack = rpc_mock(
+            &mut server,
+            "ack.post",
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":null,"result":{{"result":true{}}}}}"#,
+                released_fields()
+            ),
+        );
+        let idx = seed_batch(
+            &wallet,
+            &"44".repeat(32),
+            TransferStatus::WaitingBroadcast,
+            true,
+            Some(now + 3600),
+        );
+        let mut batch = DbBatchTransferActMod {
+            idx: ActiveValue::Set(idx),
+            operation_secret_key: ActiveValue::Set(Some(RECIPIENT_SEED.to_vec())),
+            broadcast_deadline: ActiveValue::Set(Some(now + 1000)),
+            ..Default::default()
+        };
+        wallet.database.update_batch_transfer(&mut batch).unwrap();
+        let transfer = wallet.database.iter_transfers().unwrap().pop().unwrap();
+        let mut updated: DbTransferActMod = transfer.clone().into();
+        updated.proxy_transfer_id = ActiveValue::Set(Some(s!("transfer")));
+        updated.consignment_hash = ActiveValue::Set(Some("00".repeat(32)));
+        wallet.database.update_transfer(&mut updated).unwrap();
+        wallet
+            .save_sender_transport_endpoint(transfer.idx, &server.url())
+            .unwrap();
+        let sent = |paths: &Arc<std::sync::Mutex<Vec<String>>>| {
+            paths.lock().unwrap().iter().any(|p| p.ends_with("/tx"))
+        };
+
+        let c = std::rc::Rc::new(crate::AbortController::new());
+        crate::utils::ABORT_AT.with_borrow_mut(|a| *a = Some(("broadcast", c.clone())));
+        let res = block_on(wallet.with_abort(Some(c.signal()), async |w| {
+            w.refresh(online, None, vec![], true).await
+        }));
+        crate::utils::ABORT_AT.with_borrow_mut(|a| *a = None);
+        assert!(c.signal().aborted());
+        assert_eq!(res, Err(Error::Aborted));
+        assert_eq!(status(&wallet, idx), TransferStatus::WaitingConfirmations);
+        assert!(
+            wallet
+                .received_signed_txs
+                .contains_key(&wallet.get_receive_dir(&transfer))
+        );
+        assert!(!sent(&paths));
+
+        paths.lock().unwrap().clear();
+        let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+        assert_eq!(
+            res[&idx],
+            RefreshedTransfer {
+                updated_status: None,
+                failure: None,
+            }
+        );
+        assert!(sent(&paths));
     }
 
     #[test]
@@ -19359,6 +19545,7 @@ pub(crate) mod send_end_tests {
             &"00".repeat(32),
             &pk_hex,
             &[1; 32],
+            false,
         ));
 
         assert!(

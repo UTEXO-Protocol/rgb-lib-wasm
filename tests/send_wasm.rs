@@ -1672,7 +1672,29 @@ async fn min_fee_rate() {
     assert_eq!(fee, 510);
     end(&mut wallet, &online, &signed).await.unwrap();
     assert!(!txid.is_empty());
-    refresh(&mut rcv, &rcv_online).await;
+    // the last ACK releases the TX and the other receives get it from WaitingBroadcast: a refused
+    // broadcast fails none of them
+    reject_broadcasts("min relay fee not met");
+    for _ in 0..2 {
+        let res = rcv
+            .refresh(rcv_online.clone(), None, vec![], false)
+            .await
+            .unwrap();
+        assert!(res.values().all(|r| r.failure.is_none()), "{res:?}");
+    }
+    clear_rpc_hooks();
+    let receives: Vec<_> = rcv
+        .list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.kind == TransferKind::ReceiveWitness)
+        .collect();
+    assert_eq!(receives.len(), 5);
+    assert!(
+        receives
+            .iter()
+            .all(|t| t.status == TransferStatus::WaitingConfirmations)
+    );
     refresh(&mut wallet, &online).await;
     assert_eq!(
         status_of_send(&wallet, &txid),
