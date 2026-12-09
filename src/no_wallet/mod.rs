@@ -14,7 +14,8 @@ pub use inspection::{
     inspect_consignment, inspect_fascia,
 };
 pub(crate) use inspection::{
-    BundleSelection, bundle_info, consignment_inspection, fascia_inspection, parse_fascia,
+    BundleSelection, bundle_info, check_bundle_scripts, check_bundle_structure,
+    consignment_inspection, fascia_inspection, parse_fascia,
 };
 #[cfg(feature = "esplora")]
 pub use spv::{SpvProofFill, WitnessWithoutProof, fill_spv_proofs};

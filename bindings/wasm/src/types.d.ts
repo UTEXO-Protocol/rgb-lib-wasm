@@ -583,6 +583,7 @@ export interface RgbOperationInfo {
     committedTransitionCount: number;
     committedInputCount: number;
     transitions: RgbTransitionInfo[];
+    checkedSchema: AssetSchema | null;
 }
 
 export interface RgbInspection {

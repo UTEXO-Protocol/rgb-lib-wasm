@@ -83,21 +83,23 @@ pub(crate) fn block_on<F: std::future::Future>(f: F) -> F::Output {
         .block_on(f)
 }
 
-#[cfg(feature = "esplora")]
 use std::{
-    cmp::{Ordering, max, min},
-    collections::hash_map::Entry,
-};
-use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     hash::Hash,
     io::{self, Read, Write},
     num::NonZeroU32,
     path::{Path, PathBuf},
+    rc::Rc,
     str::FromStr,
     sync::Arc,
     time::Duration,
+};
+#[cfg(feature = "esplora")]
+use std::{
+    cmp::{Ordering, max, min},
+    collections::hash_map::Entry,
 };
 
 use crate::database::{memory_db::ActiveValue, rgb_store::MemRgbStore};
@@ -173,9 +175,9 @@ use rgbinvoice::{
     AddressPayload, Beneficiary, RgbInvoice, RgbInvoiceBuilder, RgbTransport, XChainNet,
 };
 use rgbstd::{
-    Amount, Assignments, ExposedSeal, GlobalStateType, Identity, KnownTransition, Layer1,
-    Operation, Opout as RgbOpout, OutputSeal, Precision, Schema, SecretSeal, Transition,
-    TransitionBundle, TransitionType, TypedAssigns,
+    Amount, Assignments, ExposedSeal, ExposedState as _, GlobalStateType, Identity,
+    KnownTransition, Layer1, Operation, Opout as RgbOpout, OutputSeal, Precision, RevealedState,
+    Schema, SecretSeal, Transition, TransitionBundle, TransitionType, TypedAssigns,
     containers::{
         Consignment, Contract, UniversalFile, ValidConsignment, ValidContract, ValidTransfer,
     },
@@ -199,9 +201,10 @@ use rgbstd::{
     },
     txout::{BlindSeal, ExplicitSeal, SealTxid, TxPtr, TxoSeal},
     validation::{
-        DbcProof, SchemaDefinition, SchemaRules, Status as ValidationStatus, ValidationConfig,
-        ValidationError, WitnessOrdProvider,
+        DbcProof, SchemaDefinition, SchemaRules, Status as ValidationStatus, StructurallyValid,
+        ValidationConfig, ValidationError, WitnessOrdProvider,
     },
+    vm::{ContractStateEvolve as _, OrdOpRef},
 };
 #[cfg(test)]
 use rgbstd::{Assign, stl::MediaType};
@@ -254,7 +257,8 @@ use crate::no_wallet::validation::{
 };
 use crate::no_wallet::{
     Outpoint, RgbBridgeLocationInfo, RgbRejectListInfo, beneficiary_from_script_buf, bundle_info,
-    fascia_inspection, parse_fascia, script_buf_from_recipient_id,
+    check_bundle_scripts, check_bundle_structure, fascia_inspection, parse_fascia,
+    script_buf_from_recipient_id,
 };
 #[cfg(feature = "esplora")]
 use crate::utils::INDEXER_PARALLEL_REQUESTS;
