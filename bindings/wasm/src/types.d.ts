@@ -734,7 +734,8 @@ export interface ValidationOptions {
 }
 
 export type WitnessValidationStatus =
-    | { mined: { height: number; timestamp: bigint } }
+    /** Hash of the block the SPV proof proves the witness in, or null. */
+    | { mined: { height: number; timestamp: bigint; blockHash: string | null } }
     | "tentative"
     | "ignored"
     | "archived";
@@ -747,7 +748,7 @@ export interface ValidatedWitness {
 
 export type ValidationWarning =
     | { unsafeHistory: { txids: string[] } }
-    | { invalidSpvProof: { bundle_id: string; txid: string } }
+    | { invalidSpvProof: { bundleId: string; txid: string } }
     | { other: { details: string } };
 
 export interface ConsignmentValidation {
