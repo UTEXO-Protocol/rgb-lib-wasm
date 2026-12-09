@@ -133,6 +133,15 @@ impl DbInvoice {
 }
 
 impl DbTransfer {
+    /// Whether the receive uses the out-of-band exchange: its invoice has no transports.
+    pub(crate) fn uses_out_of_band_exchange(&self) -> bool {
+        self.invoice_string
+            .as_deref()
+            .and_then(|s| RgbInvoice::from_str(s).ok())
+            .map(|invoice| invoice.transports.is_empty())
+            .unwrap_or(false)
+    }
+
     pub(crate) fn related_transfers(
         &self,
         asset_transfers: &[DbAssetTransfer],

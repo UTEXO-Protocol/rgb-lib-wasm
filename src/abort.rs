@@ -187,6 +187,12 @@ pub(crate) async fn end<T, E: From<Aborted>>(
     fut: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
     check()?;
+    finish(fut).await
+}
+
+/// Run the rest of a call out of reach of the signal, also when the signal already fired. The call
+/// then returns the result of that rest.
+pub(crate) async fn finish<F: Future>(fut: F) -> F::Output {
     with(|s| s.ended.set(true));
     shield(fut).await
 }

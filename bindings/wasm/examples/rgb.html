@@ -535,9 +535,12 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       return type;
     }
 
-    // the sender's own proxy, where the recipients post their ACK
-    function senderEndpoint() {
-      return parseEndpoints()[0] ?? 'rpc://127.0.0.1:3000/json-rpc';
+    // the sender's own proxy, where the proxy recipients post their ACK; null when every
+    // recipient is out-of-band
+    function senderEndpoint(recipientMap) {
+      const outOfBand = Object.values(recipientMap).flat()
+        .every((r) => (r.transportEndpoints ?? []).length === 0);
+      return outOfBand ? null : (parseEndpoints()[0] ?? 'rpc://127.0.0.1:3000/json-rpc');
     }
 
     function parseEndpoints() {
@@ -849,7 +852,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
         log('sendBegin (RGB)...', 'log-warn');
         const unsignedPsbt = (await state.wallet.sendBegin(
           state.online, recipientMap, donation, BigInt(feeRate), minConf,
-          Math.floor(Date.now() / 1000) + 3600, senderEndpoint(), null, false
+          Math.floor(Date.now() / 1000) + 3600, senderEndpoint(recipientMap), null, false
         )).psbt;
         document.getElementById('send-rgb-unsigned-psbt').value = unsignedPsbt;
         showResult('send-rgb-output', 'send-rgb-result', 'Unsigned PSBT created. Proceed to Sign.');
@@ -915,7 +918,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
         log('send RGB (auto) begin...', 'log-warn');
         const unsignedPsbt = (await state.wallet.sendBegin(
           state.online, recipientMap, donation, BigInt(feeRate), minConf,
-          Math.floor(Date.now() / 1000) + 3600, senderEndpoint(), null, false
+          Math.floor(Date.now() / 1000) + 3600, senderEndpoint(recipientMap), null, false
         )).psbt;
         document.getElementById('send-rgb-unsigned-psbt').value = unsignedPsbt;
 

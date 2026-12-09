@@ -8,7 +8,6 @@ pub(crate) const MEDIA_DIR: &str = "media_files";
 
 /// Seconds a deadline must have passed on the local clock before the proxy deadline counts as
 /// passed. It matches the proxy's timestamp tolerance.
-#[cfg(feature = "esplora")]
 pub(crate) const PROXY_CLOCK_SKEW_MARGIN_SECS: u32 = 300;
 
 /// Minimum seconds between an outgoing operation's expiration and the earliest invoice expiration
@@ -619,9 +618,11 @@ pub struct Recipient {
     pub witness_data: Option<WitnessData>,
     /// RGB assignment
     pub assignment: Assignment,
-    /// Transport endpoints (at most 1, as each proxy enforces the invoice quota on its own)
+    /// Transport endpoints (at most 1, as each proxy enforces the invoice quota on its own). An
+    /// empty list selects the out-of-band exchange.
     pub transport_endpoints: Vec<String>,
-    /// Recipient's Ed25519 public key (hex-encoded), taken from the invoice `pk` field.
+    /// Recipient's Ed25519 public key (hex-encoded), taken from the invoice `pk` field. Ignored
+    /// for an out-of-band recipient.
     pub public_key: Option<String>,
     /// The recipient's consignment/media encryption preference, taken from the invoice `enc`
     /// field. This is not a choice of the sender, who must honor it.
@@ -629,7 +630,8 @@ pub struct Recipient {
     /// The invoice expiration (UNIX timestamp, seconds), taken from the invoice.
     ///
     /// The transfer cannot be created after it and the operation expiration needs to leave the
-    /// time to detect the ACK and broadcast the TX before it.
+    /// time to detect the ACK and broadcast the TX before it. Ignored for an out-of-band
+    /// recipient.
     pub expiration_timestamp: Option<u64>,
 }
 
@@ -673,7 +675,7 @@ pub struct WitnessData {
     /// The Bitcoin amount (in sats) to send to the recipient
     #[serde(deserialize_with = "from_str_or_number_mandatory")]
     pub amount_sat: u64,
-    /// An optional blinding
+    /// An optional blinding, only for an out-of-band recipient. `None` gives a random one.
     #[serde(deserialize_with = "from_str_or_number_optional")]
     pub blinding: Option<u64>,
 }
@@ -838,8 +840,6 @@ pub(crate) struct ReceivedConsignmentMeta {
     pub(crate) sender_pubkey: String,
     pub(crate) consignment_hash: String,
     pub(crate) batch: bool,
-    /// History TXs that must reach the safe height before the ACK
-    pub(crate) unsafe_txids: BTreeSet<String>,
 }
 
 /// An RGB transfer.
@@ -1362,6 +1362,8 @@ pub struct Wallet {
     pub(crate) received_valid_consignments: HashMap<String, ValidTransfer>,
     /// Proxy data of each received consignment. Key: receive dir of the transfer
     pub(crate) received_consignment_meta: HashMap<String, ReceivedConsignmentMeta>,
+    /// History TXs that must reach the safe height before the ACK. Key: receive dir of the transfer
+    pub(crate) received_unsafe_txids: HashMap<String, BTreeSet<String>>,
     /// Signed TX released by the sender proxy. Key: receive dir of the transfer
     pub(crate) received_signed_txs: HashMap<String, Vec<u8>>,
     /// Received mints, as checked. Key: receive dir of the transfer
@@ -1559,6 +1561,7 @@ impl Wallet {
             received_consignments: HashMap::new(),
             received_valid_consignments: HashMap::new(),
             received_consignment_meta: HashMap::new(),
+            received_unsafe_txids: HashMap::new(),
             received_signed_txs: HashMap::new(),
             received_mints: HashMap::new(),
             media: HashMap::new().into(),
@@ -1676,11 +1679,6 @@ impl Wallet {
         if transport_endpoints.iter().any(String::is_empty) {
             return Err(Error::InvalidTransportEndpoints {
                 details: s!("transport endpoints cannot be empty strings"),
-            });
-        }
-        if transport_endpoints.is_empty() {
-            return Err(Error::InvalidTransportEndpoints {
-                details: s!("must provide at least a transport endpoint"),
             });
         }
         let max_transport_endpoints = max_transport_endpoints();
@@ -2026,6 +2024,27 @@ impl Wallet {
                 mime: ActiveValue::Set(mime),
             })?,
         })
+    }
+
+    /// The given media, by digest, of the attachments the wallet does not have. `None` when one
+    /// is missing.
+    pub(crate) fn match_media(
+        &self,
+        attachments: Vec<Attachment>,
+        media: &[Vec<u8>],
+    ) -> Option<HashMap<String, Vec<u8>>> {
+        let mut new_media = HashMap::new();
+        for attachment in attachments {
+            let digest = hex::encode(attachment.digest);
+            if self.media.borrow().contains_key(&digest) {
+                continue;
+            }
+            let bytes = media
+                .iter()
+                .find(|b| hex::encode(sha256_digest(b)) == digest)?;
+            new_media.insert(digest, bytes.clone());
+        }
+        Some(new_media)
     }
 
     pub(crate) fn extract_attachments(
@@ -3265,7 +3284,8 @@ impl Wallet {
     /// - A send, burn, link or mint gives the consignment the wallet sent.
     /// - A blind or witness receive gives the consignment the wallet received and validated. It
     ///   gives it while pending and after settlement, also for a mint that waits for its lock.
-    /// - A receive gives `None` before its consignment arrives and when it failed.
+    /// - A receive gives `None` before its consignment arrives and when it failed. A failed
+    ///   out-of-band receive gives the bytes it was given.
     /// - An issuance gives the contract.
     /// - An inflation gives `None`.
     ///
@@ -3304,8 +3324,11 @@ impl Wallet {
                     .received_consignments
                     .get(&self.get_receive_dir(transfer));
                 match batch_transfer.status {
-                    // a failed receive can keep bytes the wallet did not validate
-                    TransferStatus::Failed => None,
+                    // A failed receive can keep bytes the wallet did not validate. A failed
+                    // out-of-band receive gives the bytes it was given.
+                    TransferStatus::Failed => bytes
+                        .filter(|_| transfer.uses_out_of_band_exchange())
+                        .cloned(),
                     // only a checked mint that waits for its lock has validated bytes
                     TransferStatus::Initiated | TransferStatus::WaitingCounterparty => bytes
                         .filter(|b| {
@@ -3471,23 +3494,11 @@ impl Wallet {
 
         let mut runtime = self.rgb_runtime()?;
         let attachments = self.extract_attachments(&runtime, &valid_contract, asset_schema)?;
-        let mut provided: HashMap<String, Vec<u8>> = media
-            .into_iter()
-            .map(|m| (hex::encode(sha256_digest(&m)), m))
-            .collect();
-        let mut new_media = HashMap::new();
-        for attachment in attachments {
-            let digest = hex::encode(attachment.digest);
-            if self.media.borrow().contains_key(&digest) || new_media.contains_key(&digest) {
-                continue;
-            }
-            let Some(bytes) = provided.remove(&digest) else {
-                return Err(Error::InvalidAttachments {
+        let new_media =
+            self.match_media(attachments, &media)
+                .ok_or_else(|| Error::InvalidAttachments {
                     details: s!("media defined by the contract was not provided"),
-                });
-            };
-            new_media.insert(digest, bytes);
-        }
+                })?;
         self.save_new_asset_internal(&mut runtime, asset_schema, valid_contract, None)?;
         drop(runtime);
         self.update_backup_info(false)?;
@@ -4105,6 +4116,7 @@ impl Wallet {
         address: Option<String>,
     ) -> Result<ReceiveDataInternal, Error> {
         let encryption = encryption.unwrap_or(Encryption::Required);
+        let out_of_band = transport_endpoints.is_empty();
 
         // A reusable invoice needs proxies to keep its transfers apart.
         // The seal blinding from both parties' keys identifies the outputs of each transfer.
@@ -4113,7 +4125,7 @@ impl Wallet {
                 details: s!("must be at least 1"),
             });
         }
-        if transport_endpoints.is_empty() && quota > 1 {
+        if out_of_band && quota > 1 {
             return Err(Error::InvalidQuota {
                 details: s!("a reusable invoice requires transport endpoints"),
             });
@@ -4126,7 +4138,7 @@ impl Wallet {
                 details: s!("only witness receives can reuse an address"),
             });
         }
-        if reused_address && transport_endpoints.is_empty() {
+        if reused_address && out_of_band {
             return Err(Error::UnsupportedAddressReuse {
                 details: s!("a witness receive reusing an address requires transport endpoints"),
             });
@@ -4148,84 +4160,92 @@ impl Wallet {
 
         #[cfg(not(feature = "esplora"))]
         {
-            let _ = online;
-            return Err(Error::Offline);
+            let _ = &online;
+            if !out_of_band {
+                return Err(Error::Offline);
+            }
         }
         #[cfg(feature = "esplora")]
-        {
-            let online = online.ok_or(Error::OnlineNeeded)?;
+        if let Some(online) = online {
             self.check_online(online)?;
+        } else if !out_of_band {
+            return Err(Error::OnlineNeeded);
+        }
 
-            let (beneficiary, recipient_type_full, blind_seal, address) = match recipient_type {
-                RecipientType::Blind => {
-                    let mut unspents: Vec<LocalUnspent> = self.database.get_rgb_allocations(
-                        self.database.get_unspent_txos(vec![])?,
-                        None,
-                        None,
-                        None,
-                        None,
-                    )?;
+        let (beneficiary, recipient_type_full, blind_seal, address) = match recipient_type {
+            RecipientType::Blind => {
+                let mut unspents: Vec<LocalUnspent> = self.database.get_rgb_allocations(
+                    self.database.get_unspent_txos(vec![])?,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+                unspents.retain(|u| {
+                    !(u.rgb_allocations
+                        .iter()
+                        .any(|a| !a.incoming && a.status.waiting_counterparty()))
+                });
+                // A UTXO holds at most one mint right of an asset.
+                if let (Assignment::MintRight, Some(aid)) = (&assignment, &asset_id) {
+                    let invoiced = self.database.get_mint_right_invoice_utxos(aid)?;
                     unspents.retain(|u| {
-                        !(u.rgb_allocations
-                            .iter()
-                            .any(|a| !a.incoming && a.status.waiting_counterparty()))
+                        !invoiced.contains(&u.utxo.outpoint())
+                            && !u.rgb_allocations.iter().any(|a| {
+                                a.incoming
+                                    && !a.txo_spent
+                                    && !a.status.failed()
+                                    && a.asset_id.as_deref() == Some(aid.as_str())
+                                    && a.assignment == Assignment::MintRight
+                            })
                     });
-                    // A UTXO holds at most one mint right of an asset.
-                    if let (Assignment::MintRight, Some(aid)) = (&assignment, &asset_id) {
-                        let invoiced = self.database.get_mint_right_invoice_utxos(aid)?;
-                        unspents.retain(|u| {
-                            !invoiced.contains(&u.utxo.outpoint())
-                                && !u.rgb_allocations.iter().any(|a| {
-                                    a.incoming
-                                        && !a.txo_spent
-                                        && !a.status.failed()
-                                        && a.asset_id.as_deref() == Some(aid.as_str())
-                                        && a.assignment == Assignment::MintRight
-                                })
-                        });
-                    }
-                    // The blinded UTXO needs one allocation for each transfer.
-                    let max_allocations = self.max_utxo_allocations() - quota;
-                    let utxo = self.get_utxo(&[], Some(&unspents), true, Some(max_allocations))?;
-                    let unblinded_utxo = utxo.outpoint();
-                    debug!(
-                        self.logger,
-                        "Blinding outpoint '{}'",
-                        unblinded_utxo.to_string()
-                    );
-                    let blind_seal = self.get_blind_seal(utxo.clone()).transmutate();
-                    let beneficiary = Beneficiary::BlindedSeal(blind_seal.conceal());
-                    let recipient_type_full = RecipientTypeFull::Blind { unblinded_utxo };
-                    (beneficiary, recipient_type_full, Some(blind_seal), None)
                 }
-                RecipientType::Witness => {
-                    let address = match &address {
-                        Some(a) => self.check_reused_address(a)?,
-                        None => self.get_new_address()?,
-                    };
-                    let beneficiary = beneficiary_from_script_buf(address.script_pubkey());
-                    let recipient_type_full = RecipientTypeFull::Witness { vout: None };
-                    (beneficiary, recipient_type_full, None, Some(address))
-                }
-            };
+                // The blinded UTXO needs one allocation for each transfer.
+                let max_allocations = self.max_utxo_allocations() - quota;
+                let utxo = self.get_utxo(&[], Some(&unspents), true, Some(max_allocations))?;
+                let unblinded_utxo = utxo.outpoint();
+                debug!(
+                    self.logger,
+                    "Blinding outpoint '{}'",
+                    unblinded_utxo.to_string()
+                );
+                let blind_seal = self.get_blind_seal(utxo.clone()).transmutate();
+                let beneficiary = Beneficiary::BlindedSeal(blind_seal.conceal());
+                let recipient_type_full = RecipientTypeFull::Blind { unblinded_utxo };
+                (beneficiary, recipient_type_full, Some(blind_seal), None)
+            }
+            RecipientType::Witness => {
+                let address = match &address {
+                    Some(a) => self.check_reused_address(a)?,
+                    None => self.get_new_address()?,
+                };
+                let beneficiary = beneficiary_from_script_buf(address.script_pubkey());
+                let recipient_type_full = RecipientTypeFull::Witness { vout: None };
+                (beneficiary, recipient_type_full, None, Some(address))
+            }
+        };
 
-            let network: ChainNet = self.bitcoin_network().into();
-            let beneficiary = XChainNet::with(network, beneficiary);
-            let recipient_id = beneficiary.to_string();
-            debug!(self.logger, "Recipient ID: {recipient_id}");
-            let earlier_receives_to_share = if reused_address {
-                self.earlier_witness_receives_to_share(&recipient_id)?
-            } else {
-                vec![]
-            };
-            let (schema, contract_id) = if let Some(aid) = asset_id.clone() {
-                let asset = self.database.check_asset_exists(aid.clone())?;
-                let contract_id = ContractId::from_str(&aid).expect("invalid contract ID");
-                (Some(asset.schema), Some(contract_id))
-            } else {
-                (None, None)
-            };
+        let network: ChainNet = self.bitcoin_network().into();
+        let beneficiary = XChainNet::with(network, beneficiary);
+        let recipient_id = beneficiary.to_string();
+        debug!(self.logger, "Recipient ID: {recipient_id}");
+        let earlier_receives_to_share = if reused_address {
+            self.earlier_witness_receives_to_share(&recipient_id)?
+        } else {
+            vec![]
+        };
+        let (schema, contract_id) = if let Some(aid) = asset_id.clone() {
+            let asset = self.database.check_asset_exists(aid.clone())?;
+            let contract_id = ContractId::from_str(&aid).expect("invalid contract ID");
+            (Some(asset.schema), Some(contract_id))
+        } else {
+            (None, None)
+        };
 
+        #[cfg(feature = "esplora")]
+        let endpoints = if out_of_band {
+            vec![]
+        } else {
             self.check_transport_endpoints(&transport_endpoints)?;
             let mut transport_endpoints_dedup = transport_endpoints.clone();
             transport_endpoints_dedup.sort();
@@ -4239,72 +4259,80 @@ impl Wallet {
             for endpoint_str in &transport_endpoints {
                 endpoints.push(self.convert_transport_endpoint_url(endpoint_str)?);
             }
+            endpoints
+        };
+        #[cfg(not(feature = "esplora"))]
+        let endpoints: Vec<String> = vec![];
 
-            let mut invoice_builder = RgbInvoiceBuilder::new(beneficiary);
-            if let Some(schema) = schema {
-                invoice_builder = invoice_builder.set_schema(schema.into());
-            }
-            if let Some(contract_id) = contract_id {
-                invoice_builder = invoice_builder.set_contract(contract_id);
-            }
+        let mut invoice_builder = RgbInvoiceBuilder::new(beneficiary);
+        if let Some(schema) = schema {
+            invoice_builder = invoice_builder.set_schema(schema.into());
+        }
+        if let Some(contract_id) = contract_id {
+            invoice_builder = invoice_builder.set_contract(contract_id);
+        }
+        if !out_of_band {
             let transports: Vec<&str> = transport_endpoints.iter().map(AsRef::as_ref).collect();
             invoice_builder = invoice_builder.add_transports(transports).unwrap();
-            let detected_assignment = match (&assignment, schema) {
-                (
-                    Assignment::Fungible(amt),
-                    Some(AssetSchema::Nia) | Some(AssetSchema::Ifa) | Some(AssetSchema::Bfa) | None,
-                ) => {
-                    invoice_builder = invoice_builder.set_amount_raw(*amt);
-                    invoice_builder = invoice_builder.set_assignment_name(RGB_STATE_ASSET_OWNER);
-                    assignment
-                }
-                (Assignment::Any, Some(AssetSchema::Nia)) => {
-                    invoice_builder = invoice_builder.set_assignment_name(RGB_STATE_ASSET_OWNER);
-                    Assignment::Fungible(0)
-                }
-                (Assignment::InflationRight(amt), Some(AssetSchema::Ifa)) => {
-                    invoice_builder = invoice_builder.set_amount_raw(*amt);
-                    invoice_builder =
-                        invoice_builder.set_assignment_name(RGB_STATE_INFLATION_ALLOWANCE);
-                    assignment
-                }
-                (Assignment::LinkRight, Some(AssetSchema::Ifa) | Some(AssetSchema::Bfa)) => {
-                    invoice_builder = invoice_builder.set_void();
-                    invoice_builder = invoice_builder.set_assignment_name(RGB_STATE_LINK_RIGHT);
-                    assignment
-                }
-                (Assignment::MintRight, Some(AssetSchema::Bfa)) => {
-                    invoice_builder = invoice_builder.set_void();
-                    invoice_builder = invoice_builder.set_assignment_name(RGB_STATE_MINT_RIGHT);
-                    assignment
-                }
-                (Assignment::Any, _) => Assignment::Any,
-                _ => return Err(Error::InvalidAssignment),
-            };
-            let created_at = now().unix_timestamp();
-            if expiration_timestamp < created_at
-                || expiration_timestamp > created_at + i64::from(MAX_EXPIRATION_SECS)
-            {
-                return Err(Error::InvalidExpiration);
+        }
+        let detected_assignment = match (&assignment, schema) {
+            (
+                Assignment::Fungible(amt),
+                Some(AssetSchema::Nia) | Some(AssetSchema::Ifa) | Some(AssetSchema::Bfa) | None,
+            ) => {
+                invoice_builder = invoice_builder.set_amount_raw(*amt);
+                invoice_builder = invoice_builder.set_assignment_name(RGB_STATE_ASSET_OWNER);
+                assignment
             }
-            invoice_builder = invoice_builder.set_expiry_timestamp(expiration_timestamp);
+            (Assignment::Any, Some(AssetSchema::Nia)) => {
+                invoice_builder = invoice_builder.set_assignment_name(RGB_STATE_ASSET_OWNER);
+                Assignment::Fungible(0)
+            }
+            (Assignment::InflationRight(amt), Some(AssetSchema::Ifa)) => {
+                invoice_builder = invoice_builder.set_amount_raw(*amt);
+                invoice_builder =
+                    invoice_builder.set_assignment_name(RGB_STATE_INFLATION_ALLOWANCE);
+                assignment
+            }
+            (Assignment::LinkRight, Some(AssetSchema::Ifa) | Some(AssetSchema::Bfa)) => {
+                invoice_builder = invoice_builder.set_void();
+                invoice_builder = invoice_builder.set_assignment_name(RGB_STATE_LINK_RIGHT);
+                assignment
+            }
+            (Assignment::MintRight, Some(AssetSchema::Bfa)) => {
+                invoice_builder = invoice_builder.set_void();
+                invoice_builder = invoice_builder.set_assignment_name(RGB_STATE_MINT_RIGHT);
+                assignment
+            }
+            (Assignment::Any, _) => Assignment::Any,
+            _ => return Err(Error::InvalidAssignment),
+        };
+        let created_at = now().unix_timestamp();
+        if expiration_timestamp < created_at
+            || expiration_timestamp > created_at + i64::from(MAX_EXPIRATION_SECS)
+        {
+            return Err(Error::InvalidExpiration);
+        }
+        invoice_builder = invoice_builder.set_expiry_timestamp(expiration_timestamp);
 
-            // the per-operation Ed25519 key: the invoice carries its public key and the
-            // encryption preference
-            let recipient_sk = crate::encryption::gen_ed25519();
-            let recipient_vk = recipient_sk.verifying_key();
-            invoice_builder = invoice_builder.set_public_key(recipient_vk.to_bytes());
-            invoice_builder = invoice_builder.set_encryption(encryption.into());
+        // the per-operation Ed25519 key: the invoice carries its public key and the
+        // encryption preference
+        let recipient_sk = crate::encryption::gen_ed25519();
+        let recipient_vk = recipient_sk.verifying_key();
+        invoice_builder = invoice_builder.set_public_key(recipient_vk.to_bytes());
+        invoice_builder = invoice_builder.set_encryption(encryption.into());
 
-            let invoice_string = invoice_builder.finish().to_string();
+        let invoice_string = invoice_builder.finish().to_string();
 
-            // for a blind receive, the invoice expiration plus the longest retention grace among
-            // the proxies, until which a transfer to the invoice can still be downloaded
-            let mut retention_deadline: Option<i64> = None;
-            // Expiration plus the longest retention grace of the invoice proxies, for all recipient types.
-            let mut proxies_retention_deadline: Option<i64> = None;
+        // Expiration plus the longest retention grace of the invoice proxies, for all recipient types.
+        #[cfg(feature = "esplora")]
+        let mut proxies_retention_deadline: Option<i64> = None;
+        #[cfg(not(feature = "esplora"))]
+        let proxies_retention_deadline: Option<i64> = None;
 
-            // reserve the invoice on the proxies
+        // reserve the invoice on the proxies; skipped for the out-of-band exchange
+        #[cfg(feature = "esplora")]
+        if !out_of_band {
             let recipient_pk = hex::encode(recipient_vk.to_bytes());
             let invoice_id = invoice_id(&recipient_id, &recipient_pk);
             let reservation_expiration = expiration_timestamp.to_string();
@@ -4364,51 +4392,51 @@ impl Wallet {
                     Error::NoValidTransportEndpoint
                 });
             }
-            if matches!(recipient_type_full, RecipientTypeFull::Blind { .. }) {
-                retention_deadline = proxies_retention_deadline;
-            }
-            // The retention deadline must also pass on the proxy clocks.
-            let invoice_deadline = proxies_retention_deadline
-                .filter(|_| quota > 1)
-                .map(|d| d.saturating_add(i64::from(PROXY_CLOCK_SKEW_MARGIN_SECS)));
-
-            // A reusable invoice or a reused address shares the recipient ID between transfers.
-            // The unique invoice key gives each receive its own dir.
-            let receive_dir = (quota > 1 || reused_address).then(|| {
-                format!(
-                    "{}_{}",
-                    self.normalize_recipient_id(&recipient_id),
-                    hex::encode(&recipient_vk.to_bytes()[..8])
-                )
-            });
-
-            Ok(ReceiveDataInternal {
-                asset_id,
-                detected_assignment,
-                receive_amount_policy,
-                invoice_string,
-                recipient_id,
-                endpoints,
-                created_at,
-                expiration_timestamp,
-                recipient_type_full,
-                blind_seal,
-                script_pubkey: address.as_ref().map(BdkAddress::script_pubkey),
-                operation_secret_key: recipient_sk.to_bytes().to_vec(),
-                recipient_pubkey: recipient_vk.to_bytes().to_vec(),
-                encryption,
-                retention_deadline,
-                quota,
-                invoice_deadline,
-                receive_dir,
-                address: address.map(|a| a.to_string()),
-                earlier_receives_to_share,
-            })
         }
+        // for a blind receive, the invoice expiration plus the longest retention grace among
+        // the proxies, until which a transfer to the invoice can still be downloaded
+        let retention_deadline = proxies_retention_deadline
+            .filter(|_| matches!(recipient_type_full, RecipientTypeFull::Blind { .. }));
+        // The retention deadline must also pass on the proxy clocks.
+        let invoice_deadline = proxies_retention_deadline
+            .filter(|_| quota > 1)
+            .map(|d| d.saturating_add(i64::from(PROXY_CLOCK_SKEW_MARGIN_SECS)));
+
+        // A reusable invoice or a reused address shares the recipient ID between transfers.
+        // The unique invoice key gives each receive its own dir.
+        let receive_dir = (quota > 1 || reused_address).then(|| {
+            format!(
+                "{}_{}",
+                self.normalize_recipient_id(&recipient_id),
+                hex::encode(&recipient_vk.to_bytes()[..8])
+            )
+        });
+
+        Ok(ReceiveDataInternal {
+            asset_id,
+            detected_assignment,
+            receive_amount_policy,
+            invoice_string,
+            recipient_id,
+            endpoints,
+            created_at,
+            expiration_timestamp,
+            recipient_type_full,
+            blind_seal,
+            script_pubkey: address.as_ref().map(BdkAddress::script_pubkey),
+            operation_secret_key: recipient_sk.to_bytes().to_vec(),
+            recipient_pubkey: recipient_vk.to_bytes().to_vec(),
+            encryption,
+            retention_deadline,
+            quota,
+            invoice_deadline,
+            receive_dir,
+            address: address.map(|a| a.to_string()),
+            earlier_receives_to_share,
+        })
     }
 
     /// Parse an address to reuse. It must be a revealed address of the colored keychain.
-    #[cfg(feature = "esplora")]
     pub(crate) fn check_reused_address(&self, address: &str) -> Result<BdkAddress, Error> {
         let address = parse_address_str(address, self.bitcoin_network()).map_err(|e| {
             Error::CannotReuseAddress {
@@ -4439,7 +4467,6 @@ impl Wallet {
 
     /// The earlier witness receives on `recipient_id` that do not share it yet.
     /// An earlier out-of-band receive cannot tell the transfers apart: it refuses the address.
-    #[cfg(feature = "esplora")]
     pub(crate) fn earlier_witness_receives_to_share(
         &self,
         recipient_id: &str,
@@ -4569,13 +4596,16 @@ impl Wallet {
     /// invoice and the transfer.
     ///
     /// Each endpoint in the provided `transport_endpoints` list will be used as RGB data exchange
-    /// medium. The list needs exactly 1 endpoint, as each proxy enforces the invoice quota on its
+    /// medium. The list takes at most 1 endpoint, as each proxy enforces the invoice quota on its
     /// own. An invalid endpoint string causes an error. A valid endpoint string encodes an
     /// [`RgbTransport`](https://docs.rs/rgb-invoicing/latest/rgbinvoice/enum.RgbTransport.html).
     /// At the moment the only supported variant is JsonRpc (e.g. `rpc://127.0.0.1` or
     /// `rpcs://example.com`).
     ///
-    /// The wallet reserves the invoice on each endpoint, so it needs to be online.
+    /// An empty list selects the out-of-band exchange: the wallet does not reserve the invoice and
+    /// does not need to be online, and the consignment comes through
+    /// `provide_out_of_band_consignment`. Otherwise the wallet reserves the invoice on the
+    /// endpoint, so it needs to be online.
     ///
     /// The `min_confirmations` number determines the minimum number of confirmations needed for
     /// the transaction anchoring the transfer for it to be considered final and move (while
@@ -4681,13 +4711,16 @@ impl Wallet {
     /// invoice and the transfer.
     ///
     /// Each endpoint in the provided `transport_endpoints` list will be used as RGB data exchange
-    /// medium. The list needs exactly 1 endpoint, as each proxy enforces the invoice quota on its
+    /// medium. The list takes at most 1 endpoint, as each proxy enforces the invoice quota on its
     /// own. An invalid endpoint string causes an error. A valid endpoint string encodes an
     /// [`RgbTransport`](https://docs.rs/rgb-invoicing/latest/rgbinvoice/enum.RgbTransport.html).
     /// At the moment the only supported variant is JsonRpc (e.g. `rpc://127.0.0.1` or
     /// `rpcs://example.com`).
     ///
-    /// The wallet reserves the invoice on each endpoint, so it needs to be online.
+    /// An empty list selects the out-of-band exchange: the wallet does not reserve the invoice and
+    /// does not need to be online, and the consignment comes through
+    /// `provide_out_of_band_consignment`. Otherwise the wallet reserves the invoice on the
+    /// endpoint, so it needs to be online.
     ///
     /// The `min_confirmations` number determines the minimum number of confirmations needed for
     /// the transaction anchoring the transfer for it to be considered final and move (while
@@ -4874,6 +4907,7 @@ pub(crate) struct Checkpoint {
     transfer_artifacts: HashMap<String, TransferArtifacts>,
     received_consignments: HashMap<String, Vec<u8>>,
     received_consignment_meta: HashMap<String, ReceivedConsignmentMeta>,
+    received_unsafe_txids: HashMap<String, BTreeSet<String>>,
     received_signed_txs: HashMap<String, Vec<u8>>,
     received_mints: HashMap<String, ReceivedMint>,
     media: HashMap<String, Vec<u8>>,
@@ -5000,6 +5034,7 @@ impl Wallet {
             transfer_artifacts: self.transfer_artifacts.clone(),
             received_consignments: self.received_consignments.clone(),
             received_consignment_meta: self.received_consignment_meta.clone(),
+            received_unsafe_txids: self.received_unsafe_txids.clone(),
             received_signed_txs: self.received_signed_txs.clone(),
             received_mints: self.received_mints.clone(),
             media: self.media.borrow().clone(),
@@ -5062,6 +5097,7 @@ impl Wallet {
         // Restore received consignments
         self.received_consignments = snapshot.received_consignments;
         self.received_consignment_meta = snapshot.received_consignment_meta;
+        self.received_unsafe_txids = snapshot.received_unsafe_txids;
         self.received_signed_txs = snapshot.received_signed_txs;
         self.received_mints = snapshot.received_mints;
         self.media = snapshot.media.into();
@@ -5136,6 +5172,7 @@ impl Wallet {
             transfer_artifacts: self.transfer_artifacts.clone(),
             received_consignments: self.received_consignments.clone(),
             received_consignment_meta: self.received_consignment_meta.clone(),
+            received_unsafe_txids: self.received_unsafe_txids.clone(),
             received_signed_txs: self.received_signed_txs.clone(),
             received_mints: self.received_mints.clone(),
             media: self.media.borrow().clone(),
@@ -5157,6 +5194,7 @@ impl Wallet {
         self.transfer_artifacts = cp.transfer_artifacts;
         self.received_consignments = cp.received_consignments;
         self.received_consignment_meta = cp.received_consignment_meta;
+        self.received_unsafe_txids = cp.received_unsafe_txids;
         self.received_signed_txs = cp.received_signed_txs;
         self.received_mints = cp.received_mints;
         self.media = cp.media.into();
@@ -5612,6 +5650,7 @@ pub(crate) mod test_wallet {
             received_consignments: HashMap::new(),
             received_valid_consignments: HashMap::new(),
             received_consignment_meta: HashMap::new(),
+            received_unsafe_txids: HashMap::new(),
             received_signed_txs: HashMap::new(),
             received_mints: HashMap::new(),
             media: HashMap::new().into(),
@@ -5678,6 +5717,7 @@ pub(crate) mod test_wallet {
             "transfer_artifacts": wallet.transfer_artifacts,
             "received_consignments": wallet.received_consignments,
             "received_consignment_meta": wallet.received_consignment_meta,
+            "received_unsafe_txids": wallet.received_unsafe_txids,
             "received_signed_txs": wallet.received_signed_txs,
             "received_mints": wallet.received_mints,
             "media": wallet.media,
@@ -6244,6 +6284,37 @@ mod keys_and_settings_tests {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32"), not(feature = "esplora")))]
+mod receive_offline_tests {
+    use super::test_wallet::make_test_wallet;
+    use super::*;
+
+    #[test]
+    fn out_of_band_receive_without_esplora() {
+        let mut wallet = make_test_wallet();
+        let exp = now().unix_timestamp() as u64 + 100_000;
+        let mut receive = |endpoints: Vec<String>| {
+            crate::block_on(wallet.witness_receive(
+                None,
+                None,
+                Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
+                exp,
+                endpoints,
+                1,
+                None,
+                None,
+                None,
+            ))
+        };
+        assert!(receive(vec![]).is_ok());
+        assert!(matches!(
+            receive(vec![s!("rpc://127.0.0.1")]),
+            Err(Error::Offline)
+        ));
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "esplora"))]
 mod receive_expiration_tests {
     use super::test_wallet::{add_fake_txos, make_test_wallet};
@@ -6586,8 +6657,7 @@ mod receive_expiration_tests {
             ),
             other => panic!("unexpected {:?}", other.err()),
         }
-        let mut oob = receive_at(&mut wallet, endpoints.clone(), witness, None).unwrap();
-        oob.endpoints = vec![];
+        let oob = receive_at(&mut wallet, vec![], witness, None).unwrap();
         wallet.store_receive_transfer(&oob, 1).unwrap();
         match receive_at(&mut wallet, endpoints, witness, oob.address) {
             Err(Error::CannotReuseAddress { details }) => assert_eq!(

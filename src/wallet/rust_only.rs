@@ -468,9 +468,11 @@ impl Wallet {
         Ok(medias)
     }
 
-    /// The consignment bytes of a pending send, for tests.
-    #[cfg(test)]
-    pub(crate) fn send_consignment_bytes(&self, txid: &str, asset_id: &str) -> Option<Vec<u8>> {
+    /// Return the consignment bytes of a send of an asset. `None` when the wallet has none.
+    ///
+    /// <div class="warning">This method is meant for special usage and is normally not needed, use
+    /// it only if you know what you're doing</div>
+    pub fn get_send_consignment(&self, asset_id: &str, txid: &str) -> Option<Vec<u8>> {
         self.transfer_artifacts
             .get(txid)
             .and_then(|a| a.consignment_bytes.borrow().get(asset_id).cloned())
