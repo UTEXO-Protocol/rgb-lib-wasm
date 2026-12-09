@@ -6,8 +6,8 @@ use super::test_bfa::utils::*;
 use super::test_bfa::{
     funded_wallet, s, send, send_and_settle, send_recipients, settle_both, wallet_data,
 };
-use super::test_burn::inflate_and_settle;
-use super::test_send::esplora_config;
+use super::test_burn::{inflate_and_settle, known_transitions};
+use super::test_send::{coloring_info, esplora_config, psbt_to_color};
 use crate::encryption::sha256_digest;
 use crate::no_wallet::inspection::tests::bump_nonce;
 use crate::no_wallet::{
@@ -22,11 +22,16 @@ use crate::wallet::{
     AssetFilter, Balance, Invoice, Online, SinglesigKeys, TransferScope, Wallet, WalletData,
 };
 use crate::{
-    AssetSchema, Assignment, BitcoinNetwork, DumbResolver, Error, EvmContract, FileContent,
-    OS_ASSET, Operation, RgbTransfer, TransferStatus, WitnessVersion, generate_keys,
+    AssetSchema, Assignment, BitcoinNetwork, ConsignmentExt, DumbResolver, Error, EvmContract,
+    FileContent, OS_ASSET, Operation, RgbTransfer, TransferStatus, WitnessVersion, generate_keys,
 };
+use bdk_wallet::KeychainKind;
+use bdk_wallet::bitcoin::OutPoint;
 use rgbstd::containers::Contract;
-use rgbstd::{Opout, Txid as RgbTxid};
+use rgbstd::contract::AllocatedState;
+use rgbstd::persistence::RgbStore;
+use rgbstd::rgbcore::commit_verify::Conceal;
+use rgbstd::{ContractId, GraphSeal, OpId, Opout, Txid as RgbTxid};
 use std::str::FromStr;
 
 fn zero() -> Balance {
@@ -749,4 +754,174 @@ async fn import_contract_after_failed_save() {
 
     let b = Wallet::new(wd, keys).await.unwrap();
     assert_same_metadata(&a, &b, &asset_id);
+}
+
+/// Pay the whole `amount` of the asset to the first address of `a`, with `color_psbt_and_consume`
+/// and the blinding 777. Return the consignment, the TXID and the vout.
+async fn color_and_consign(a: &mut Wallet, asset_id: &str, amount: u64) -> (Vec<u8>, String, u32) {
+    let mut psbt = psbt_to_color(a, false).await;
+    let transfers = a
+        .color_psbt_and_consume(&mut psbt, coloring_info(asset_id, amount))
+        .await
+        .unwrap();
+    assert_eq!(transfers.len(), 1);
+    let script = a
+        .bdk_wallet
+        .peek_address(KeychainKind::External, 0)
+        .script_pubkey();
+    // coloring can add the OP_RETURN before the output
+    let vout = psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .position(|o| o.script_pubkey == script)
+        .unwrap() as u32;
+    let mut bytes = vec![];
+    transfers[0].save(&mut bytes).unwrap();
+    (bytes, psbt.unsigned_tx.compute_txid().to_string(), vout)
+}
+
+/// Check that the stock has the seal with blinding 777 and the `amount` that `opid` pays to it.
+fn assert_received(w: &Wallet, asset_id: &str, txid: &str, vout: u32, opid: OpId, amount: u64) {
+    let runtime = w.rgb_runtime().unwrap();
+    let seal = GraphSeal::with_blinded_vout(vout, 777);
+    assert_eq!(
+        runtime
+            .stock
+            .as_store()
+            .seal_of_secret(seal.conceal())
+            .unwrap(),
+        Some(seal)
+    );
+    let outpoint = OutPoint::from_str(&format!("{txid}:{vout}")).unwrap();
+    let assigned: Vec<(Opout, AllocatedState)> = runtime
+        .contract_assignments_for(ContractId::from_str(asset_id).unwrap(), [outpoint])
+        .unwrap()
+        .into_values()
+        .flatten()
+        .collect();
+    assert_eq!(assigned.len(), 1);
+    assert_eq!(assigned[0].0.op, opid);
+    assert!(matches!(&assigned[0].1, AllocatedState::Amount(a) if a.as_u64() == amount));
+}
+
+#[wasm_bindgen_test]
+async fn accept_transfer_consignment_success() {
+    let (mut a, _a_on) = funded_wallet(wallet_data(vec![AssetSchema::Nia]), 1).await;
+    let digest = set_media(&mut a, b"accept media");
+    let asset_id = a
+        .issue_asset_nia(s("NIA"), s("Fixed"), 0, vec![1000])
+        .unwrap()
+        .asset_id;
+    let (mut c, c_on) = online_wallet(vec![AssetSchema::Nia]).await;
+    let (bytes, txid, vout) = color_and_consign(&mut a, &asset_id, 1000).await;
+    let opid = known_transitions(&RgbTransfer::load(&bytes[..]).unwrap(), &txid)[0].opid;
+
+    // an error after the stock changes, and a failed save, change nothing
+    for fault in ["accept_transfer_consignment", "flush"] {
+        assert_no_partial_change(&mut c, fault, 0, async |w| {
+            w.accept_transfer_consignment(c_on.clone(), &bytes, txid.clone(), vout, 777)
+                .await
+        })
+        .await;
+    }
+
+    let before = state(&c);
+    let (consignment, assignments, media) = c
+        .accept_transfer_consignment(c_on.clone(), &bytes, txid.clone(), vout, 777)
+        .await
+        .unwrap();
+    let contract_id = consignment.contract_id();
+    assert_eq!(contract_id.to_string(), asset_id);
+    assert_eq!(assignments, vec![Assignment::Fungible(1000)]);
+    assert_eq!(media, HashSet::from([digest.clone()]));
+    // the stock only, as in rgb-lib
+    let after = state(&c);
+    assert_eq!(after["db"], before["db"]);
+    assert_eq!(after["media"], before["media"]);
+    assert_received(&c, &asset_id, &txid, vout, opid, 1000);
+
+    let mut c2 = Wallet::new(c.get_wallet_data(), c.get_keys())
+        .await
+        .unwrap();
+    assert_eq!(state(&c2)["stock"], state(&c)["stock"]);
+    let c2_on = c2.go_online(go_online_options(false)).await.unwrap();
+    let (consignment, assignments, media) = c2
+        .accept_transfer_consignment(c2_on, &bytes, txid, vout, 777)
+        .await
+        .unwrap();
+    assert_eq!(consignment.contract_id(), contract_id);
+    assert_eq!(assignments, vec![Assignment::Fungible(1000)]);
+    assert_eq!(media, HashSet::from([digest]));
+}
+
+#[wasm_bindgen_test]
+async fn accept_transfer_consignment_reject_list() {
+    let url = format!("{REGTEST_HELPER_URL}/reject-list/test/accept");
+    serve_reject_list(&url, "");
+    let schemas = vec![AssetSchema::Nia, AssetSchema::Ifa];
+    let (mut a, _a_on) = funded_wallet(wallet_data(schemas.clone()), 1).await;
+    // no inflation right, so the input holds the asset only
+    let asset_id = a
+        .issue_asset_ifa(
+            s("IFA"),
+            s("Inflatable"),
+            0,
+            vec![1000],
+            vec![],
+            Some(url.clone()),
+            false,
+            None,
+            false,
+        )
+        .unwrap()
+        .asset_id;
+    let (mut c, c_on) = online_wallet(schemas).await;
+    let (bytes, txid, vout) = color_and_consign(&mut a, &asset_id, 1000).await;
+    let consignment = RgbTransfer::load(&bytes[..]).unwrap();
+    let kt = known_transitions(&consignment, &txid)[0];
+    let opid = kt.opid;
+    let issuance = *kt.transition.inputs.iter().next().unwrap();
+    let received = Opout::new(opid, OS_ASSET, 0);
+    let before = state(&c);
+
+    let accept = async |c: &mut Wallet, bytes: &[u8], txid: &str| {
+        c.accept_transfer_consignment(c_on.clone(), bytes, txid.to_string(), vout, 777)
+            .await
+    };
+    let rejected = Err(Error::ConsignmentRejected {
+        opouts: vec![received.to_string()],
+    });
+    assert_eq!(
+        accept(&mut c, &bytes, "invalidTxid").await,
+        Err(Error::InvalidTxid)
+    );
+    assert_eq!(state(&c), before);
+    assert_eq!(
+        accept(&mut c, b"not a consignment", &txid).await,
+        Err(Error::InvalidConsignment)
+    );
+    assert_eq!(state(&c), before);
+    let mut tampered = consignment.clone();
+    assert!(tampered.modify_bundle(RgbTxid::from_str(&txid).unwrap(), bump_nonce));
+    let mut tampered_bytes = vec![];
+    tampered.save(&mut tampered_bytes).unwrap();
+    assert_eq!(
+        accept(&mut c, &tampered_bytes, &txid).await,
+        Err(Error::InvalidConsignment)
+    );
+    assert_eq!(state(&c), before);
+    serve_reject_list(&url, &received.to_string());
+    assert_eq!(accept(&mut c, &bytes, &txid).await, rejected);
+    assert_eq!(state(&c), before);
+    // a rejected ancestor taints the received assignment
+    serve_reject_list(&url, &issuance.to_string());
+    assert_eq!(accept(&mut c, &bytes, &txid).await, rejected);
+    assert_eq!(state(&c), before);
+
+    // an allowed received assignment shields its rejected ancestor
+    serve_reject_list(&url, &format!("{issuance}\n!{received}"));
+    let (_, assignments, _) = accept(&mut c, &bytes, &txid).await.unwrap();
+    assert_eq!(assignments, vec![Assignment::Fungible(1000)]);
+    assert_received(&c, &asset_id, &txid, vout, opid, 1000);
 }

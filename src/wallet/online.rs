@@ -5674,13 +5674,14 @@ impl Wallet {
         Ok(true)
     }
 
-    /// Validate a consignment: the deterministic checks, the claims, then the witnesses.
+    /// Validate a consignment: the deterministic checks, the claims, then the witnesses. Return
+    /// it with the chain resolver that served the witnesses.
     async fn _validate_consignment(
         &self,
         consignment: &RgbTransfer,
         witness_id: RgbTxid,
         validation_config: &ValidationConfig,
-    ) -> Result<ValidConsignment<true>, Error> {
+    ) -> Result<(ValidConsignment<true>, PreFetchResolver), Error> {
         let asset_schema: AssetSchema = consignment.schema_id().try_into()?;
         let mut pending = consignment
             .clone()
@@ -5710,7 +5711,7 @@ impl Wallet {
             .pending()
             .resolve_all(&resolver)
             .map_err(Self::validation_error)?;
-        Ok(pending.finalize())
+        Ok((pending.finalize(), chain_resolver))
     }
 
     /// The validated copy of a received consignment. Validate again when it is gone.
@@ -5746,6 +5747,7 @@ impl Wallet {
         RECEIVED_CONSIGNMENT_VALIDATIONS.with_borrow_mut(|n| *n += 1);
         self._validate_consignment(&consignment, witness_id, &validation_config)
             .await
+            .map(|(valid, _)| valid)
             .map_err(|e| match e {
                 Error::ConsignmentValidationFailed { details } => Error::Internal {
                     details: format!("received consignment failed re-validation: {details}"),
@@ -5789,43 +5791,59 @@ impl Wallet {
         let validity = validation_status.validity();
         debug!(self.logger, "Consignment validity: {:?}", validity);
 
-        let received = receiving.clone();
-        let reject_list_source = if check_reject_list && asset_schema.supports_reject_list() {
-            genesis_reject_list_source_validated(asset_schema, &consignment.genesis)?
-        } else {
-            None
-        };
-        if let Some(source) = &reject_list_source {
-            let (reject_opouts, allow_opouts) = self._get_reject_list_async(source).await?;
-
-            let to_reject = rejected_opouts(
-                validation_status
-                    .ops_dag
-                    .as_ref()
-                    .ok_or_else(|| Error::Internal {
-                        details: s!("no operations DAG to check against the reject list"),
-                    })?,
-                &reject_opouts,
-                &allow_opouts,
-                &received.clone().into_keys().collect(),
-            )?;
-
-            if !to_reject.is_empty() {
-                error!(
-                    self.logger,
-                    "Found {} opout(s) that must be rejected",
-                    to_reject.len()
-                );
-                return Ok(None);
-            } else {
-                info!(
-                    self.logger,
-                    "Didn't find any opout(s) that should be rejected"
-                );
+        if check_reject_list {
+            match self
+                ._check_reject_list(&valid_consignment, asset_schema, receiving)
+                .await
+            {
+                Err(Error::ConsignmentRejected { .. }) => return Ok(None),
+                res => res?,
             }
         }
 
-        Ok(Some((valid_consignment, received)))
+        Ok(Some((valid_consignment, receiving.clone())))
+    }
+
+    /// Check the assignments `receiving` against the reject list of the asset, if any.
+    async fn _check_reject_list(
+        &self,
+        valid_consignment: &ValidConsignment<true>,
+        asset_schema: AssetSchema,
+        receiving: &HashMap<Opout, Assignment>,
+    ) -> Result<(), Error> {
+        let Some(source) =
+            genesis_reject_list_source_validated(asset_schema, &valid_consignment.genesis)?
+        else {
+            return Ok(());
+        };
+        let (reject_opouts, allow_opouts) = self._get_reject_list_async(&source).await?;
+        let to_reject = rejected_opouts(
+            valid_consignment
+                .validation_status()
+                .ops_dag
+                .as_ref()
+                .ok_or_else(|| Error::Internal {
+                    details: s!("no operations DAG to check against the reject list"),
+                })?,
+            &reject_opouts,
+            &allow_opouts,
+            &receiving.keys().copied().collect(),
+        )?;
+        if to_reject.is_empty() {
+            info!(
+                self.logger,
+                "Didn't find any opout(s) that should be rejected"
+            );
+            return Ok(());
+        }
+        error!(
+            self.logger,
+            "Found {} opout(s) that must be rejected",
+            to_reject.len()
+        );
+        let mut opouts: Vec<String> = to_reject.iter().map(|o| o.to_string()).collect();
+        opouts.sort();
+        Err(Error::ConsignmentRejected { opouts })
     }
 
     /// Prepare the PSBT of an operation on one asset (an inflation, a burn or a mint).
@@ -8347,7 +8365,7 @@ impl Wallet {
             build_ops_dag: asset_schema.supports_reject_list(),
             ..Default::default()
         };
-        let valid_consignment = self
+        let (valid_consignment, _) = self
             ._validate_consignment(&consignment, witness_id, &validation_config)
             .await?;
         let mut runtime = self.rgb_runtime()?;
@@ -8376,6 +8394,87 @@ impl Wallet {
 
         info!(self.logger, "Save new asset completed");
         Ok(())
+    }
+
+    /// Accept an RGB transfer from a consignment received out-of-band.
+    ///
+    /// Validate the consignment with its claims and check what it pays to `txid:vout` against
+    /// the reject list. Then store the seal with `blinding` and the transfer in the RGB stock
+    /// only. A failure leaves the stock as it was. Return the consignment, the received
+    /// assignments and the hex digests of the media.
+    ///
+    /// <div class="warning">This method is meant for special usage and is normally not needed, use
+    /// it only if you know what you're doing</div>
+    pub async fn accept_transfer_consignment(
+        &mut self,
+        online: Online,
+        consignment: &[u8],
+        txid: String,
+        vout: u32,
+        blinding: u64,
+    ) -> Result<(RgbTransfer, Vec<Assignment>, HashSet<String>), Error> {
+        info!(self.logger, "Accepting transfer consignment...");
+        self.check_online(online)?;
+        let witness_id = RgbTxid::from_str(&txid).map_err(|_| Error::InvalidTxid)?;
+        let consignment = RgbTransfer::load(consignment).map_err(|_| Error::InvalidConsignment)?;
+        let asset_schema: AssetSchema = consignment.schema_id().try_into()?;
+        self.check_schema_support(&asset_schema)?;
+        let validation_config = ValidationConfig {
+            chain_net: self.chain_net(),
+            build_ops_dag: asset_schema.supports_reject_list(),
+            safe_height: None,
+        };
+        let (valid_consignment, chain_resolver) = self
+            ._validate_consignment(&consignment, witness_id, &validation_config)
+            .await
+            .map_err(|e| match e {
+                Error::ConsignmentValidationFailed { details } => {
+                    error!(self.logger, "Consignment is invalid: {details}");
+                    Error::InvalidConsignment
+                }
+                e => e,
+            })?;
+        let received = consignment
+            .bundles
+            .iter()
+            .find(|b| b.witness_id() == witness_id)
+            .map(|b| self.assignments_for_bundle(b, Some(vout), None))
+            .unwrap_or_default();
+        self._check_reject_list(&valid_consignment, asset_schema, &received)
+            .await?;
+
+        let cp = self.shared_checkpoint("accept_transfer_consignment");
+        let stored = (|| {
+            let resolver = OffchainResolverWasm {
+                witness_id: Some(witness_id),
+                consignment: &consignment,
+                fallback: &chain_resolver,
+            };
+            let mut runtime = self.rgb_runtime()?;
+            runtime.store_secret_seal(GraphSeal::with_blinded_vout(vout, blinding))?;
+            let valid_contract = valid_consignment.clone().into_valid_contract();
+            let media_digests = self
+                .extract_attachments(&runtime, &valid_contract, asset_schema)?
+                .iter()
+                .map(|a| hex::encode(a.digest))
+                .collect::<HashSet<_>>();
+            runtime.import_contract(valid_contract, &DumbResolver)?;
+            runtime.accept_transfer(valid_consignment.clone(), &resolver)?;
+            fault_point("accept_transfer_consignment")?;
+            Ok::<_, Error>(media_digests)
+        })();
+        let media_digests = match stored {
+            Ok(m) => m,
+            Err(e) => {
+                self.rollback_shared(cp);
+                return Err(e);
+            }
+        };
+        self.flush()
+            .await
+            .inspect_err(|_| self.rollback_shared(cp))?;
+        info!(self.logger, "Accept transfer completed");
+        Ok((consignment, received.into_values().collect(), media_digests))
     }
 
     /// Update pending RGB transfers (wasm32 async).
@@ -22153,13 +22252,46 @@ mod save_new_asset_tests {
         let mut wallet = make_test_wallet();
         let online = Online { id: 1 };
         let txid = "00".repeat(32);
-        let res = block_on(wallet.get_tx_height(online.clone(), txid));
+        let res = block_on(wallet.get_tx_height(online.clone(), txid.clone()));
         assert!(matches!(res, Err(Error::Offline)));
         let res = block_on(wallet.update_witnesses(online.clone(), 0, vec![]));
         assert!(matches!(res, Err(Error::Offline)));
         let res = block_on(wallet.send_end_db_update_only(online.clone(), s!("")));
         assert!(matches!(res, Err(Error::Offline)));
+        let accept = |w: &mut Wallet, bytes: &[u8], txid: &str| {
+            block_on(w.accept_transfer_consignment(online.clone(), bytes, txid.to_string(), 0, 0))
+        };
+        let res = accept(&mut wallet, b"anyConsignment", &txid);
+        assert!(matches!(res, Err(Error::Offline)));
         wallet.online_data = Some(OnlineData::for_test("http://127.0.0.1:1"));
+        let res = accept(&mut wallet, b"anyConsignment", "invalidTxid");
+        assert!(matches!(res, Err(Error::InvalidTxid)));
+        let res = accept(&mut wallet, b"not a consignment", &txid);
+        assert!(matches!(res, Err(Error::InvalidConsignment)));
+        let fixture = |name: &str| {
+            std::fs::read(format!(
+                "{}/tests/fixtures/inspection/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+        };
+        let res = accept(&mut wallet, &fixture("mint.rgbc"), &txid);
+        assert!(matches!(
+            res,
+            Err(Error::UnsupportedSchema {
+                asset_schema: AssetSchema::Bfa
+            })
+        ));
+        let mut tampered = RgbTransfer::load(&fixture("send.rgbc")[..]).unwrap();
+        let witness_id = tampered.bundles.iter().next().unwrap().witness_id();
+        assert!(
+            tampered.modify_bundle(witness_id, crate::no_wallet::inspection::tests::bump_nonce)
+        );
+        let mut bytes = vec![];
+        tampered.save(&mut bytes).unwrap();
+        let res = accept(&mut wallet, &bytes, &witness_id.to_string());
+        assert!(matches!(res, Err(Error::InvalidConsignment)), "{res:?}");
+        assert!(wallet.rgb_contract_ids().unwrap().is_empty());
         let res = block_on(wallet.get_tx_height(online, s!("invalidTxid")));
         assert!(matches!(res, Err(Error::InvalidTxid)));
     }

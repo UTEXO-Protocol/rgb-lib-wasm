@@ -357,6 +357,17 @@ fn method_signatures() {
             SendBeginResult, SyncOptions, check_indexer_url,
         };
         async_sig!(
+            Wallet::accept_transfer_consignment,
+            fn(
+                &'a mut Wallet,
+                Online,
+                &'a [u8],
+                String,
+                u32,
+                u64,
+            ) -> Result<(RgbTransfer, Vec<Assignment>, HashSet<String>), Error>
+        );
+        async_sig!(
             Wallet::burn,
             fn(
                 &'a mut Wallet,
