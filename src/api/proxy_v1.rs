@@ -564,6 +564,9 @@ impl ProxyClient {
 
     /// Like [`call_multipart`](Self::call_multipart). Sets `maybe_received` unless the connection
     /// fails. The proxy answer does not matter: a malicious proxy can make it up.
+    ///
+    /// It can also be set when the proxy was not reached, which is safe: a browser fetch error does
+    /// not tell a refused connection apart.
     async fn call_multipart_tracked<R: serde::de::DeserializeOwned>(
         &self,
         method: &str,

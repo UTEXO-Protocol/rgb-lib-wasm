@@ -775,6 +775,7 @@ fn error_variants(e: rgb_lib_wasm::Error) {
         rgb_lib_wasm::Error::RejectListService { details: _ } => {}
         rgb_lib_wasm::Error::RestClientBuild { details: _ } => {}
         rgb_lib_wasm::Error::RgbInspection { details: _ } => {}
+        rgb_lib_wasm::Error::SendCancelled => {}
         rgb_lib_wasm::Error::SignedTxCleared => {}
         rgb_lib_wasm::Error::TooHighInflationAmounts => {}
         rgb_lib_wasm::Error::TooHighIssuanceAmounts => {}

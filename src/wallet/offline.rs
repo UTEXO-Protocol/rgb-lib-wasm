@@ -5434,6 +5434,8 @@ pub(crate) struct TransferArtifacts {
     /// Signed TX of an outgoing transfer (consensus-encoded), saved to broadcast it once the transfer is accepted
     pub(crate) signed_tx: Option<Vec<u8>>,
     pub(crate) fascia: Option<Vec<u8>>,
+    /// Whether a post error revoked the signed TX of this send, so it cannot end again
+    pub(crate) send_cancelled: bool,
 }
 
 impl TransferArtifacts {

@@ -9992,6 +9992,9 @@ impl Wallet {
     ///
     /// See native [`send_end`](Wallet::send_end) for full documentation.
     ///
+    /// After a post error, the sender proxy revokes the signed TX. The send is then cancelled and
+    /// a later end returns [`Error::SendCancelled`]. If the proxy released the TX, the send is saved.
+    ///
     /// The wallet applies the broadcast TX locally. It syncs only after a dry-run begin, to find an
     /// input it does not know.
     pub async fn send_end(
@@ -10012,12 +10015,13 @@ impl Wallet {
                 a.consignment_bytes.borrow().clone(),
                 a.asset_infos.clone(),
                 donation,
+                a.send_cancelled,
             ))
         });
         let (e, bdk_changed) = match self.commit_in_memory(cp, res, |_| false) {
             (Ok(op), _) => {
                 // drop donation data only after the commit: a rollback must keep the used flags
-                if let Some((txid, _, _, true)) = &kept {
+                if let Some((txid, _, _, true, _)) = &kept {
                     self.keep_only_consignments(txid);
                 }
                 self.flush().await?;
@@ -10035,13 +10039,15 @@ impl Wallet {
         };
         // save the BDK changes that rollback keeps
         let mut save = bdk_changed;
-        if let Some((txid, consignment_bytes, asset_infos, _)) = kept
+        if let Some((txid, consignment_bytes, asset_infos, _, send_cancelled)) = kept
             && let Some(artifacts) = self.transfer_artifacts.get_mut(&txid)
             && (consignment_bytes != *artifacts.consignment_bytes.get_mut()
-                || used(&asset_infos) > used(&artifacts.asset_infos))
+                || used(&asset_infos) > used(&artifacts.asset_infos)
+                || send_cancelled != artifacts.send_cancelled)
         {
             *artifacts.consignment_bytes.get_mut() = consignment_bytes;
             artifacts.asset_infos = asset_infos;
+            artifacts.send_cancelled = send_cancelled;
             self.update_backup_info(false)?;
             save = true;
         }
@@ -10091,6 +10097,10 @@ impl Wallet {
                 })?;
         if !artifacts.is_operation(|t| *t == TypeOfTransition::Transfer) {
             return Err(Error::WrongOperation { txid });
+        }
+        // the proxy forgets a revocation after expiry, so the wallet keeps its own mark
+        if artifacts.send_cancelled {
+            return Err(Error::SendCancelled);
         }
         let info_contents = artifacts.batch_info.clone().ok_or(Error::Internal {
             details: s!("missing batch info in transfer artifacts"),
@@ -10143,6 +10153,8 @@ impl Wallet {
         // the sender proxy and the transfer IDs, once registered there; from then on, a recipient
         // with its consignment can get the signed TX
         let mut registration = None;
+        // an earlier end may have posted the consignments, then lost its state before a save
+        let mut maybe_delivered = false;
         // ACK preparation on the sender's own proxy (non-donation only), before posting
         // consignments
         if !info_contents.donation && has_proxy_recipients {
@@ -10210,6 +10222,16 @@ impl Wallet {
                 .await?;
             if let Some(err) = res.error {
                 match map_proxy_error(err) {
+                    // this wallet revoked the signed TX after a post error at an earlier end, and
+                    // the mark is missing (its save failed, or a backup from before it was
+                    // restored)
+                    Error::SignedTxCleared => {
+                        self.transfer_artifacts
+                            .get_mut(&signed_txid)
+                            .expect("artifacts checked above")
+                            .send_cancelled = true;
+                        return Err(Error::SendCancelled);
+                    }
                     // the operation has expired: if it was registered earlier (by this wallet
                     // before a crash) only the local state is left to update, from which the
                     // refresh settles or fails the operation, otherwise it can no longer be
@@ -10222,16 +10244,17 @@ impl Wallet {
                         }
                         operation_expired = true;
                     }
-                    // includes `SignedTxCleared`: an earlier end revoked the TX after a post error
                     e => return Err(e),
                 }
+            } else {
+                // the sender proxy tells whether it has just registered the operation
+                maybe_delivered = res.result != Some(true);
             }
             registration = Some((proxy_client, transfer_ids));
         }
 
         // an expired operation can no longer progress, so its consignments are not posted
         let mut post_result = Ok(());
-        let mut maybe_delivered = false;
         if !operation_expired {
             for (asset_id, info_contents_asset) in asset_infos.iter_mut() {
                 post_result = self
@@ -10254,33 +10277,47 @@ impl Wallet {
         }
 
         // keep the used flags, so a retry doesn't post to the same endpoints again
-        self.transfer_artifacts
+        let artifacts = self
+            .transfer_artifacts
             .get_mut(&signed_txid)
-            .expect("artifacts checked above")
-            .asset_infos = asset_infos.clone();
+            .expect("artifacts checked above");
+        artifacts.asset_infos = asset_infos.clone();
         if let Err(e) = post_result {
-            if !maybe_delivered {
-                return Err(e);
-            }
-            // a recipient may broadcast the TX: drop the send only if the TX is revoked
+            // a recipient may have the signed TX: keep the send unless the sender proxy revokes
+            // it. Ask for the revocation after any post error of a registered send
             if let Some((proxy_client, transfer_ids)) = &registration {
                 match clean_ack_signed(proxy_client, transfer_ids, &sender_sk).await {
-                    Ok(CleanAckOutcome::Revoked) => return Err(e),
-                    outcome => warn!(
+                    Ok(CleanAckOutcome::Revoked) => {
+                        info!(
+                            self.logger,
+                            "Signed TX revoked after a failed post, dropping the send: {e}"
+                        );
+                        artifacts.send_cancelled = true;
+                        return Err(e);
+                    }
+                    Ok(CleanAckOutcome::Released) => {
+                        warn!(
+                            self.logger,
+                            "Signed TX not revoked after a failed post, as it's been released"
+                        );
+                        maybe_delivered = true;
+                    }
+                    other => warn!(
                         self.logger,
-                        "Signed TX not revoked after a failed post ({outcome:?})"
+                        "Signed TX not revoked after a failed post: {other:?}"
                     ),
                 }
+            }
+            // no recipient can have the consignment or the signed TX: nothing happened
+            if !maybe_delivered {
+                return Err(e);
             }
             warn!(
                 self.logger,
                 "Saving the operation, as a recipient may have its consignment: {e}"
             );
         }
-        self.transfer_artifacts
-            .get_mut(&signed_txid)
-            .expect("artifacts checked above")
-            .signed_tx = Some(tx_bytes.clone());
+        artifacts.signed_tx = Some(tx_bytes.clone());
 
         let batch_transfer_idx = if info_contents.donation {
             // Broadcast immediately for donations
@@ -15517,6 +15554,7 @@ pub(crate) mod send_end_tests {
         assert_eq!(res, Error::NoValidTransportEndpoint);
         clean.assert();
         let kept = &wallet.transfer_artifacts[&txid];
+        assert!(kept.send_cancelled);
         assert!(kept.batch_info.is_some());
         assert!(kept.asset_infos["asset"].recipients[0].transport_endpoints[0].used);
         assert!(kept.signed_tx.is_none());
@@ -15538,6 +15576,7 @@ pub(crate) mod send_end_tests {
         assert_eq!(res, Error::InvalidContentSignature);
         clean.assert();
         let kept = &wallet.transfer_artifacts[&txid];
+        assert!(kept.send_cancelled);
         assert!(kept.batch_info.is_some());
         assert!(!kept.asset_infos["asset"].recipients[0].transport_endpoints[0].used);
         assert!(kept.signed_tx.is_none());
@@ -17711,14 +17750,22 @@ pub(crate) mod send_end_tests {
         (server, mocks)
     }
 
-    // a send of an asset with media to one recipient with the given endpoints
     fn media_send(
         sender: &mockito::ServerGuard,
         endpoints: Vec<String>,
     ) -> (Wallet, Online, String, String) {
+        send_to(sender, endpoints, Some(b"media"))
+    }
+
+    // a send of an asset, with the given media, to one recipient with the given endpoints
+    fn send_to(
+        sender: &mockito::ServerGuard,
+        endpoints: Vec<String>,
+        media: Option<&[u8]>,
+    ) -> (Wallet, Online, String, String) {
         let (psbt, txid) = dummy_psbt();
         let (mut wallet, online) = setup();
-        seed_asset(&mut wallet, Some(b"media"));
+        seed_asset(&mut wallet, media);
         let mut r1 = recipient("r1", false, true);
         r1.transport_endpoints = endpoints
             .into_iter()
@@ -17787,7 +17834,7 @@ pub(crate) mod send_end_tests {
             );
         }
 
-        // a send whose signed TX was revoked cannot end again
+        // a send whose signed TX was revoked is cancelled, and marked
         let mut sender = mockito::Server::new();
         let _info = rpc_mock(&mut sender, "server.info", INFO_BODY);
         let _prepare = rpc_mock(
@@ -17796,12 +17843,63 @@ pub(crate) mod send_end_tests {
             r#"{"jsonrpc":"2.0","id":null,"error":{"code":-100,"message":"Cannot change","data":{"fields":["signed_tx"]}}}"#,
         );
         let (proxy, mocks) = recipient_proxy(Some("1"), 0);
-        let (mut wallet, online, psbt, _) = media_send(&sender, vec![proxy.url()]);
+        let (mut wallet, online, psbt, txid) = media_send(&sender, vec![proxy.url()]);
         assert_eq!(
             send_end_err(&mut wallet, &online, &psbt),
-            Error::SignedTxCleared
+            Error::SendCancelled
         );
+        assert!(wallet.transfer_artifacts[&txid].send_cancelled);
         mocks.iter().skip(1).for_each(|m| m.assert());
+    }
+
+    #[test]
+    fn send_end_revokes_after_any_post_error() {
+        const EARLIER: &str = r#"{"jsonrpc":"2.0","id":null,"result":false}"#;
+        const RELEASED: &str =
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-107,"message":"released"}}"#;
+        const UNKNOWN: &str =
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-104,"message":"unknown"}}"#;
+        const NULL: &str = r#"{"jsonrpc":"2.0","id":null,"result":null}"#;
+        // (ack.prepare, ack.clean, saved, marked)
+        for (prepare_body, clean_body, saved, marked) in [
+            // a refused post asks for the revocation
+            (TRUE_BODY, TRUE_BODY, false, true),
+            // a released TX saves the send
+            (TRUE_BODY, RELEASED, true, false),
+            (TRUE_BODY, UNKNOWN, false, false),
+            // a send registered earlier may have its consignments
+            (EARLIER, UNKNOWN, true, false),
+            // only a true result shows a new registration
+            (NULL, INTERNAL_ERROR, true, false),
+        ] {
+            let mut sender = mockito::Server::new();
+            let _info = rpc_mock(&mut sender, "server.info", INFO_BODY);
+            let prepare = rpc_mock(&mut sender, "ack.prepare", prepare_body);
+            let clean = rpc_mock(&mut sender, "ack.clean", clean_body);
+            let (mut wallet, online, psbt, txid) =
+                send_to(&sender, vec![s!("http://127.0.0.1:1")], None);
+            let res = block_on(wallet.send_end(online.clone(), psbt.clone()));
+            clean.assert();
+            assert_eq!(wallet.transfer_artifacts[&txid].send_cancelled, marked);
+            let batch_transfer = wallet._get_outgoing_batch_transfer(&txid).unwrap();
+            if saved {
+                assert!(res.is_ok());
+                assert_eq!(
+                    batch_transfer.unwrap().status,
+                    TransferStatus::WaitingCounterparty
+                );
+            } else {
+                assert!(matches!(res, Err(Error::Proxy { .. })));
+                assert!(batch_transfer.is_none());
+            }
+            if marked {
+                assert_eq!(
+                    send_end_err(&mut wallet, &online, &psbt),
+                    Error::SendCancelled
+                );
+                prepare.assert();
+            }
+        }
     }
 
     #[test]
