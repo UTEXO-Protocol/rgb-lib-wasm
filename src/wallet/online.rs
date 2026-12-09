@@ -8934,9 +8934,9 @@ impl Wallet {
     ///
     /// See native [`fail_transfers`](Wallet::fail_transfers) for full documentation.
     ///
-    /// A transfer in status [`TransferStatus::WaitingBroadcast`] can be failed only once past its
-    /// broadcast deadline plus the confirmation margin, because its TX can still be broadcast
-    /// before then.
+    /// A transfer in status [`TransferStatus::WaitingBroadcast`] can be failed only once expired:
+    /// past its broadcast deadline plus the confirmation margin (sender-proxy ACK), else past its
+    /// invoice expiration.
     pub async fn fail_transfers(
         &mut self,
         online: Online,
