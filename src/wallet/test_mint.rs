@@ -712,6 +712,15 @@ async fn bfa_mint_settles_and_is_spendable() {
             matches!(result, Err(Error::MintLockNotFound { ref opid }) if *opid == res.details.opid),
             "{result:?}"
         );
+        let before = state_but_bdk(&d2);
+        let result = d2
+            .accept_transfer_consignment(d2_online.clone(), &bytes, txid.clone(), 0, 777)
+            .await;
+        assert!(
+            matches!(result, Err(Error::MintLockNotFound { ref opid }) if *opid == res.details.opid),
+            "{result:?}"
+        );
+        assert_eq!(state_but_bdk(&d2), before);
     }
     assert!(d2.rgb_contract_ids().unwrap().is_empty());
     assert_eq!(

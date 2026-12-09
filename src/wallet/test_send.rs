@@ -292,7 +292,7 @@ pub(super) fn assert_no_rgb_data(psbt: &Psbt) {
 }
 
 /// A PSBT that spends the colored UTXO and pays 500 sat to the wallet.
-async fn psbt_to_color(wallet: &mut Wallet, op_return: bool) -> Psbt {
+pub(super) async fn psbt_to_color(wallet: &mut Wallet, op_return: bool) -> Psbt {
     let outpoint: OutPoint = wallet
         .list_unspents(None, false, true)
         .await
@@ -322,7 +322,7 @@ async fn psbt_to_color(wallet: &mut Wallet, op_return: bool) -> Psbt {
 }
 
 /// Send `amount` of the asset to the 500 sat output, because color_psbt supports no change.
-fn coloring_info(asset_id: &str, amount: u64) -> ColoringInfo {
+pub(super) fn coloring_info(asset_id: &str, amount: u64) -> ColoringInfo {
     ColoringInfo {
         asset_info_map: HashMap::from([(
             ContractId::from_str(asset_id).unwrap(),
