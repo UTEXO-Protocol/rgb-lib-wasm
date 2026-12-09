@@ -1011,6 +1011,7 @@ async fn inspect_fascia_js() {
         n(u64::MAX),
         JsValue::from(u32::MAX),
         "Regtest",
+        JsValue::NULL,
     )
     .unwrap();
     assert_eq!(
@@ -1026,6 +1027,33 @@ async fn inspect_fascia_js() {
     let close_method = get(&inspection, "closeMethod");
     assert_eq!(close_method, "OpretFirst");
     assert_declared(ts_decl("CloseMethod"), &close_method);
+    // without schemas nothing is checked
+    let operation = operations.get(0);
+    assert!(get(&operation, "checkedSchema").is_null());
+    assert_declared(ts_decl("RgbOperationInfo"), &operation);
+    // the schemas are given by asset ID
+    let schemas =
+        |asset_id: &str, schema: &str| js(&serde_json::json!({ (asset_id): schema }).to_string());
+    let asset_id = expected["operations"][0]["asset_id"].as_str().unwrap();
+    let inspect_with = |schemas: JsValue| {
+        inspect_fascia(
+            psbt,
+            fascia,
+            JsValue::NULL,
+            n(u64::MAX),
+            JsValue::from(u32::MAX),
+            "Regtest",
+            schemas,
+        )
+    };
+    let checked = inspect_with(schemas(asset_id, "Nia")).unwrap();
+    let operations: js_sys::Array = get(&checked, "operations").dyn_into().unwrap();
+    assert_eq!(get(&operations.get(0), "checkedSchema"), "Nia");
+    let e = inspect_with(schemas("not an asset ID", "Nia")).unwrap_err();
+    assert_eq!(code(&e), "InvalidContractId");
+    let e = inspect_with(schemas(asset_id, "Bogus")).unwrap_err();
+    assert_eq!(code(&e), "InvalidArgument");
+    assert!(err(e).starts_with("Invalid asset schemas"));
 
     let error = |result: Result<JsValue, JsValue>| err(result.unwrap_err());
     let size = JsValue::from_f64(u32::MAX as f64);
@@ -1036,6 +1064,7 @@ async fn inspect_fascia_js() {
         size,
         JsValue::from(u32::MAX),
         "Regtest",
+        JsValue::NULL,
     )
     .unwrap();
     for size in [
@@ -1049,6 +1078,7 @@ async fn inspect_fascia_js() {
             size,
             JsValue::from(u32::MAX),
             "Regtest",
+            JsValue::NULL,
         )
         .unwrap_err();
         assert_eq!(code(&e), "InvalidArgument");
@@ -1061,7 +1091,8 @@ async fn inspect_fascia_js() {
             JsValue::NULL,
             n(u64::MAX),
             JsValue::from(u32::MAX),
-            "Regtest"
+            "Regtest",
+            JsValue::NULL
         ))
         .contains("Invalid fascia")
     );
@@ -1072,7 +1103,8 @@ async fn inspect_fascia_js() {
             JsValue::NULL,
             n(u64::MAX),
             JsValue::from(u32::MAX),
-            "Bogus"
+            "Bogus",
+            JsValue::NULL
         )
         .is_err()
     );
@@ -1083,6 +1115,7 @@ async fn inspect_fascia_js() {
         n(u64::MAX),
         JsValue::from_f64(4294967297.0),
         "Regtest",
+        JsValue::NULL,
     )
     .unwrap_err();
     assert_eq!(code(&e), "InvalidArgument");
@@ -1096,7 +1129,8 @@ async fn inspect_fascia_js() {
             JsValue::NULL,
             n(u64::MAX),
             JsValue::from(u32::MAX),
-            "regtest"
+            "regtest",
+            JsValue::NULL
         )),
         network.to_string()
     );
@@ -1110,6 +1144,7 @@ async fn inspect_fascia_js() {
         n(size - 1),
         JsValue::from(u32::MAX),
         "Regtest",
+        JsValue::NULL,
     )
     .unwrap_err();
     assert_eq!(code(&e), "FileTooLarge");
@@ -1122,6 +1157,7 @@ async fn inspect_fascia_js() {
         n(size),
         JsValue::from(u32::MAX),
         "Regtest",
+        JsValue::NULL,
     )
     .unwrap();
     assert_eq!(
@@ -1131,7 +1167,8 @@ async fn inspect_fascia_js() {
             JsValue::NULL,
             n(u64::MAX),
             JsValue::from(0),
-            "Regtest"
+            "Regtest",
+            JsValue::NULL
         )),
         "Error during RGB inspection: fascia bundle count 1 exceeds the maximum of 0"
     );
@@ -1142,6 +1179,7 @@ async fn inspect_fascia_js() {
         n(u64::MAX),
         JsValue::from(1),
         "Regtest",
+        JsValue::NULL,
     )
     .unwrap();
     // the size check runs before the ownership check

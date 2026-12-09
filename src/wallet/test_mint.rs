@@ -4,7 +4,8 @@ use wasm_bindgen_test::*;
 use super::test_bfa::utils::*;
 use super::test_bfa::*;
 use super::test_send::{
-    ResetMocks, esplora_config, serve_media, test_media, validations, witness_ord,
+    ResetMocks, esplora_config, inspect_schema_rules, serve_media, test_media, validations,
+    witness_ord,
 };
 use crate::api::evm::CIRCULATING_SUPPLY_SELECTOR;
 use crate::database::memory_db::{ActiveValue, DbTransferActMod};
@@ -484,6 +485,15 @@ async fn bfa_mint_settles_and_is_spendable() {
         .collect();
     assert_eq!(mints.len(), 1);
     assert_eq!(mints[0].opid, res.details.opid);
+    let types = inspect_schema_rules(
+        &a,
+        &res.psbt,
+        &res.details.fascia,
+        res.details.entropy,
+        &asset_id,
+        AssetSchema::Bfa,
+    );
+    assert_eq!(types, vec![TypeOfTransition::Mint]);
     let psbt = Psbt::from_str(&res.psbt).unwrap();
 
     let txid = psbt.unsigned_tx.compute_txid().to_string();
@@ -859,7 +869,21 @@ async fn bfa_mint_settles_and_is_spendable() {
     );
 
     // the minted units are spendable
-    send_and_settle(&mut b, &b_online, &mut a, &a_online, &asset_id, 30).await;
+    let rcv = blind_rcv(
+        &mut a,
+        &a_online,
+        None,
+        Assignment::Any,
+        default_rcv_expiration(),
+        vec![transport_endpoint(PROXY_URL)],
+    )
+    .await
+    .unwrap();
+    let recipient = recipient(&rcv.recipient_id, 30, None, PROXY_URL);
+    let (types, _) =
+        send_inspecting_schema_rules(&mut b, &b_online, &asset_id, vec![recipient]).await;
+    assert_eq!(types, vec![TypeOfTransition::Transfer]);
+    settle_both(&mut b, &b_online, &mut a, &a_online).await;
     let b_balance = b.get_asset_balance(asset_id.clone()).unwrap();
     assert_eq!((b_balance.settled, b_balance.spendable), (70, 70));
     assert_eq!(a.get_asset_balance(asset_id.clone()).unwrap().settled, 30);
@@ -2968,6 +2992,41 @@ async fn mint_right_rcv(
     .await
 }
 
+/// Send `asset_id` to `recipients`. Before the send ends, inspect its fascia with and without the
+/// wallet against the BFA schema. Return the types of its transitions and the TXID.
+async fn send_inspecting_schema_rules(
+    wallet: &mut Wallet,
+    online: &Online,
+    asset_id: &str,
+    recipients: Vec<Recipient>,
+) -> (Vec<TypeOfTransition>, String) {
+    let begin = wallet
+        .send_begin(
+            online.clone(),
+            HashMap::from([(asset_id.to_string(), recipients)]),
+            false,
+            1,
+            1,
+            default_send_expiration(),
+            Some(transport_endpoint(PROXY_URL)),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let types = inspect_schema_rules(
+        wallet,
+        &begin.psbt,
+        &begin.details.fascia,
+        begin.details.entropy,
+        asset_id,
+        AssetSchema::Bfa,
+    );
+    let signed = wallet.sign_psbt(begin.psbt, None).unwrap();
+    let txid = wallet.send_end(online.clone(), signed).await.unwrap().txid;
+    (types, txid)
+}
+
 // one mint right of the sender goes to several recipients
 #[wasm_bindgen_test]
 async fn bfa_send_mint_right() {
@@ -2989,18 +3048,16 @@ async fn bfa_send_mint_right() {
     )
     .await
     .unwrap();
-    let txid = send_recipients(
-        &mut a,
-        &a_online,
-        &asset_id,
-        vec![
-            mint_right_recipient(&r1, None),
-            mint_right_recipient(&r2, None),
-            mint_right_recipient(&rw, Some(1000)),
-        ],
-    )
-    .await;
-    // only propagate transitions move the mint right
+    let recipients = vec![
+        mint_right_recipient(&r1, None),
+        mint_right_recipient(&r2, None),
+        mint_right_recipient(&rw, Some(1000)),
+    ];
+    // the transitions follow the schema, and only propagate transitions move the mint right
+    let (types, txid) =
+        send_inspecting_schema_rules(&mut a, &a_online, &asset_id, recipients).await;
+    assert!(!types.is_empty());
+    assert!(types.iter().all(|t| *t == TypeOfTransition::Propagate));
     let inspection = inspect_consignment(
         &a.get_send_consignment(&asset_id, &txid).unwrap(),
         BundleFilter::All,

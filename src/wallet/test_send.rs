@@ -12,7 +12,9 @@ use super::test_bfa::utils::*;
 use super::test_bfa::{funded_wallet, s, send, send_and_settle, settle_both, wallet_data};
 use super::test_receive::new_wallet;
 use crate::database::memory_db::{ActiveValue, DbBatchTransferActMod, DbTransferActMod};
-use crate::no_wallet::inspection::tests::{bump_nonce, fascia_with_bumped_nonce};
+use crate::no_wallet::inspection::tests::{
+    bump_nonce, fascia_with_bumped_nonce, unbalanced_transfer,
+};
 use crate::no_wallet::{
     RgbTransitionInfo, SpvProofFill, WitnessWithoutProof, fill_spv_proofs, inspect_fascia,
 };
@@ -2798,6 +2800,57 @@ async fn out_of_band_unsafe_history_donation_resumes() {
     assert!(refreshed.failure.is_none());
 }
 
+/// Inspect a fascia with the wallet and without it, given the schema of the asset, and return the
+/// transition types. Both inspections check the asset against its schema and report the same ones.
+pub(super) fn inspect_schema_rules(
+    wallet: &Wallet,
+    psbt: &str,
+    fascia: &[u8],
+    entropy: u64,
+    asset_id: &str,
+    asset_schema: AssetSchema,
+) -> Vec<TypeOfTransition> {
+    let wallet_inspection = wallet
+        .inspect_fascia(psbt.to_string(), fascia, Some(entropy), u64::MAX, u32::MAX)
+        .unwrap();
+    let schemas = HashMap::from([(asset_id.to_string(), asset_schema)]);
+    let inspection = inspect_fascia(
+        psbt.to_string(),
+        fascia,
+        Some(entropy),
+        u64::MAX,
+        u32::MAX,
+        BitcoinNetwork::Regtest,
+        Some(schemas),
+    )
+    .unwrap();
+    let transitions = |inspection: crate::no_wallet::RgbInspection| {
+        assert_eq!(inspection.operations.len(), 1);
+        let operation = inspection.operations.into_iter().next().unwrap();
+        assert_eq!(operation.asset_id, asset_id);
+        assert_eq!(operation.checked_schema, Some(asset_schema));
+        let mut transitions = operation.transitions;
+        transitions.sort_by_key(|t| (t.r#type as u8, t.opid.clone()));
+        transitions
+    };
+    let transitions_wallet = transitions(wallet_inspection);
+    let transitions_no_wallet = transitions(inspection);
+    let summary = |transitions: &[RgbTransitionInfo]| -> Vec<_> {
+        transitions
+            .iter()
+            .map(|t| {
+                let assignments: Vec<_> = t.outputs.iter().map(|o| o.assignment.clone()).collect();
+                (t.r#type, t.opid.clone(), assignments)
+            })
+            .collect()
+    };
+    assert_eq!(
+        summary(&transitions_wallet),
+        summary(&transitions_no_wallet)
+    );
+    transitions_wallet.iter().map(|t| t.r#type).collect()
+}
+
 #[wasm_bindgen_test]
 async fn inspect_fascia_with_and_without_wallet() {
     let (mut a, a_online) = nia_wallet(3).await;
@@ -2874,6 +2927,7 @@ async fn inspect_fascia_with_and_without_wallet() {
         u64::MAX,
         u32::MAX,
         BitcoinNetwork::Regtest,
+        None,
     )
     .unwrap();
     assert_eq!(inspection.txid, wallet_inspection.txid);
@@ -2883,6 +2937,15 @@ async fn inspect_fascia_with_and_without_wallet() {
     let operation = &inspection.operations[0];
     let wallet_operation = &wallet_inspection.operations[0];
     assert_eq!(operation.asset_id, asset_id);
+    let types = inspect_schema_rules(
+        &a,
+        &begin.psbt,
+        fascia,
+        entropy,
+        &asset_id,
+        AssetSchema::Nia,
+    );
+    assert_eq!(types, vec![TypeOfTransition::Transfer]);
     assert_eq!(
         operation.committed_transition_count,
         wallet_operation.committed_transition_count
@@ -3045,6 +3108,13 @@ async fn inspect_fascia_with_and_without_wallet() {
             u32::MAX,
         ),
         "is not committed",
+    );
+
+    // a transfer assigning more than it spends: the scripts of the schema refuse it
+    let (psbt, fascia) = unbalanced_transfer(&begin.psbt, fascia);
+    assert_error(
+        a.inspect_fascia(psbt, &fascia, Some(entropy), u64::MAX, u32::MAX),
+        "doesn't follow the NonInflatableAsset schema",
     );
 }
 
