@@ -715,7 +715,7 @@ async fn ack_failure_no_duplicate_colorings() {
         }
     );
 
-    // A fail goes on after a fee rejection and keeps nothing of the receive.
+    // A fee rejection stops a fail before the expiration and keeps nothing of the receive.
     let (mut wallet, online, asset_id, mut rcv, rcv_online, data) =
         witness_receive_of_empty_recipient().await;
     let rid = data.recipient_id;
@@ -730,10 +730,9 @@ async fn ack_failure_no_duplicate_colorings() {
         )
         .await;
     clear_rpc_hooks();
-    assert_eq!(res, Ok(true));
+    assert!(matches!(res, Err(Error::MinFeeNotMet { .. })), "{res:?}");
     let transfer = transfer_of(&rcv, &rid);
-    assert_eq!(transfer.status, TransferStatus::Failed);
-    assert!(transfer.assignments.is_empty());
+    assert_eq!(transfer.status, TransferStatus::WaitingCounterparty);
     assert!(rcv.rgb_contract_ids().unwrap().is_empty());
     assert_only_btc_received(&mut rcv, &txid).await;
 }
