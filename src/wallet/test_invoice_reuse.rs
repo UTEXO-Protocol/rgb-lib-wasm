@@ -18,7 +18,7 @@ use crate::{
 const AMOUNT: u64 = 1000;
 const SENT: u64 = 66;
 
-async fn reusable_receive(
+pub(super) async fn reusable_receive(
     wallet: &mut Wallet,
     online: &Online,
     witness: bool,
@@ -637,6 +637,10 @@ async fn reusable_invoice_transfers_not_deleted_while_live() {
             .unwrap()
     );
     assert!(!r.delete_transfers(None, false).unwrap());
+    assert_eq!(
+        r.delete_transfers(Some(invoice_bt), false),
+        Err(Error::CannotDeleteBatchTransfer)
+    );
 
     // a payment to the invoice is still discovered
     send_result(&mut s, &s_on, &asset_id, reuse_recipient(&data, false))

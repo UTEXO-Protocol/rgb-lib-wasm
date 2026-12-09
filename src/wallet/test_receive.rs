@@ -5,10 +5,14 @@ use std::{collections::HashMap, str::FromStr};
 use wasm_bindgen_test::*;
 
 use super::offline::test_wallet::assert_no_partial_change;
-use super::offline::{MOCK_ISSUE_MEDIA, MOCK_MAX_TRANSPORT_ENDPOINTS};
+use super::offline::{
+    MOCK_ISSUE_MEDIA, MOCK_MAX_TRANSPORT_ENDPOINTS, PROXY_CLOCK_SKEW_MARGIN_SECS,
+};
 use super::online::assert_abort_restores;
 use super::test_bfa::utils::*;
-use super::test_send::{ResetMocks, test_media};
+use super::test_invoice_reuse::reusable_receive;
+use super::test_send::{ResetMocks, park_on_safe_height, send_out_of_band, test_media};
+use crate::database::memory_db::{ActiveValue, DbBatchTransferActMod};
 use crate::utils::BROADCAST_TXIDS;
 use bdk_wallet::KeychainKind;
 use rgb_lib_wasm::bitcoin::psbt::Psbt;
@@ -908,6 +912,17 @@ async fn out_of_band_refusal_keeps_the_consignment() {
         recipient,
     )
     .await;
+    let txos = rcv.database.iter_txos().unwrap().into_iter();
+    let txos: Vec<_> = txos.filter(|t| t.txid == txid).collect();
+    assert_eq!(txos.len(), 1);
+    assert!(txos[0].pending_witness);
+    assert!(
+        rcv.database
+            .iter_pending_witness_scripts()
+            .unwrap()
+            .is_empty()
+    );
+    let outpoint = txos[0].outpoint();
     assert!(matches!(
         blind_receive_result(&mut rcv, &rcv_online).await,
         Err(Error::InsufficientAllocationSlots)
@@ -927,6 +942,13 @@ async fn out_of_band_refusal_keeps_the_consignment() {
     let status = &res[&transfer.batch_transfer_idx].updated_status;
     assert_eq!(status, &Some(TransferStatus::Failed));
     assert_eq!(transfer.status, TransferStatus::Failed);
+    assert!(
+        !rcv.database
+            .get_txo(&outpoint)
+            .unwrap()
+            .unwrap()
+            .pending_witness
+    );
     assert_eq!(
         rcv.get_consignment(transfer.idx),
         Ok(Some(tampered.clone()))
@@ -1344,6 +1366,192 @@ async fn out_of_band_donation_skips_amount_policy() {
             assert!(assets.unwrap_or_default().is_empty());
         }
     }
+}
+
+fn set_expiration(wallet: &Wallet, idx: i32, expiration: i64) {
+    let mut batch = DbBatchTransferActMod {
+        idx: ActiveValue::Set(idx),
+        expiration: ActiveValue::Set(Some(expiration)),
+        ..Default::default()
+    };
+    wallet.database.update_batch_transfer(&mut batch).unwrap();
+}
+
+fn has_batch(wallet: &Wallet, idx: i32) -> bool {
+    let batches = wallet.database.iter_batch_transfers().unwrap();
+    batches.iter().any(|b| b.idx == idx)
+}
+
+async fn pending_blinded_at(wallet: &mut Wallet, outpoint: &Outpoint) -> u32 {
+    let unspents = wallet.list_unspents(None, false, true).await.unwrap();
+    let unspent = unspents.into_iter().find(|u| u.utxo.outpoint == *outpoint);
+    unspent.unwrap().pending_blinded
+}
+
+fn now_secs() -> i64 {
+    crate::utils::now().unix_timestamp()
+}
+
+// An unpaid out-of-band receive and a partly ACKed out-of-band send fail with no proxy call.
+#[wasm_bindgen_test]
+async fn out_of_band_fail_waiting_counterparty() {
+    let (mut s, s_on) = sender().await;
+    let asset_id = issue(&s);
+    let (mut r, r_on) = sender().await;
+    let (rids, sent) = send_out_of_band(&mut s, &s_on, &mut r, &r_on, &asset_id, 2).await;
+    let idx = sent.batch_transfer_idx;
+    let ack = s.provide_out_of_band_ack(s_on.clone(), rids[0].clone());
+    assert!(ack.await.unwrap().is_none());
+    let waiting = TransferStatus::WaitingCounterparty;
+    assert_eq!(transfer_at(&s, idx).status, waiting);
+    let reserved = |w: &Wallet| {
+        let txos = w.database.iter_reserved_txos().unwrap().into_iter();
+        txos.filter(|t| t.reserved_for_colored == Some(idx)).count()
+    };
+    assert!(reserved(&s) > 0);
+    let o_fail = transfer_of(&r, &rids[1]).receive_utxo.unwrap();
+    let b_fail = pending_blinded_at(&mut r, &o_fail).await;
+    let u = transfer_of(&r, &rids[1]).batch_transfer_idx;
+    spy_rpc();
+    clear_rpc_hooks();
+
+    let res = s.fail_transfers(s_on.clone(), Some(idx), false, false);
+    assert_eq!(res.await, Ok(true));
+    assert_eq!(transfer_at(&s, idx).status, TransferStatus::Failed);
+    assert_eq!(reserved(&s), 0);
+    let balance = s.get_asset_balance(asset_id.clone()).unwrap();
+    assert_eq!(balance.spendable, 1000);
+
+    let res = r.fail_transfers(r_on.clone(), Some(u), false, false);
+    assert_eq!(res.await, Ok(true));
+    assert_eq!(transfer_at(&r, u).status, TransferStatus::Failed);
+    assert_eq!(pending_blinded_at(&mut r, &o_fail).await, b_fail - 1);
+    assert_eq!(rpc_total(), 0);
+
+    assert_eq!(s.delete_transfers(Some(idx), false), Ok(true));
+    assert!(!has_batch(&s, idx));
+    assert_eq!(r.delete_transfers(Some(u), false), Ok(true));
+    assert!(!has_batch(&r, u));
+    let pending = transfer_of(&r, &rids[0]).batch_transfer_idx;
+    let res = r.delete_transfers(Some(pending), false);
+    assert_eq!(res, Err(Error::CannotDeleteBatchTransfer));
+}
+
+// Out-of-band transfers fail by their expiration, and refresh alone fails none.
+#[wasm_bindgen_test]
+async fn out_of_band_fail_after_expiry() {
+    let (mut s, s_on) = sender().await;
+    let asset_id = issue(&s);
+    let (mut r, r_on) = sender().await;
+    let (rids, sent) = send_out_of_band(&mut s, &s_on, &mut r, &r_on, &asset_id, 1).await;
+    let w = transfer_of(&r, &rids[0]).batch_transfer_idx;
+    let exp = default_rcv_expiration();
+    let data = blind_rcv(&mut r, &r_on, None, Assignment::Any, exp, vec![]);
+    let u = data.await.unwrap().batch_transfer_idx;
+    let bytes = s.get_send_consignment(&asset_id, &sent.txid).unwrap();
+    let res = r.provide_out_of_band_consignment(r_on.clone(), &bytes, vec![]);
+    let broadcast = TransferStatus::WaitingBroadcast;
+    assert_eq!(res.await.unwrap()[&w].updated_status, Some(broadcast));
+    let batches = r.database.iter_batch_transfers().unwrap();
+    let batch = batches.iter().find(|b| b.idx == w).unwrap();
+    assert_eq!(batch.broadcast_deadline, None);
+    spy_rpc();
+    clear_rpc_hooks();
+
+    let res = r.fail_transfers(r_on.clone(), Some(w), false, false);
+    assert_eq!(res.await, Err(Error::CannotFailBatchTransfer));
+    assert_eq!(transfer_at(&r, w).status, broadcast);
+    set_expiration(&r, w, now_secs() - 1);
+    set_expiration(&r, u, now_secs() - 1);
+    let res = r.refresh(r_on.clone(), None, vec![], false).await.unwrap();
+    assert!(
+        res.values()
+            .all(|t| t.updated_status.is_none() && t.failure.is_none())
+    );
+    assert_eq!(transfer_at(&r, w).status, broadcast);
+    let waiting = TransferStatus::WaitingCounterparty;
+    assert_eq!(transfer_at(&r, u).status, waiting);
+    let res = r.fail_transfers(r_on.clone(), Some(w), false, false);
+    assert_eq!(res.await, Ok(true));
+    assert_eq!(transfer_at(&r, w).status, TransferStatus::Failed);
+    let res = r.fail_transfers(r_on.clone(), None, false, false);
+    assert_eq!(res.await, Ok(true));
+    assert_eq!(transfer_at(&r, u).status, TransferStatus::Failed);
+    assert_eq!(rpc_total(), 0);
+    assert_eq!(r.delete_transfers(None, false), Ok(true));
+    assert!(!has_batch(&r, w));
+    assert!(!has_batch(&r, u));
+
+    // an outgoing batch fails only once past the clock skew margin
+    let idx = sent.batch_transfer_idx;
+    set_expiration(&s, idx, now_secs() - 1);
+    let res = s.fail_transfers(s_on.clone(), None, false, false);
+    assert_eq!(res.await, Ok(false));
+    assert_eq!(transfer_at(&s, idx).status, waiting);
+    let margin = i64::from(PROXY_CLOCK_SKEW_MARGIN_SECS);
+    set_expiration(&s, idx, now_secs() - margin - 1);
+    let res = s.fail_transfers(s_on.clone(), None, false, false);
+    assert_eq!(res.await, Ok(true));
+    assert_eq!(transfer_at(&s, idx).status, TransferStatus::Failed);
+}
+
+// An out-of-band receive in WaitingSafeHeight can be failed.
+#[wasm_bindgen_test]
+async fn out_of_band_fail_waiting_safe_height() {
+    let _reset = ResetMocks;
+    let (_, _, mut r, r_on, _, rcv2, _) = park_on_safe_height(false, true).await;
+    spy_rpc();
+    clear_rpc_hooks();
+    let idx = rcv2.batch_transfer_idx;
+    assert_eq!(
+        r.fail_transfers(r_on, Some(idx), false, false).await,
+        Ok(true)
+    );
+    let status = transfer_of(&r, &rcv2.recipient_id).status;
+    assert_eq!(status, TransferStatus::Failed);
+    assert_eq!(rpc_total(), 0);
+}
+
+// noAssetOnly skips an asset-bound out-of-band batch, and a live reusable invoice keeps its batch.
+#[wasm_bindgen_test]
+async fn out_of_band_fail_and_delete_no_asset_only() {
+    let (mut r, r_on) = sender().await;
+    let asset_id = issue(&r);
+    let exp = default_rcv_expiration();
+    let data = blind_rcv(&mut r, &r_on, None, Assignment::Any, exp, vec![]);
+    let free = data.await.unwrap().batch_transfer_idx;
+    let asset = Some(asset_id.clone());
+    let data = blind_rcv(&mut r, &r_on, asset, Assignment::Any, exp, vec![]);
+    let bound = data.await.unwrap().batch_transfer_idx;
+    set_expiration(&r, free, now_secs() - 1);
+    set_expiration(&r, bound, now_secs() - 1);
+
+    let res = r.fail_transfers(r_on.clone(), None, true, false);
+    assert_eq!(res.await, Ok(true));
+    assert_eq!(transfer_at(&r, free).status, TransferStatus::Failed);
+    let waiting = TransferStatus::WaitingCounterparty;
+    assert_eq!(transfer_at(&r, bound).status, waiting);
+    let res = r.fail_transfers(r_on.clone(), Some(bound), true, false);
+    assert_eq!(res.await, Err(Error::CannotFailBatchTransfer));
+    let res = r.fail_transfers(r_on.clone(), Some(bound), false, false);
+    assert_eq!(res.await, Ok(true));
+
+    let exp = default_rcv_expiration();
+    let inv = reusable_receive(&mut r, &r_on, false, 2, None, exp)
+        .await
+        .batch_transfer_idx;
+    let res = r.fail_transfers(r_on.clone(), Some(inv), false, false);
+    assert_eq!(res.await, Ok(true));
+
+    let res = r.delete_transfers(Some(bound), true);
+    assert_eq!(res, Err(Error::CannotDeleteBatchTransfer));
+    assert_eq!(r.delete_transfers(None, true), Ok(true));
+    assert!(!has_batch(&r, free));
+    assert!(has_batch(&r, bound));
+    assert!(has_batch(&r, inv));
+    assert_eq!(r.delete_transfers(None, false), Ok(true));
+    assert!(!has_batch(&r, bound));
+    assert_eq!(transfer_at(&r, inv).status, TransferStatus::Failed);
 }
 
 /// A wallet with BTC to pay a receive.

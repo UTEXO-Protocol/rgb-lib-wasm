@@ -2547,7 +2547,7 @@ const WAITING_SAFE_HEIGHT: RefreshFilter = RefreshFilter {
 };
 
 /// Receive a send whose history TX has 1 confirmation, with `min_confirmations` 2.
-async fn park_on_safe_height(
+pub(super) async fn park_on_safe_height(
     donation: bool,
     out_of_band: bool,
 ) -> (Wallet, Online, Wallet, Online, String, ReceiveData, String) {
@@ -3494,7 +3494,7 @@ async fn min_confirmations() {
 
 /// Send 10 of `asset_id` to `count` out-of-band blind receives of `r`. Return their recipient IDs
 /// and the send result.
-async fn send_out_of_band(
+pub(super) async fn send_out_of_band(
     a: &mut Wallet,
     a_on: &Online,
     r: &mut Wallet,
