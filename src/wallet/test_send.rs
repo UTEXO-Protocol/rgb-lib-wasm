@@ -27,7 +27,7 @@ use crate::wallet::rust_only::{AssetColoringInfo, ColoringInfo};
 use crate::wallet::{
     AssetFilter, AssignmentsCollection, Balance, Online, OperationResult, Outpoint, ReceiveData,
     Recipient, RefreshFilter, RefreshTransferStatus, RefreshedTransfer, RgbAllocation,
-    SinglesigKeys, Transfer, TransferScope, Unspent, Wallet, WalletData,
+    SinglesigKeys, Transfer, TransferScope, Unspent, Wallet, WalletData, WitnessData,
 };
 use crate::{
     AbortController, AssetSchema, Assignment, Attachment, BitcoinNetwork, Bytes32, Encryption,
@@ -3755,6 +3755,152 @@ async fn out_of_band_ack_on_expired_batch() {
         assert_eq!(ack_flags(wallet, &rids), vec![Some(true), None]);
     }
     assert!(a.broadcast_txs.is_empty());
+}
+
+/// Send 66 of `asset_id` to the out-of-band witness receive `rid`. Return the send result.
+async fn send_out_of_band_witness(
+    wallet: &mut Wallet,
+    online: &Online,
+    asset_id: &str,
+    rid: &str,
+) -> OperationResult {
+    let r = Recipient {
+        recipient_id: rid.to_string(),
+        witness_data: Some(WitnessData {
+            amount_sat: 1000,
+            blinding: None,
+        }),
+        assignment: Assignment::Fungible(66),
+        transport_endpoints: vec![],
+        public_key: None,
+        encryption: Encryption::Optional,
+        expiration_timestamp: None,
+    };
+    let map = HashMap::from([(asset_id.to_string(), vec![r])]);
+    let exp = default_send_expiration();
+    wallet
+        .send(online.clone(), map, false, 1, 1, exp, None)
+        .await
+        .unwrap()
+}
+
+fn assert_ack_err(res: Result<Option<OperationResult>, Error>, details: &str) {
+    assert_eq!(
+        res.map(|_| ()),
+        Err(Error::CannotProvideOutOfBandAck {
+            details: details.to_string()
+        })
+    );
+}
+
+// A send to self: the receive and the send share the recipient ID.
+#[wasm_bindgen_test]
+async fn out_of_band_ack_self_send() {
+    let _reset = ResetMocks;
+    let (mut a, a_on) = nia_wallet(5).await;
+    let asset_id = issue(&a, vec![AMOUNT]);
+    let exp = default_rcv_expiration();
+    let rcv = witness_rcv(&mut a, &a_on, None, Assignment::Any, exp, vec![]);
+    let rcv = rcv.await.unwrap();
+    let res = a.provide_out_of_band_ack(a_on.clone(), s("unknown_recipient_id"));
+    assert_ack_err(res.await, "no transfer found for the provided recipient ID");
+    let res = a.provide_out_of_band_ack(a_on.clone(), rcv.recipient_id.clone());
+    assert_ack_err(res.await, "only outgoing transfers can be ACKed");
+
+    let sent = send_out_of_band_witness(&mut a, &a_on, &asset_id, &rcv.recipient_id).await;
+    let bytes = a.get_send_consignment(&asset_id, &sent.txid).unwrap();
+    let received = a.provide_out_of_band_consignment(a_on.clone(), &bytes, vec![]);
+    let received = received.await.unwrap();
+    assert_eq!(received.len(), 1);
+    let receive_idx = *received.keys().next().unwrap();
+    assert_eq!(receive_idx, rcv.batch_transfer_idx);
+    assert_ne!(receive_idx, sent.batch_transfer_idx);
+    assert_eq!(
+        received[&receive_idx].updated_status,
+        Some(TransferStatus::WaitingBroadcast)
+    );
+
+    let acked = a.provide_out_of_band_ack(a_on.clone(), rcv.recipient_id.clone());
+    let acked = acked.await.unwrap().unwrap();
+    assert_eq!(acked.batch_transfer_idx, sent.batch_transfer_idx);
+    assert_eq!(acked.txid, sent.txid);
+    assert_eq!(acked.entropy, sent.entropy);
+    assert_eq!(
+        transfer_at(&a, receive_idx).status,
+        TransferStatus::WaitingBroadcast
+    );
+    assert_eq!(
+        transfer_at(&a, sent.batch_transfer_idx).status,
+        TransferStatus::WaitingConfirmations
+    );
+    // With no pending send left, the error is about the send.
+    let res = a.provide_out_of_band_ack(a_on.clone(), rcv.recipient_id);
+    assert_ack_err(res.await, "only WaitingCounterparty transfers can be ACKed");
+}
+
+#[wasm_bindgen_test]
+async fn out_of_band_ack_reused_recipient() {
+    let _reset = ResetMocks;
+    let (mut a, a_on) = nia_wallet(10).await;
+    let asset_id = issue(&a, vec![100, 100, 100, 100]);
+    let (wd, keys) = wallet_data(vec![AssetSchema::Nia]);
+    let mut r = Wallet::new(wd, keys).await.unwrap();
+    let rid = r
+        .witness_receive(
+            None,
+            None,
+            Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
+            default_rcv_expiration(),
+            vec![],
+            1,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .recipient_id;
+
+    // A failed send does not hide a retry.
+    let failed = send_out_of_band_witness(&mut a, &a_on, &asset_id, &rid).await;
+    let res = a.fail_transfers(a_on.clone(), Some(failed.batch_transfer_idx), false, false);
+    assert_eq!(res.await, Ok(true));
+    let res = a.provide_out_of_band_ack(a_on.clone(), rid.clone());
+    assert_ack_err(res.await, "only WaitingCounterparty transfers can be ACKed");
+    let retry = send_out_of_band_witness(&mut a, &a_on, &asset_id, &rid).await;
+    let acked = a.provide_out_of_band_ack(a_on.clone(), rid.clone());
+    let acked = acked.await.unwrap().unwrap();
+    assert_eq!(acked.batch_transfer_idx, retry.batch_transfer_idx);
+    assert_eq!(acked.txid, retry.txid);
+    assert_eq!(acked.entropy, retry.entropy);
+    mine_until_confirmed(&retry.txid).await;
+    let res = a.refresh(a_on.clone(), None, vec![], false).await.unwrap();
+    assert_eq!(
+        res[&retry.batch_transfer_idx].updated_status,
+        Some(TransferStatus::Settled)
+    );
+
+    // A settled send does not hide a new one.
+    let reused = send_out_of_band_witness(&mut a, &a_on, &asset_id, &rid).await;
+    let acked = a.provide_out_of_band_ack(a_on.clone(), rid.clone());
+    let acked = acked.await.unwrap().unwrap();
+    assert_eq!(acked.batch_transfer_idx, reused.batch_transfer_idx);
+    assert_eq!(acked.txid, reused.txid);
+
+    // Two pending sends: the ACK cannot tell them apart, so it is refused.
+    let send_1 = send_out_of_band_witness(&mut a, &a_on, &asset_id, &rid).await;
+    let send_2 = send_out_of_band_witness(&mut a, &a_on, &asset_id, &rid).await;
+    let res = a.provide_out_of_band_ack(a_on.clone(), rid.clone());
+    assert_ack_err(res.await, "recipient ID matches several pending sends");
+    for idx in [send_1.batch_transfer_idx, send_2.batch_transfer_idx] {
+        let scope = TransferScope::BatchTransfer(idx);
+        let transfers = a.list_transfers(AssetFilter::AnyOrNone, scope).unwrap();
+        assert_eq!(transfers.len(), 1);
+        assert_eq!(transfers[0].status, TransferStatus::WaitingCounterparty);
+        let row = a.database.get_transfer(transfers[0].idx).unwrap().unwrap();
+        assert_eq!(row.ack, None);
+    }
 }
 
 const FEE_TEXT: &str = "Fee exceeds maximum configured by user (maxfeerate)";
