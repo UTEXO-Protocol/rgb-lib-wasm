@@ -9,17 +9,19 @@ use super::offline::{MOCK_ISSUE_MEDIA, MOCK_MAX_TRANSPORT_ENDPOINTS};
 use super::online::assert_abort_restores;
 use super::test_bfa::utils::*;
 use super::test_send::{ResetMocks, test_media};
+use crate::utils::BROADCAST_TXIDS;
 use bdk_wallet::KeychainKind;
 use rgb_lib_wasm::bitcoin::psbt::Psbt;
 use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
 use rgb_lib_wasm::no_wallet::script_buf_from_recipient_id;
 use rgb_lib_wasm::wallet::{AssetFilter, Outpoint, SyncStrategy, TransferKind, TransferScope};
 use rgb_lib_wasm::wallet::{
-    Balance, DatabaseType, Online, ReceiveData, Recipient, SinglesigKeys, Wallet, WalletData,
+    Balance, DatabaseType, Online, ReceiveData, Recipient, RefreshResult, SinglesigKeys, Wallet,
+    WalletData,
 };
 use rgb_lib_wasm::{
-    AssetSchema, Assignment, BitcoinNetwork, Error, FileContent, ReceiveAmountPolicy, RgbTransfer,
-    RgbTxid, TransferStatus, bitcoin::Amount,
+    AssetSchema, Assignment, BitcoinNetwork, Encryption, Error, FileContent, ReceiveAmountPolicy,
+    RgbTransfer, RgbTxid, TransferStatus, bitcoin::Amount,
 };
 
 fn test_wallet_data(schemas: Vec<AssetSchema>) -> (WalletData, SinglesigKeys) {
@@ -1164,6 +1166,184 @@ async fn out_of_band_media() {
     assert_eq!(status, Some(TransferStatus::WaitingBroadcast));
     let exported = rcv.export_contract(asset_b.clone()).unwrap();
     assert_eq!(exported.media, vec![b"media".to_vec()]);
+}
+
+// Provide the consignment, check the TXs it broadcasts and check that it makes no proxy call.
+async fn provide_broadcasting(
+    rcv: &mut Wallet,
+    online: &Online,
+    bytes: &[u8],
+    broadcasts: Vec<String>,
+) -> RefreshResult {
+    spy_rpc();
+    clear_rpc_hooks();
+    BROADCAST_TXIDS.with_borrow_mut(Vec::clear);
+    let res = rcv.provide_out_of_band_consignment(*online, bytes, vec![]);
+    let res = res.await.unwrap();
+    assert_eq!(BROADCAST_TXIDS.with_borrow(Clone::clone), broadcasts);
+    assert_eq!(rpc_total(), 0);
+    res
+}
+
+// A donation that mixes proxy and out-of-band recipients settles on both sides.
+#[wasm_bindgen_test]
+async fn out_of_band_mixed_batch() {
+    let (mut wallet, online) = sender().await;
+    let asset_id = issue(&wallet);
+    let (mut rcv_proxy, p_on) = sender().await;
+    let (mut rcv_oob, o_on) = sender().await;
+    let proxy = blind_receive_result(&mut rcv_proxy, &p_on).await.unwrap();
+    let exp = default_rcv_expiration();
+    let oob = blind_rcv(&mut rcv_oob, &o_on, None, Assignment::Any, exp, vec![]);
+    let oob = oob.await.unwrap();
+    let (proxy_rid, oob_rid) = (proxy.recipient_id.clone(), oob.recipient_id.clone());
+    let recipients = vec![
+        recipient(&proxy_rid, 66, None, PROXY_URL),
+        out_of_band(recipient(&oob_rid, 77, None, PROXY_URL)),
+    ];
+    let map = HashMap::from([(asset_id.clone(), recipients)]);
+
+    // a mixed non-donation is refused and leaves the inputs and invoices usable
+    let endpoint = Some(transport_endpoint(PROXY_URL));
+    let exp = default_send_expiration();
+    let res = wallet.send_begin(
+        online.clone(),
+        map.clone(),
+        false,
+        1,
+        1,
+        exp,
+        endpoint,
+        None,
+        false,
+    );
+    assert!(
+        matches!(res.await, Err(Error::InvalidTransportEndpoints { details })
+        if details == "proxy and out-of-band recipients cannot be mixed in the same transfer")
+    );
+
+    let (_, txid) = begin_end(&mut wallet, &online, map, true).await;
+    assert_eq!(wallet.broadcast_txs.len(), 1);
+    assert_eq!(wallet.broadcast_txs[0].compute_txid().to_string(), txid);
+    for rid in [&proxy_rid, &oob_rid] {
+        let transfer = transfer_of(&wallet, rid);
+        assert_eq!(transfer.txid.as_deref(), Some(txid.as_str()));
+        assert_eq!(transfer.status, TransferStatus::WaitingConfirmations);
+    }
+
+    // the out-of-band receiver broadcasts the embedded TX again
+    let bytes = wallet.get_send_consignment(&asset_id, &txid).unwrap();
+    let res = provide_broadcasting(&mut rcv_oob, &o_on, &bytes, vec![txid.clone()]).await;
+    assert_eq!(res.len(), 1);
+    let refreshed = &res[&oob.batch_transfer_idx];
+    let status = TransferStatus::WaitingConfirmations;
+    assert_eq!(refreshed.updated_status, Some(status));
+    assert!(refreshed.failure.is_none());
+
+    refresh(&mut rcv_proxy, &p_on).await;
+    assert_eq!(transfer_of(&rcv_proxy, &proxy_rid).status, status);
+
+    settle(&mut rcv_proxy, &p_on, std::slice::from_ref(&proxy_rid)).await;
+    settle(&mut rcv_oob, &o_on, std::slice::from_ref(&oob_rid)).await;
+    settle(&mut wallet, &online, &[proxy_rid, oob_rid]).await;
+    let settled = |w: &Wallet| w.get_asset_balance(asset_id.clone()).unwrap().settled;
+    assert_eq!(settled(&rcv_proxy), 66);
+    assert_eq!(settled(&rcv_oob), 77);
+    assert_eq!(settled(&wallet), 857);
+}
+
+// A fast sync sees an out-of-band witness donation as a pending-witness TXO, then it settles.
+#[wasm_bindgen_test]
+async fn out_of_band_donation_to_witness_settles() {
+    let (mut wallet, online) = sender().await;
+    let asset_id = issue(&wallet);
+    let (mut rcv, r_on) = new_wallet().await;
+    let exp = default_rcv_expiration();
+    let data = witness_rcv(&mut rcv, &r_on, None, Assignment::Any, exp, vec![]);
+    let data = data.await.unwrap();
+    let rid = data.recipient_id.clone();
+    let recipient = out_of_band(recipient(&rid, 66, Some(1000), PROXY_URL));
+    let map = HashMap::from([(asset_id.clone(), vec![recipient])]);
+    let (_, txid) = begin_end(&mut wallet, &online, map, true).await;
+
+    let outpoint = sync_until_utxo_of_tx(&mut rcv, &r_on, &txid, true)
+        .await
+        .outpoint;
+    let txos = rcv.database.iter_txos().unwrap();
+    assert_eq!(txos.len(), 1);
+    assert_eq!(txos[0].txid, txid);
+    assert!(txos[0].pending_witness);
+    assert!(
+        rcv.database
+            .iter_pending_witness_scripts()
+            .unwrap()
+            .is_empty()
+    );
+
+    let bytes = wallet.get_send_consignment(&asset_id, &txid).unwrap();
+    let res = provide_broadcasting(&mut rcv, &r_on, &bytes, vec![txid.clone()]).await;
+    let refreshed = &res[&data.batch_transfer_idx];
+    let status = TransferStatus::WaitingConfirmations;
+    assert_eq!(refreshed.updated_status, Some(status));
+    assert!(refreshed.failure.is_none());
+
+    settle(&mut rcv, &r_on, std::slice::from_ref(&rid)).await;
+    let settled = |w: &Wallet| w.get_asset_balance(asset_id.clone()).unwrap().settled;
+    assert_eq!(settled(&rcv), 66);
+    let txo = rcv.database.get_txo(&outpoint).unwrap().unwrap();
+    assert!(!txo.pending_witness);
+}
+
+// An out-of-band donation skips the amount policy, a non-donation does not.
+#[wasm_bindgen_test]
+async fn out_of_band_donation_skips_amount_policy() {
+    let (mut wallet, online) = sender().await;
+    let (mut rcv, r_on) = sender().await;
+    for donation in [false, true] {
+        // each asset sits on a UTXO that the pending batch does not spend
+        let asset_id = issue(&wallet);
+        let data = rcv
+            .blind_receive(
+                Some(r_on),
+                None,
+                Assignment::Fungible(67),
+                ReceiveAmountPolicy::Exact,
+                default_rcv_expiration(),
+                vec![],
+                1,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        register_receive(&data, Encryption::Required);
+        let rid = data.recipient_id.clone();
+        let recipient = out_of_band(recipient(&rid, 66, None, PROXY_URL));
+        let map = HashMap::from([(asset_id.clone(), vec![recipient])]);
+        let (_, txid) = begin_end(&mut wallet, &online, map, donation).await;
+        let bytes = wallet.get_send_consignment(&asset_id, &txid).unwrap();
+        let broadcasts = if donation { vec![txid] } else { vec![] };
+        let res = provide_broadcasting(&mut rcv, &r_on, &bytes, broadcasts).await;
+        let status = res[&data.batch_transfer_idx].updated_status.clone();
+        let transfer = transfer_of(&rcv, &rid);
+        assert_eq!(
+            transfer.receive_amount_policy,
+            Some(ReceiveAmountPolicy::Exact)
+        );
+        if donation {
+            assert_eq!(status, Some(TransferStatus::WaitingConfirmations));
+            settle(&mut rcv, &r_on, std::slice::from_ref(&rid)).await;
+            let transfer = transfer_of(&rcv, &rid);
+            assert_eq!(transfer.assignments, vec![Assignment::Fungible(66)]);
+            let balance = rcv.get_asset_balance(asset_id).unwrap();
+            assert_eq!(balance.settled, 66);
+        } else {
+            assert_eq!(status, Some(TransferStatus::Failed));
+            assert_eq!(transfer.status, TransferStatus::Failed);
+            let assets = rcv.list_assets(vec![AssetSchema::Nia]).unwrap().nia;
+            assert!(assets.unwrap_or_default().is_empty());
+        }
+    }
 }
 
 /// A wallet with BTC to pay a receive.
