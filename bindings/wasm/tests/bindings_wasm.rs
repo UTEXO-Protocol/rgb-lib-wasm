@@ -609,6 +609,7 @@ fn validation_values_are_declared() {
         WitnessValidationStatus::Mined {
             height: 1,
             timestamp: 2,
+            block_hash: Some("h".to_string()),
         },
         WitnessValidationStatus::Tentative,
         WitnessValidationStatus::Ignored,
@@ -2028,6 +2029,7 @@ async fn validate_consignment_reads_arguments() {
     assert_eq!(witnesses.length(), 2);
     let mined = prop(&prop(&witnesses.get(0), "status"), "mined");
     assert!(prop(&mined, "timestamp").is_bigint());
+    assert!(prop(&mined, "blockHash").is_null());
     assert!(prop(&valid, "inspection").is_null());
     let inspection = prop(&inspected.unwrap(), "inspection");
     let witnesses: js_sys::Array = prop(&inspection, "witnesses").dyn_into().unwrap();
