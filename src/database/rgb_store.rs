@@ -459,11 +459,6 @@ impl RgbStore for MemRgbStore {
         Ok(self.tables.borrow().invalid_ops.clone())
     }
 
-    fn any_op_invalid(&self, opids: &BTreeSet<OpId>) -> Result<bool, Self::Error> {
-        let t = self.tables.borrow();
-        Ok(opids.iter().any(|op| t.invalid_ops.contains(op)))
-    }
-
     fn set_op_validity(&mut self, opid: OpId, valid: bool) -> Result<(), Self::Error> {
         let invalid = &mut self.tables.get_mut().invalid_ops;
         if valid {
@@ -994,6 +989,59 @@ mod tests {
 
     fn at(outpoint: OutPoint) -> BTreeSet<OutPoint> {
         BTreeSet::from([outpoint])
+    }
+
+    // An invalid op is revalidatable while a witness of its bundle is valid and no op it spends
+    // from is invalid.
+    #[test]
+    fn revalidatable_ops_follow_witnesses_and_parents() {
+        let mut store = MemRgbStore::default();
+        // the parent in bundle 1, two children that spend it in bundles 2 and 3
+        let (parent, child, archived) = (op(1), op(2), op(3));
+        for (opid, n) in [(parent, 1), (child, 2), (archived, 3)] {
+            store.put_op_bundle(opid, bundle(n)).unwrap();
+            store.set_op_validity(opid, false).unwrap();
+        }
+        for opid in [child, archived] {
+            let bundle_id = store.bundle_of_op(opid).unwrap().unwrap();
+            store.put_op_input(opout(1), opid, bundle_id).unwrap();
+        }
+        // a valid op in the parent bundle, and an invalid op with no bundle
+        store.put_op_bundle(op(4), bundle(1)).unwrap();
+        store.set_op_validity(op(5), false).unwrap();
+        assert!(store.revalidatable_ops().unwrap().is_empty());
+
+        // witnesses with no ord, then archived, are not valid
+        for (n, txid_n) in [(1, 1), (1, 4), (2, 2), (3, 3)] {
+            store.put_bundle_witness(bundle(n), txid(txid_n)).unwrap();
+        }
+        assert!(store.revalidatable_ops().unwrap().is_empty());
+        for n in 1..=4 {
+            store
+                .put_witness_ord(txid(n), WitnessOrd::Archived)
+                .unwrap();
+        }
+        assert!(store.revalidatable_ops().unwrap().is_empty());
+
+        // the second witness of the parent bundle is enough, and the children wait for the parent
+        for n in [2, 4] {
+            store
+                .put_witness_ord(txid(n), WitnessOrd::Tentative)
+                .unwrap();
+        }
+        assert_eq!(
+            store.revalidatable_ops().unwrap(),
+            BTreeMap::from([(parent, bundle(1))])
+        );
+
+        // with the parent valid, only the child with a valid witness is listed
+        store.set_op_validity(parent, true).unwrap();
+        assert_eq!(
+            store.revalidatable_ops().unwrap(),
+            BTreeMap::from([(child, bundle(2))])
+        );
+        store.set_op_validity(child, true).unwrap();
+        assert!(store.revalidatable_ops().unwrap().is_empty());
     }
 
     #[test]

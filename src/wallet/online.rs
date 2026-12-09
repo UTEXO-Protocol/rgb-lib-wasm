@@ -12796,8 +12796,8 @@ pub(crate) mod send_end_tests {
     use crate::no_wallet::recipient_id_from_script_buf;
     use crate::wallet::offline::export_contract_tests::asset_colorings;
     use crate::wallet::offline::test_wallet::{
-        add_fake_txos, assert_no_partial_change, make_test_wallet, pending_mint_locks, state,
-        state_but_bdk,
+        add_fake_txos, assert_no_partial_change, make_test_wallet, pending_mint_locks,
+        sign_own_inputs, sign_tx, state, state_but_bdk,
     };
     use crate::wallet::rust_only::{AssetColoringInfo, ColoringInfo};
     use strict_encoding::StrictDumb;
@@ -13392,7 +13392,11 @@ pub(crate) mod send_end_tests {
                     .script_pubkey(),
             }],
         };
-        wallet.bdk_wallet.apply_unconfirmed_txs([(spend, 1)]);
+        let spend = sign_tx(&wallet, spend);
+        wallet
+            .bdk_wallet
+            .apply_unconfirmed_txs([(spend.clone(), 1)]);
+        assert!(wallet.bdk_wallet.get_tx(spend.compute_txid()).is_some());
         let idx = seed_batch(
             &wallet,
             &txid,
@@ -13931,6 +13935,9 @@ pub(crate) mod send_end_tests {
                     script_pubkey,
                 };
                 wallet.bdk_wallet.insert_txout(input, txout);
+                let mut signed = parsed.clone();
+                sign_own_inputs(&wallet, &mut signed);
+                let psbt = signed.to_string();
                 seed_txo(&wallet, &input.txid.to_string(), input.vout);
                 wallet._record_vanilla_begin(&parsed, r#type).unwrap();
                 let res = block_on(assert_no_partial_change(&mut wallet, fault, 1, async |w| {
@@ -14021,6 +14028,9 @@ pub(crate) mod send_end_tests {
             script_pubkey: input_spk,
         };
         wallet.bdk_wallet.insert_txout(input, txout);
+        let mut signed = parsed.clone();
+        sign_own_inputs(&wallet, &mut signed);
+        let psbt = signed.to_string();
         seed_txo(&wallet, &input.txid.to_string(), input.vout);
         let create_utxos = WalletTransactionType::CreateUtxos;
         wallet._record_vanilla_begin(&parsed, create_utxos).unwrap();
@@ -19554,6 +19564,7 @@ pub(crate) mod send_end_tests {
                 .collect(),
         };
         let txid = tx.compute_txid();
+        let tx = sign_tx(wallet, tx);
         wallet.bdk_wallet.apply_unconfirmed_txs([(tx, last_seen)]);
         txid
     }
@@ -19706,6 +19717,110 @@ pub(crate) mod send_end_tests {
         assert!(!wallet.bdk_dropped_tx(&Txid::from_byte_array([9; 32]).to_string()));
     }
 
+    // A colored sync keeps an unconfirmed spend of a wallet output that has a foreign input only
+    // when the spend is signed and esplora reports the foreign prevout.
+    #[test]
+    fn colored_sync_keeps_only_verified_spends() {
+        for (signed, foreign_prevout, kept) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            let (mut wallet, _) = setup_at(INDEXER_URL);
+            let funded = new_script(&mut wallet);
+            let paid = new_script(&mut wallet);
+            let funding = incoming(&mut wallet, 8, &[funded.clone()], 1);
+            confirm_tx(&mut wallet, funding);
+            let foreign = OutPoint::new(Txid::from_byte_array([5; 32]), 0);
+            let foreign_txout = TxOut {
+                value: BdkAmount::from_sat(5000),
+                script_pubkey: ScriptBuf::new(),
+            };
+            let spend = BdkTransaction {
+                version: BdkTxVersion::TWO,
+                lock_time: BdkLockTime::ZERO,
+                input: [OutPoint::new(funding, 0), foreign]
+                    .map(|previous_output| TxIn {
+                        previous_output,
+                        ..Default::default()
+                    })
+                    .to_vec(),
+                output: vec![TxOut {
+                    value: BdkAmount::from_sat(5500),
+                    script_pubkey: paid.clone(),
+                }],
+            };
+            let spend_txid = spend.compute_txid();
+            let mut psbt = Psbt::from_unsigned_tx(spend).unwrap();
+            psbt.inputs[1].witness_utxo = Some(foreign_txout.clone());
+            if signed {
+                sign_own_inputs(&wallet, &mut psbt);
+            }
+            let spend = psbt.extract_tx_unchecked_fee_rate();
+            let funding_txout = wallet
+                .bdk_wallet
+                .tx_graph()
+                .get_txout(OutPoint::new(funding, 0))
+                .cloned();
+            let prevouts = [funding_txout, foreign_prevout.then_some(foreign_txout)];
+            let vin: Vec<_> = spend
+                .input
+                .iter()
+                .zip(prevouts)
+                .map(|(txin, prevout)| {
+                    serde_json::json!({
+                        "txid": txin.previous_output.txid,
+                        "vout": txin.previous_output.vout,
+                        "prevout": prevout.map(|p| serde_json::json!({
+                            "value": p.value.to_sat(),
+                            "scriptpubkey": p.script_pubkey,
+                        })),
+                        "scriptsig": txin.script_sig,
+                        "witness": txin.witness,
+                        "sequence": txin.sequence.0,
+                        "is_coinbase": false,
+                    })
+                })
+                .collect();
+            let body = serde_json::to_vec(&[serde_json::json!({
+                "txid": spend_txid,
+                "version": spend.version.0,
+                "locktime": spend.lock_time.to_consensus_u32(),
+                "vin": vin,
+                "vout": [{ "value": 5500, "scriptpubkey": paid }],
+                "size": spend.total_size(),
+                "weight": spend.weight().to_wu(),
+                "status": { "confirmed": false },
+                "fee": 1000,
+            })])
+            .unwrap();
+            let hash = <sha256::Hash as Sha256Hash>::hash(paid.as_bytes());
+            let paid_path = format!("/scripthash/{hash:x}/txs");
+            let url = fake_esplora(move |path| {
+                if path == paid_path {
+                    ("200 OK", body.clone())
+                } else {
+                    super::abort_tests::scan_route(path)
+                }
+            });
+            wallet.online_data = Some(OnlineData::for_test(&url));
+
+            let options = SyncOptions {
+                keychain: SyncKeychain::Colored,
+                strategy: SyncStrategy::FullSync,
+            };
+            block_on(wallet.sync_wallet(options, false)).unwrap();
+
+            let msg = format!("signed: {signed}, foreign prevout: {foreign_prevout}");
+            assert_eq!(
+                wallet.bdk_wallet.get_tx(spend_txid).is_some(),
+                kept,
+                "{msg}"
+            );
+            assert_eq!(db_txo(&wallet, spend_txid, 0).is_some(), kept, "{msg}");
+        }
+    }
+
     #[test]
     fn sync_evicts_unreported_incoming_txs() {
         for strategy in [SyncStrategy::FullSync, SyncStrategy::FastSync] {
@@ -19804,17 +19919,18 @@ pub(crate) mod send_end_tests {
         );
         let vanilla_txid = vanilla_funding.compute_txid();
         // unconfirmed TXs: one spends a colored output, one a vanilla output
-        wallet.bdk_wallet.apply_unconfirmed_txs([
-            (vanilla_funding, 0),
-            (
-                tx(
-                    OutPoint::new(Txid::from_str(&funding_txid).unwrap(), 0),
-                    vec![],
-                ),
-                0,
+        wallet
+            .bdk_wallet
+            .apply_unconfirmed_txs([(vanilla_funding, 0)]);
+        let spends = [
+            tx(
+                OutPoint::new(Txid::from_str(&funding_txid).unwrap(), 0),
+                vec![],
             ),
-            (tx(OutPoint::new(vanilla_txid, 0), vec![]), 0),
-        ]);
+            tx(OutPoint::new(vanilla_txid, 0), vec![]),
+        ]
+        .map(|spend| (sign_tx(&wallet, spend), 0));
+        wallet.bdk_wallet.apply_unconfirmed_txs(spends);
 
         let _ = block_on(wallet.fast_sync(true));
 
@@ -22662,7 +22778,7 @@ mod fee_estimation_tests {
 mod sync_options_tests {
     use super::abort_tests::scan_route;
     use super::*;
-    use crate::wallet::offline::test_wallet::make_test_wallet;
+    use crate::wallet::offline::test_wallet::{make_test_wallet, sign_tx};
 
     // Make the wallet know an unconfirmed TX that spends `prev` and pays `spk`.
     fn pay(wallet: &mut Wallet, spk: ScriptBuf, prev: OutPoint) -> Txid {
@@ -22679,6 +22795,7 @@ mod sync_options_tests {
             }],
         };
         let txid = tx.compute_txid();
+        let tx = sign_tx(wallet, tx);
         wallet.bdk_wallet.apply_unconfirmed_txs([(tx, 1)]);
         txid
     }
