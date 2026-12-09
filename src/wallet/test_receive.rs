@@ -4,10 +4,11 @@ use std::{collections::HashMap, str::FromStr};
 
 use wasm_bindgen_test::*;
 
-use super::offline::MOCK_MAX_TRANSPORT_ENDPOINTS;
 use super::offline::test_wallet::assert_no_partial_change;
+use super::offline::{MOCK_ISSUE_MEDIA, MOCK_MAX_TRANSPORT_ENDPOINTS};
 use super::online::assert_abort_restores;
 use super::test_bfa::utils::*;
+use super::test_send::{ResetMocks, test_media};
 use bdk_wallet::KeychainKind;
 use rgb_lib_wasm::bitcoin::psbt::Psbt;
 use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
@@ -1100,6 +1101,69 @@ async fn out_of_band_receive_paying_two_destinations_refused() {
     assert_eq!(status, &Some(TransferStatus::Failed));
     let assets = rcv.list_assets(vec![AssetSchema::Nia]).unwrap().nia;
     assert!(assets.unwrap_or_default().is_empty());
+}
+
+// An unknown asset takes its media from the wallet, else from the given bytes.
+#[wasm_bindgen_test]
+async fn out_of_band_media() {
+    let _reset = ResetMocks;
+    let (mut wallet, online) = sender().await;
+    let (mut rcv, rcv_online) = sender().await;
+    MOCK_ISSUE_MEDIA.set(Some(test_media()));
+    let issued = wallet.issue_asset_nia("TST".into(), "Test".into(), 0, vec![1000; 3]);
+    let asset_a = issued.unwrap().asset_id;
+    MOCK_ISSUE_MEDIA.set(Some(test_media()));
+    let asset_b = issue(&wallet);
+
+    let mut sends = vec![];
+    for asset_id in [&asset_a, &asset_a, &asset_a, &asset_b] {
+        let exp = default_rcv_expiration();
+        let data = blind_rcv(&mut rcv, &rcv_online, None, Assignment::Any, exp, vec![]);
+        let data = data.await.unwrap();
+        let recipients = vec![out_of_band(recipient(
+            &data.recipient_id,
+            66,
+            None,
+            PROXY_URL,
+        ))];
+        let map = HashMap::from([(asset_id.clone(), recipients)]);
+        let (_, txid) = begin_end(&mut wallet, &online, map, false).await;
+        let bytes = wallet.get_send_consignment(asset_id, &txid).unwrap();
+        sends.push((data.batch_transfer_idx, bytes));
+    }
+    async fn provide(
+        rcv: &mut Wallet,
+        online: &Online,
+        (idx, bytes): &(i32, Vec<u8>),
+        media: Vec<Vec<u8>>,
+    ) -> Option<TransferStatus> {
+        let res = rcv.provide_out_of_band_consignment(online.clone(), bytes, media);
+        let res = res.await.unwrap();
+        assert_eq!(res.keys().collect::<Vec<_>>(), vec![idx]);
+        res[idx].updated_status
+    }
+
+    // no bytes, then wrong bytes: the receive fails and keeps no asset and no media
+    for (send, media) in sends[..2].iter().zip([vec![], vec![b"other".to_vec()]]) {
+        let status = provide(&mut rcv, &rcv_online, send, media).await;
+        assert_eq!(status, Some(TransferStatus::Failed));
+        assert!(rcv.database.check_asset_exists(asset_a.clone()).is_err());
+        assert!(rcv.media.borrow().is_empty());
+    }
+
+    // the right bytes among others
+    let media = vec![b"other".to_vec(), b"media".to_vec()];
+    let status = provide(&mut rcv, &rcv_online, &sends[2], media).await;
+    assert_eq!(status, Some(TransferStatus::WaitingBroadcast));
+    let exported = rcv.export_contract(asset_a.clone()).unwrap();
+    assert_eq!(exported.media, vec![b"media".to_vec()]);
+    assert_eq!(rcv.media.borrow().len(), 1);
+
+    // the same digest needs no bytes
+    let status = provide(&mut rcv, &rcv_online, &sends[3], vec![]).await;
+    assert_eq!(status, Some(TransferStatus::WaitingBroadcast));
+    let exported = rcv.export_contract(asset_b.clone()).unwrap();
+    assert_eq!(exported.media, vec![b"media".to_vec()]);
 }
 
 /// A wallet with BTC to pay a receive.

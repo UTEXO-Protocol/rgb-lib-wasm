@@ -5600,8 +5600,9 @@ impl Wallet {
         .await
     }
 
-    /// Fetch the media of a contract from the proxy and check it against the contract. Return
-    /// `false` if it is missing and an error if it does not match.
+    /// Check the media of a contract. A proxy receive fetches it and errors on a mismatch. An
+    /// out-of-band receive uses the wallet media, then the given bytes by digest. Return `false`
+    /// if a media is missing.
     #[allow(clippy::too_many_arguments)]
     async fn _contract_media_verified(
         &mut self,

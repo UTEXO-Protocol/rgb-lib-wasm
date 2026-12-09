@@ -7449,4 +7449,29 @@ pub(crate) mod export_contract_tests {
             "{res:?}"
         );
     }
+
+    #[cfg(feature = "esplora")]
+    #[test]
+    fn match_media_is_all_or_nothing() {
+        let wallet = exporting_wallet();
+        let old = hex::encode(sha256_digest(b"old"));
+        wallet.media.borrow_mut().insert(old, b"old".to_vec());
+        let before = wallet.media.borrow().clone();
+
+        // A missing second attachment drops the first.
+        let res = wallet.match_media(
+            vec![media_attachment(b"new"), media_attachment(b"missing")],
+            &[b"new".to_vec()],
+        );
+        assert_eq!(res, None);
+
+        // A missing attachment keeps the media the wallet had.
+        let res = wallet.match_media(
+            vec![media_attachment(b"old"), media_attachment(b"missing")],
+            &[],
+        );
+        assert_eq!(res, None);
+
+        assert_eq!(*wallet.media.borrow(), before);
+    }
 }

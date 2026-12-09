@@ -3520,7 +3520,9 @@ async fn out_of_band_transfer_through_js() {
         wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(p)).await
     };
     let consignment = "provideOutOfBandConsignment";
-    let media = JsValue::from(js_sys::Array::new());
+    // The asset has no media, so the given bytes are not used.
+    let media = js_sys::Array::of1(&js_sys::Uint8Array::from(&[9u8, 9, 9][..]));
+    let media = JsValue::from(media);
     let args = [receiver_online.clone(), bytes.into(), media.clone()];
     let provided = call(&receiver, consignment, &args).await.unwrap();
     let provided: js_sys::Map = provided.dyn_into().unwrap();

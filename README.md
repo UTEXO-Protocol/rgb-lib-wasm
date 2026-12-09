@@ -619,7 +619,7 @@ Network and witness version arguments take the exact names: `'Mainnet'`, `'Testn
 | `getReceivedMint(recipientId)` | no | Return what the lock of each checked mint received on a recipient ID has to match (`lockId`, `amount`, `beforeBlock`), one per transfer; an empty array if none |
 | `getConsignment(transferIdx)` | no | Return the consignment of a transfer (`Uint8Array`) or `null` |
 | `refresh(online, assetId?, filter, skipSync, signal?)` | yes | Refresh pending transfers |
-| `provideOutOfBandConsignment(online, consignment, media, signal?)` | yes | Receive the consignment of out-of-band receives (bytes from the sender). `media` gives the bytes of the media an unknown asset needs. Returns a `Map` as `refresh` does |
+| `provideOutOfBandConsignment(online, consignment, media, signal?)` | yes | Receive the consignment of out-of-band receives (bytes from the sender). `media` gives the bytes of the media an unknown asset needs. The wallet's media come first; a missing one fails the receive. Returns a `Map` as `refresh` does |
 | `provideOutOfBandAck(online, recipientId)` | yes | Record the ACK of an out-of-band recipient of a `WaitingCounterparty` send. Returns the `OperationResult` when the last ACK broadcasts the TX, else `null`. Takes no signal |
 | `failTransfers(online, batchIdx?, noAssetOnly, skipSync, signal?)` | yes | Fail pending transfers |
 | `deleteTransfers(batchIdx?, noAssetOnly)` | no | Delete failed transfers |
