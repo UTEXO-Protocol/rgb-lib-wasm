@@ -903,9 +903,16 @@ fn broadcast_deadline(
 /// it dropped its data): the ACKs cannot be retrieved anymore, so the caller falls back to
 /// checking whether the TX was broadcast. That case returns `Ok(())`. Any other proxy response
 /// cannot be unambiguously interpreted safely and is surfaced as an error.
+///
+/// An invalid content signature is not a valid answer to `ack.get`, which carries no content, so
+/// it's surfaced as a generic proxy error: [`Error::InvalidContentSignature`] is only returned
+/// for a batch settled as untrusted (see `settle_untrusted_batch`), which is what denying its
+/// fail relies upon.
 fn check_get_ack_error(err: JsonRpcError) -> Result<(), Error> {
+    let details = err.details();
     match map_proxy_error(err) {
         Error::OperationNotFound => Ok(()),
+        Error::InvalidContentSignature => Err(Error::Proxy { details }),
         e => Err(e),
     }
 }
@@ -7521,9 +7528,7 @@ impl Wallet {
                         })?;
                 debug!(self.logger, "Transfer ID: {transfer_id}");
                 // a transfer absent from the response has not been responded to yet
-                let ack = ack_data.acks.get(&transfer_id).copied();
-                let sig = ack_data.signatures.get(&transfer_id).cloned();
-                let (Some(ack), Some(sig_hex)) = (ack, sig) else {
+                let Some(ack) = ack_data.acks.get(&transfer_id).copied() else {
                     continue;
                 };
 
@@ -7543,9 +7548,15 @@ impl Wallet {
                             details: s!("missing consignment hash"),
                         })?;
                 let digest = Self::ack_digest(&transfer_id, ack, &consignment_hash);
-                let sig_bytes =
-                    hex::decode(&sig_hex).map_err(|_| Error::InvalidContentSignature)?;
-                if !verify_ed25519(&vk, &digest, &sig_bytes) {
+                // A missing or malformed signature counts as one that does not verify.
+                let sig_bytes = ack_data
+                    .signatures
+                    .as_ref()
+                    .and_then(|signatures| signatures.get(&transfer_id))
+                    .and_then(|sig_hex| sig_hex.as_deref())
+                    .and_then(|sig_hex| hex::decode(sig_hex).ok())
+                    .filter(|sig_bytes| verify_ed25519(&vk, &digest, sig_bytes));
+                let Some(sig_bytes) = sig_bytes else {
                     // the proxy served an ACK the recipient never signed, so it is corrupt or
                     // forging ACKs and nothing it says can be trusted. The batch cannot be failed
                     // right away either, as the proxy may have released the TX, so it is settled
@@ -7558,7 +7569,7 @@ impl Wallet {
                         )
                         .await
                         .map(Some);
-                }
+                };
 
                 let mut updated_transfer: DbTransferActMod = transfer.clone().into();
                 updated_transfer.ack = ActiveValue::Set(Some(ack));
@@ -7842,9 +7853,9 @@ impl Wallet {
 
     /// Settle an outgoing batch transfer whose sender proxy can no longer be relied upon to tell
     /// whether the signed TX was released (it lost the operation, or serves an ACK with an invalid
-    /// signature): complete it if its TX is on-chain, otherwise fail it once its broadcast
-    /// deadline (expiration plus the sender proxy retention grace) has passed on the proxy's clock
-    /// too, accepting the residual risk of a TX broadcast later anyway.
+    /// or missing signature): complete it if its TX is on-chain, otherwise fail it once its
+    /// broadcast deadline (expiration plus the sender proxy retention grace) has passed on the
+    /// proxy's clock too, accepting the residual risk of a TX broadcast later anyway.
     ///
     /// While the transfer has to keep waiting, `waiting_error` is returned, so that the refresh
     /// reports why the transfer cannot progress and a fail attempt is denied.
@@ -15073,47 +15084,7 @@ pub(crate) mod send_end_tests {
     #[test]
     fn create_consignments_uses_stored_fascia() {
         let (mut w, online) = rgb_op_setup(2);
-        let asset_id = issue_ifa(&w, vec![], false, None);
-        let mut proxy = mockito::Server::new();
-        let _info = rpc_mock(&mut proxy, "server.info", INFO_BODY);
-        let endpoint = format!("rpc://{}", proxy.host_with_port());
-        let script = new_script(&mut w);
-        let rid = recipient_id_from_script_buf(script, BitcoinNetwork::Regtest);
-        let public_key = hex::encode(recipient_pubkey());
-        let invoice_id = crate::encryption::invoice_id(&rid, &public_key);
-        let _check = rpc_mock(
-            &mut proxy,
-            "invoice.check",
-            &format!(
-                r#"{{"jsonrpc":"2.0","id":null,"result":{{"{invoice_id}":{{"status":"available","pow_difficulty":"0"}}}}}}"#
-            ),
-        );
-        let expiration = now().unix_timestamp() as u64 + 1000;
-        let recipient = Recipient {
-            recipient_id: rid,
-            witness_data: Some(WitnessData {
-                amount_sat: 1000,
-                blinding: None,
-            }),
-            assignment: Assignment::Fungible(10),
-            transport_endpoints: vec![endpoint.clone()],
-            public_key: Some(public_key),
-            encryption: Encryption::Required,
-            expiration_timestamp: Some(expiration),
-        };
-        let begin = block_on(w.send_begin(
-            online.clone(),
-            HashMap::from([(asset_id.clone(), vec![recipient])]),
-            true,
-            1,
-            1,
-            expiration,
-            Some(endpoint),
-            None,
-            false,
-        ))
-        .unwrap();
-        let signed = w.sign_psbt(begin.psbt, None).unwrap();
+        let (asset_id, signed) = begin_rgb_send(&mut w, online, false);
         let tx = Psbt::from_str(&signed).unwrap().unsigned_tx;
         let txid = tx.compute_txid().to_string();
         // no post reaches a proxy
@@ -16655,6 +16626,18 @@ pub(crate) mod send_end_tests {
             check_get_ack_error(proxy_error(-500)).unwrap_err(),
             Error::Proxy { .. }
         ));
+        // not a valid answer to ack.get: not to be mistaken for a batch settled as untrusted
+        let err = JsonRpcError {
+            code: -503,
+            message: s!("invalid signature"),
+            data: Some(serde_json::json!({ "fields": ["signature"] })),
+        };
+        assert_eq!(
+            check_get_ack_error(err),
+            Err(Error::Proxy {
+                details: s!("invalid signature: signature")
+            })
+        );
     }
 
     #[test]
@@ -18262,6 +18245,145 @@ pub(crate) mod send_end_tests {
             .unwrap();
         assert_eq!(first.ack, None);
         assert_eq!(first.ack_signature, None);
+    }
+
+    #[test]
+    fn bad_ack_signature_fails_once_expired() {
+        for signatures in BAD_SIGNATURES {
+            bad_ack_signature(signatures, false);
+        }
+    }
+
+    #[test]
+    fn bad_ack_signature_completes_if_broadcast() {
+        for signatures in BAD_SIGNATURES {
+            bad_ack_signature(signatures, true);
+        }
+    }
+
+    // missing entry, not hex, odd length, null entry, null map
+    const BAD_SIGNATURES: [&str; 5] = [
+        "{}",
+        r#"{"transfer":"not hex"}"#,
+        r#"{"transfer":"0"}"#,
+        r#"{"transfer":null}"#,
+        "null",
+    ];
+
+    // Begin a send of a new asset. Return the asset ID and the signed PSBT.
+    fn begin_rgb_send(wallet: &mut Wallet, online: Online, dry_run: bool) -> (String, String) {
+        let asset_id = issue_ifa(wallet, vec![], false, None);
+        let mut proxy = mockito::Server::new();
+        let _info = rpc_mock(&mut proxy, "server.info", INFO_BODY);
+        let endpoint = format!("rpc://{}", proxy.host_with_port());
+        let script = new_script(wallet);
+        let rid = recipient_id_from_script_buf(script, BitcoinNetwork::Regtest);
+        let public_key = hex::encode(recipient_pubkey());
+        let invoice_id = crate::encryption::invoice_id(&rid, &public_key);
+        let _check = rpc_mock(
+            &mut proxy,
+            "invoice.check",
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":null,"result":{{"{invoice_id}":{{"status":"available","pow_difficulty":"0"}}}}}}"#
+            ),
+        );
+        let expiration = now().unix_timestamp() as u64 + 1000;
+        let recipient = Recipient {
+            recipient_id: rid,
+            witness_data: Some(WitnessData {
+                amount_sat: 1000,
+                blinding: None,
+            }),
+            assignment: Assignment::Fungible(10),
+            transport_endpoints: vec![endpoint.clone()],
+            public_key: Some(public_key),
+            encryption: Encryption::Required,
+            expiration_timestamp: Some(expiration),
+        };
+        let begin = block_on(wallet.send_begin(
+            online,
+            HashMap::from([(asset_id.clone(), vec![recipient])]),
+            true,
+            1,
+            1,
+            expiration,
+            Some(endpoint),
+            None,
+            dry_run,
+        ))
+        .unwrap();
+        (asset_id, wallet.sign_psbt(begin.psbt, None).unwrap())
+    }
+
+    // The sender proxy serves an ACK with the signature map `signatures`. The TX is on-chain when
+    // `broadcast` is set, else the deadlines pass.
+    fn bad_ack_signature(signatures: &str, broadcast: bool) {
+        let (mut wallet, online) = rgb_op_setup(2);
+        let (_, signed) = begin_rgb_send(&mut wallet, online, true);
+        let tx = Psbt::from_str(&signed).unwrap().extract_tx().unwrap();
+        let txid = tx.compute_txid().to_string();
+        let tx = bdk_wallet::bitcoin::consensus::serialize(&tx);
+        wallet.transfer_artifacts.get_mut(&txid).unwrap().signed_tx = Some(tx.clone());
+        let online = use_esplora(&mut wallet, fake_esplora(esplora_route(None)));
+        let mut server = mockito::Server::new();
+        let _ack = rpc_mock(
+            &mut server,
+            "ack.get",
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":null,"result":{{"acks":{{"transfer":true}},"signatures":{signatures}}}}}"#
+            ),
+        );
+        let now = now().unix_timestamp();
+        let idx = seed_outgoing(
+            &wallet,
+            &txid,
+            TransferStatus::WaitingCounterparty,
+            Some(now + 1000),
+            None,
+            &server.url(),
+            None,
+        );
+        let set = |wallet: &Wallet, expiration: i64, deadline: i64| {
+            let mut batch = DbBatchTransferActMod {
+                idx: ActiveValue::Set(idx),
+                expiration: ActiveValue::Set(Some(expiration)),
+                broadcast_deadline: ActiveValue::Set(Some(deadline)),
+                ..Default::default()
+            };
+            wallet.database.update_batch_transfer(&mut batch).unwrap();
+        };
+        let assert_waiting = |wallet: &mut Wallet, online: Online| {
+            let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+            assert!(matches!(
+                res[&idx].failure,
+                Some(Error::InvalidContentSignature)
+            ));
+            let res = block_on(wallet.fail_transfers(online, Some(idx), false, true));
+            assert_eq!(res, Err(Error::CannotFailBatchTransfer));
+            let res = block_on(wallet.fail_transfers(online, None, false, true));
+            assert_eq!(res, Ok(false));
+            assert_eq!(status(wallet, idx), TransferStatus::WaitingCounterparty);
+        };
+
+        assert_waiting(&mut wallet, online);
+        if broadcast {
+            let online = use_esplora(&mut wallet, fake_esplora(esplora_route(Some(tx))));
+            let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+            assert!(res[&idx].failure.is_none());
+            assert_eq!(
+                res[&idx].updated_status,
+                Some(TransferStatus::WaitingConfirmations)
+            );
+            assert_eq!(status(&wallet, idx), TransferStatus::WaitingConfirmations);
+        } else {
+            // expiration alone is not enough
+            set(&wallet, now - 400, now + 1000);
+            assert_waiting(&mut wallet, online);
+            set(&wallet, now - 1000, now - 400);
+            let res = block_on(wallet.fail_transfers(online, Some(idx), false, true));
+            assert_eq!(res, Ok(true));
+            assert_eq!(status(&wallet, idx), TransferStatus::Failed);
+        }
     }
 
     #[test]

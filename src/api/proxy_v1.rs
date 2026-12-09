@@ -57,7 +57,7 @@ impl JsonRpcError {
     }
 
     /// The error message, followed by the offending fields (`data.fields`) when reported.
-    fn details(&self) -> String {
+    pub(crate) fn details(&self) -> String {
         let fields: Vec<&str> = self
             .data
             .as_ref()
@@ -167,7 +167,9 @@ pub struct PostAckResponse {
 pub(crate) struct GetAckResponse {
     // transfers that have not been responded to yet (pending) are absent from both maps
     pub(crate) acks: HashMap<String, bool>,
-    pub(crate) signatures: HashMap<String, String>,
+    // A missing or null map or entry still deserializes.
+    #[serde(default)]
+    pub(crate) signatures: Option<HashMap<String, Option<String>>>,
 }
 
 /// Per-transfer data registered with `ack.prepare`, whose signed TX travels in the uploaded file.
@@ -860,6 +862,34 @@ impl ProxyClient {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn get_ack_response_missing_signatures() {
+        let parse = |signatures: &str| -> GetAckResponse {
+            serde_json::from_str(&format!(r#"{{"acks":{{"tid":true}}{signatures}}}"#)).unwrap()
+        };
+
+        // signature provided
+        let res = parse(r#","signatures":{"tid":"00"}"#);
+        assert_eq!(res.acks.get("tid"), Some(&true));
+        assert_eq!(res.signatures.unwrap().get("tid"), Some(&Some(s!("00"))));
+
+        // entry missing from the map
+        let res = parse(r#","signatures":{}"#);
+        assert!(res.signatures.unwrap().is_empty());
+
+        // null entry
+        let res = parse(r#","signatures":{"tid":null}"#);
+        assert_eq!(res.signatures.unwrap().get("tid"), Some(&None));
+
+        // null map
+        let res = parse(r#","signatures":null"#);
+        assert!(res.signatures.is_none());
+
+        // key absent
+        let res = parse("");
+        assert!(res.signatures.is_none());
+    }
 
     fn assert_proxy_errors<T, F, Fut>(f: F)
     where
