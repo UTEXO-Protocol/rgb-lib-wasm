@@ -427,10 +427,12 @@ async fn send_end_retry_after_post_failure() {
     drop(wallet);
     let mut wallet = reloaded;
     assert_eq!(wallet.get_consignment(transfer_idx), Ok(built));
+    clear_rpc_hooks();
     assert_eq!(
         end(&mut wallet, &online, &signed).await,
-        Err(Error::SignedTxCleared)
+        Err(Error::SendCancelled)
     );
+    assert_eq!(rpc_total(), 0);
     assert!(
         sends(&wallet, &txid)
             .iter()
@@ -1165,17 +1167,24 @@ async fn send_end_after_expiration() {
     let (_, other_signed, _) =
         begin_short(&mut other, &other_online, other_map, other_expiration).await;
 
+    // the sender proxy registers the operation but its answer is lost: the send fails before any
+    // post
     let expiration = now_secs() + 10;
     let (_, signed, txid) = begin_short(&mut wallet, &online2, map, expiration).await;
-    // the operation is registered on the sender proxy, then the post fails
-    // in a browser a failed post may reach the proxy: the end revokes the signed TX, then fails
-    rpc_fail(PROXY_URL, "consignment.post");
+    rpc_hook(
+        PROXY_URL,
+        "ack.prepare",
+        "throw new TypeError('injected failure')",
+    );
     assert!(matches!(
         end(&mut wallet, &online2, &signed).await,
         Err(Error::Proxy { .. })
     ));
-    assert_eq!(rpc_count("ack.clean"), 1);
+    assert_eq!(rpc_count("consignment.post"), 0);
     clear_rpc_hooks();
+    let saved = sends(&wallet, &txid);
+    assert!(!saved.is_empty());
+    assert!(saved.iter().all(|t| t.status == TransferStatus::Initiated));
 
     // both operations expire in one wait
     sleep_until(other_expiration.max(expiration) + 1).await;
@@ -1765,10 +1774,10 @@ async fn send_post_error_revoked_impl(code: i64, error: Error) {
     clear_rpc_hooks();
     assert_eq!(res, Err(error));
 
-    // the operation can no longer complete, so it cannot end again
+    // the operation can no longer complete: ending it again tells that it was cancelled
     assert_eq!(
         end(&mut wallet, &online, &signed).await,
-        Err(Error::SignedTxCleared)
+        Err(Error::SendCancelled)
     );
     assert!(sends(&wallet, &txid).is_empty());
 
@@ -1800,6 +1809,48 @@ async fn send_post_error_revoked() {
 #[wasm_bindgen_test]
 async fn send_post_error_refused_but_stored() {
     send_post_error_revoked_impl(-111, Error::InvoiceExpired).await;
+}
+
+#[wasm_bindgen_test]
+async fn send_post_error_unreachable_revoked() {
+    let (mut wallet, online) = sender().await;
+    let asset_id = issue(&wallet, "TST", 1000);
+    let outpoint = asset_outpoint(&mut wallet, &asset_id).await;
+    let (mut rcv, rcv_online) = sender().await;
+    let rid = blind(&mut rcv, &rcv_online, 66, PROXY_URL).await;
+    let map = HashMap::from([(asset_id.clone(), vec![recipient(&rid, 66, None, PROXY_URL)])]);
+
+    // the recipient proxy is unreachable: the end revokes the signed TX, then fails
+    let (_, signed, txid) = begin(&mut wallet, &online, map.clone(), false, true).await;
+    rpc_fail(PROXY_URL, "consignment.post");
+    let res = end(&mut wallet, &online, &signed).await;
+    clear_rpc_hooks();
+    assert!(matches!(res, Err(Error::Proxy { .. })));
+
+    // the send is cancelled and leaves nothing
+    assert_eq!(
+        end(&mut wallet, &online, &signed).await,
+        Err(Error::SendCancelled)
+    );
+    assert_eq!(rpc_count("ack.prepare"), 0);
+    assert!(sends(&wallet, &txid).is_empty());
+    assert!(!outpoint_spent(&outpoint).await);
+    assert_eq!(
+        wallet.get_asset_balance(asset_id.clone()).unwrap(),
+        Balance {
+            settled: 1000,
+            future: 1000,
+            spendable: 1000,
+        }
+    );
+
+    // the invoice is unused: a new send completes
+    send_now(&mut wallet, &online, map, false).await.unwrap();
+    refresh(&mut rcv, &rcv_online).await;
+    settle(&mut rcv, &rcv_online, &[rid.clone()]).await;
+    settle(&mut wallet, &online, &[rid]).await;
+    assert_eq!(balance(&wallet, &asset_id), 934);
+    assert_eq!(balance(&rcv, &asset_id), 66);
 }
 
 #[wasm_bindgen_test]
