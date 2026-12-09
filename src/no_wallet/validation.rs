@@ -21,6 +21,11 @@ pub struct ValidationOptions {
     /// ID of the asset the consignment must be for. Another asset fails with
     /// [`Error::AssetIdMismatch`] before any witness is resolved.
     pub expected_asset_id: Option<String>,
+    /// Bundles to inspect after the consignment is valid, as [`inspect_consignment`] does. The
+    /// result is in [`ConsignmentValidation::inspection`]. A [`BundleFilter::Witness`] with an
+    /// invalid TXID fails with [`Error::InvalidTxid`], and one with a witness that the consignment
+    /// does not have fails with [`Error::RgbInspection`], before any witness is resolved.
+    pub inspect: Option<BundleFilter>,
 }
 
 /// Result of validating a valid RGB consignment, see [`validate_consignment`] and
@@ -43,6 +48,9 @@ pub struct ConsignmentValidation {
     pub witnesses: Vec<ValidatedWitness>,
     /// Validation warnings, empty if there's none
     pub warnings: Vec<ValidationWarning>,
+    /// Inspection of the validated consignment, for the bundles that
+    /// [`ValidationOptions::inspect`] selects. `None` if no inspection was requested
+    pub inspection: Option<ConsignmentInspection>,
 }
 
 /// A witness transaction of a validated consignment, see [`ConsignmentValidation::witnesses`].
@@ -144,6 +152,7 @@ impl ConsignmentValidation {
         asset_schema: AssetSchema,
         safe_height: Option<NonZeroU32>,
         offchain_id: Option<RgbTxid>,
+        inspection: Option<ConsignmentInspection>,
     ) -> Self {
         let status = valid.validation_status();
         let mut witnesses: Vec<ValidatedWitness> = status
@@ -168,6 +177,7 @@ impl ConsignmentValidation {
                 .iter()
                 .map(ValidationWarning::from)
                 .collect(),
+            inspection,
         }
     }
 }
@@ -193,6 +203,11 @@ impl From<RejectListLocation> for RejectListSource {
 /// Validate a consignment without a wallet. Check each witness against the chain, except the
 /// [`ValidationOptions::offchain_txid`] one. Confirm mint claims through the EVM RPC of their
 /// chain. Check the terminal operations against the asset's reject list.
+///
+/// With [`ValidationOptions::inspect`], inspect the selected bundles after the consignment is
+/// valid, as [`inspect_consignment`] does, and return the result in
+/// [`ConsignmentValidation::inspection`]. If the valid consignment cannot be inspected, return
+/// the inspection error (normally [`Error::RgbInspection`]).
 #[cfg(feature = "esplora")]
 pub async fn validate_consignment(
     consignment_bytes: &[u8],
@@ -220,7 +235,7 @@ pub async fn validate_consignment(
         ),
         None => None,
     };
-    let (offchain_id, expected_asset_id) = parse_options(options)?;
+    let (offchain_id, expected_asset_id, bundle_selection) = parse_options(options)?;
     match UniversalFile::load(consignment_bytes) {
         Ok(UniversalFile::Transfer(c)) => {
             validate_loaded(
@@ -230,6 +245,7 @@ pub async fn validate_consignment(
                 safe_height,
                 offchain_id,
                 expected_asset_id,
+                bundle_selection,
                 options,
             )
             .await
@@ -242,6 +258,7 @@ pub async fn validate_consignment(
                 safe_height,
                 offchain_id,
                 expected_asset_id,
+                bundle_selection,
                 options,
             )
             .await
@@ -277,7 +294,9 @@ pub trait ResolveRejectList {
 /// [`LockId`] and amount, and included before the block that the mint commits to. Otherwise the
 /// call gives [`Error::MintLockNotFound`].
 ///
-/// When `safe_height` is set, a witness mined above it, or not mined, gives a warning.
+/// When `safe_height` is set, a witness mined above it, or not mined, gives a warning. With
+/// [`ValidationOptions::inspect`], the result also has the inspection of the validated
+/// consignment, as in [`validate_consignment`].
 pub fn validate_consignment_with_resolver(
     consignment_bytes: &[u8],
     resolver: &dyn ResolveWitness,
@@ -286,7 +305,7 @@ pub fn validate_consignment_with_resolver(
     safe_height: Option<NonZeroU32>,
     options: &ValidationOptions,
 ) -> Result<ConsignmentValidation, Error> {
-    let (offchain_id, expected_asset_id) = parse_options(options)?;
+    let (offchain_id, expected_asset_id, bundle_selection) = parse_options(options)?;
     match UniversalFile::load(consignment_bytes) {
         Ok(UniversalFile::Transfer(c)) => validate_loaded_with_resolver(
             &c,
@@ -296,6 +315,7 @@ pub fn validate_consignment_with_resolver(
             safe_height,
             offchain_id,
             expected_asset_id,
+            bundle_selection,
             options,
         ),
         Ok(UniversalFile::Contract(c)) => validate_loaded_with_resolver(
@@ -306,16 +326,18 @@ pub fn validate_consignment_with_resolver(
             safe_height,
             offchain_id,
             expected_asset_id,
+            bundle_selection,
             options,
         ),
         _ => Err(Error::InvalidConsignment),
     }
 }
 
-/// Parse the offchain TXID, then the expected asset ID.
+/// Parse the offchain TXID, then the expected asset ID, then the bundles to inspect.
+#[allow(clippy::type_complexity)]
 fn parse_options(
     options: &ValidationOptions,
-) -> Result<(Option<RgbTxid>, Option<ContractId>), Error> {
+) -> Result<(Option<RgbTxid>, Option<ContractId>, Option<BundleSelection>), Error> {
     let offchain_id = options
         .offchain_txid
         .as_deref()
@@ -330,14 +352,21 @@ fn parse_options(
             })
         })
         .transpose()?;
-    Ok((offchain_id, expected_asset_id))
+    let bundle_selection = options
+        .inspect
+        .as_ref()
+        .map(BundleSelection::try_from)
+        .transpose()?;
+    Ok((offchain_id, expected_asset_id, bundle_selection))
 }
 
-/// Check the asset ID and the offchain TXID, then run the deterministic validation.
+/// Check the asset ID, the offchain TXID and the witness to inspect, then run the deterministic
+/// validation.
 fn validate_start<const TRANSFER: bool>(
     consignment: &Consignment<TRANSFER>,
     offchain_id: Option<RgbTxid>,
     expected_asset_id: Option<ContractId>,
+    bundle_selection: Option<BundleSelection>,
     safe_height: Option<NonZeroU32>,
     options: &ValidationOptions,
 ) -> Result<(AssetSchema, PendingConsignment<TRANSFER>), Error> {
@@ -358,6 +387,10 @@ fn validate_start<const TRANSFER: bool>(
             txid: txid.to_string(),
         });
     }
+    // refuse a witness to inspect that the consignment does not have, before any witness is resolved
+    if let Some(bundle_selection) = &bundle_selection {
+        bundle_selection.check_witness(consignment)?;
+    }
 
     let asset_schema = AssetSchema::try_from(consignment.schema_id())?;
     let config = ValidationConfig {
@@ -373,6 +406,7 @@ fn validate_start<const TRANSFER: bool>(
 }
 
 #[cfg(feature = "esplora")]
+#[allow(clippy::too_many_arguments)]
 async fn validate_loaded<const TRANSFER: bool>(
     consignment: &Consignment<TRANSFER>,
     indexer: &Indexer,
@@ -380,12 +414,14 @@ async fn validate_loaded<const TRANSFER: bool>(
     safe_height: Option<NonZeroU32>,
     offchain_id: Option<RgbTxid>,
     expected_asset_id: Option<ContractId>,
+    bundle_selection: Option<BundleSelection>,
     options: &ValidationOptions,
 ) -> Result<ConsignmentValidation, Error> {
     let (asset_schema, mut pending) = validate_start(
         consignment,
         offchain_id,
         expected_asset_id,
+        bundle_selection,
         safe_height,
         options,
     )?;
@@ -437,11 +473,17 @@ async fn validate_loaded<const TRANSFER: bool>(
         check_terminal_opouts(&valid, &reject, &allow)?;
     }
 
+    // inspect only a valid consignment: an invalid one gives the validation error
+    let inspection = bundle_selection
+        .map(|bundle_selection| consignment_inspection(consignment, bundle_selection))
+        .transpose()?;
+
     Ok(ConsignmentValidation::new(
         &valid,
         asset_schema,
         safe_height,
         offchain_id,
+        inspection,
     ))
 }
 
@@ -455,12 +497,14 @@ fn validate_loaded_with_resolver<const TRANSFER: bool>(
     safe_height: Option<NonZeroU32>,
     offchain_id: Option<RgbTxid>,
     expected_asset_id: Option<ContractId>,
+    bundle_selection: Option<BundleSelection>,
     options: &ValidationOptions,
 ) -> Result<ConsignmentValidation, Error> {
     let (asset_schema, mut pending) = validate_start(
         consignment,
         offchain_id,
         expected_asset_id,
+        bundle_selection,
         safe_height,
         options,
     )?;
@@ -506,11 +550,17 @@ fn validate_loaded_with_resolver<const TRANSFER: bool>(
         check_terminal_opouts(&valid, &reject, &allow)?;
     }
 
+    // inspect only a valid consignment: an invalid one gives the validation error
+    let inspection = bundle_selection
+        .map(|bundle_selection| consignment_inspection(consignment, bundle_selection))
+        .transpose()?;
+
     Ok(ConsignmentValidation::new(
         &valid,
         asset_schema,
         safe_height,
         offchain_id,
+        inspection,
     ))
 }
 
@@ -1009,6 +1059,26 @@ pub(crate) mod tests {
                 bitcoin_network: BitcoinNetwork::Regtest,
                 offchain_txid,
                 expected_asset_id,
+                inspect: None,
+            },
+        ))
+    }
+
+    #[cfg(feature = "esplora")]
+    fn validate_inspecting(
+        bytes: &[u8],
+        indexer: &IndexerConfig,
+        offchain_txid: Option<String>,
+        bundle_filter: BundleFilter,
+    ) -> Result<ConsignmentValidation, Error> {
+        crate::block_on(validate_consignment(
+            bytes,
+            indexer,
+            &HashMap::new(),
+            None,
+            &ValidationOptions {
+                inspect: Some(bundle_filter),
+                ..regtest(offchain_txid)
             },
         ))
     }
@@ -1106,6 +1176,7 @@ pub(crate) mod tests {
             bitcoin_network: BitcoinNetwork::Regtest,
             offchain_txid,
             expected_asset_id: None,
+            inspect: None,
         }
     }
 
@@ -1210,7 +1281,14 @@ pub(crate) mod tests {
         let mut kts = bundle.known_transitions.to_vec();
         kts[0].transition.nonce ^= 1;
         bundle.known_transitions = Confined::try_from(kts).unwrap();
-        assert!(failed(validate(&save(transfer), &indexer, None, None)));
+        let tampered = save(transfer);
+        assert!(failed(validate(&tampered, &indexer, None, None)));
+        assert!(failed(validate_inspecting(
+            &tampered,
+            &indexer,
+            None,
+            BundleFilter::All
+        )));
 
         let (mainnet, _) = esplora(all_mined, vec![], MAINNET);
         assert!(matches!(
@@ -1240,8 +1318,44 @@ pub(crate) mod tests {
                 safe_height: None,
                 witnesses: sorted(vec![mined(terminal, 110), mined(history, 100)]),
                 warnings: vec![],
+                inspection: None,
             }
         );
+        let inspect = |filter: BundleFilter| inspect_consignment(&send_bytes, filter).unwrap();
+        // a witness to inspect that is invalid or absent is refused before any witness is resolved
+        let (unbroadcast, requests) = esplora(vec![(history, Chain::Mined(100))], vec![], REGTEST);
+        assert_eq!(
+            validate_inspecting(
+                &send_bytes,
+                &unbroadcast,
+                None,
+                BundleFilter::Witness(s!("invalid"))
+            ),
+            Err(Error::InvalidTxid)
+        );
+        let zeros = "0".repeat(64);
+        assert_eq!(
+            validate_inspecting(
+                &send_bytes,
+                &unbroadcast,
+                None,
+                BundleFilter::Witness(zeros.clone())
+            ),
+            Err(Error::RgbInspection {
+                details: format!("witness {zeros} not found in the consignment")
+            })
+        );
+        assert_eq!(
+            (hits(&requests, terminal), hits(&requests, history)),
+            (0, 0)
+        );
+        // an invalid consignment gives the validation error
+        assert!(failed(validate_inspecting(
+            &send_bytes,
+            &unbroadcast,
+            None,
+            BundleFilter::Terminals
+        )));
         // a witness above the safe height, for the expected asset
         let asset_id = send.contract_id().to_string();
         let valid =
@@ -1269,6 +1383,16 @@ pub(crate) mod tests {
             validate_expecting(&contract, &indexer, Some(1), None, Some(asset_id.clone())).unwrap();
         assert!(!valid.is_transfer && valid.witnesses.is_empty() && valid.warnings.is_empty());
         assert_eq!(valid.asset_id, asset_id);
+        // a contract inspection gives the asset only
+        let contract_inspection = validate_inspecting(&contract, &indexer, None, BundleFilter::All)
+            .unwrap()
+            .inspection
+            .unwrap();
+        assert!(!contract_inspection.is_transfer && contract_inspection.witnesses.is_empty());
+        assert_eq!(
+            contract_inspection.genesis,
+            inspect(BundleFilter::All).genesis
+        );
 
         // a history witness absent from the chain
         let (indexer, _) = esplora(vec![(terminal, Chain::Mined(110))], vec![], REGTEST);
@@ -1304,6 +1428,18 @@ pub(crate) mod tests {
                     txids: vec![terminal.to_string()]
                 }]
             );
+        }
+        // the unbroadcast transfer is inspected from the consignment
+        for filter in [
+            BundleFilter::All,
+            BundleFilter::Terminals,
+            BundleFilter::Witness(terminal.to_string()),
+            BundleFilter::Witness(history.to_string()),
+        ] {
+            let valid =
+                validate_inspecting(&send_bytes, &indexer, offchain.clone(), filter.clone())
+                    .unwrap();
+            assert_eq!(valid.inspection, Some(inspect(filter)));
         }
         assert_eq!(hits(&requests, terminal), 0);
         // the history is still checked
@@ -1434,6 +1570,7 @@ pub(crate) mod tests {
                     bitcoin_network: BitcoinNetwork::Regtest,
                     offchain_txid: None,
                     expected_asset_id: None,
+                    inspect: None,
                 },
             ))
         };
@@ -1580,6 +1717,7 @@ pub(crate) mod tests {
                 safe_height: None,
                 witnesses: sorted(vec![tentative, mined(history, 100)]),
                 warnings: vec![],
+                inspection: None,
             }
         );
 
@@ -1596,6 +1734,13 @@ pub(crate) mod tests {
             vec![ValidationWarning::UnsafeHistory {
                 txids: vec![terminal.to_string()]
             }]
+        );
+        // the resolver variant inspects the validated consignment when requested
+        let mut options = regtest(None);
+        options.inspect = Some(BundleFilter::Terminals);
+        assert_eq!(
+            run(&both, None, &options).unwrap().inspection,
+            Some(inspect_consignment(&bytes, BundleFilter::Terminals).unwrap())
         );
 
         let expected = mint().contract_id().to_string();

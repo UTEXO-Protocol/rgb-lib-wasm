@@ -13,7 +13,9 @@ pub use inspection::{
     RgbRejectListInfo, RgbTransitionInfo, TransitionGlobal, TransitionMetadata,
     inspect_consignment, inspect_fascia,
 };
-pub(crate) use inspection::{bundle_info, fascia_inspection, parse_fascia};
+pub(crate) use inspection::{
+    BundleSelection, bundle_info, consignment_inspection, fascia_inspection, parse_fascia,
+};
 #[cfg(feature = "esplora")]
 pub use spv::{SpvProofFill, WitnessWithoutProof, fill_spv_proofs};
 #[cfg(feature = "esplora")]

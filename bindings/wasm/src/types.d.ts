@@ -727,6 +727,8 @@ export interface ValidationOptions {
     offchainTxid?: string | null;
     /** ID of the asset the consignment must be for. */
     expectedAssetId?: string | null;
+    /** The bundles to inspect after the consignment is valid, as in inspectConsignment. */
+    inspect?: BundleFilter | null;
 }
 
 export type WitnessValidationStatus =
@@ -754,4 +756,6 @@ export interface ConsignmentValidation {
     safeHeight: number | null;
     witnesses: ValidatedWitness[];
     warnings: ValidationWarning[];
+    /** Inspection of the validated consignment, or null when not requested. */
+    inspection: ConsignmentInspection | null;
 }
