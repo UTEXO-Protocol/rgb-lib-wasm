@@ -14,7 +14,7 @@ use crate::no_wallet::inspection::tests::{bump_nonce, fascia_with_bumped_nonce};
 use crate::no_wallet::{
     RgbTransitionInfo, SpvProofFill, WitnessWithoutProof, fill_spv_proofs, inspect_fascia,
 };
-use crate::utils::{ABORT_AT, INDEXER_SYNCS, TRANSITION_BUILDERS_LOADED};
+use crate::utils::{ABORT_AT, BROADCAST_TXIDS, INDEXER_SYNCS, TRANSITION_BUILDERS_LOADED};
 use crate::wallet::idb_store::{load_snapshot, save_snapshot};
 use crate::wallet::offline::test_wallet::{assert_no_partial_change, state};
 use crate::wallet::online::assert_abort_restores;
@@ -2687,21 +2687,112 @@ async fn unsafe_history_donation_resumes() {
     assert_eq!(balance(&r, &asset_id).settled, 99);
 }
 
-// an out-of-band receive with unsafe history waits too, and a refresh resumes it
+// an out-of-band receive with unsafe history waits after a reload, then resumes and settles
 #[wasm_bindgen_test]
 async fn out_of_band_unsafe_history_resumes() {
     let _reset = ResetMocks;
-    let (_, _, mut r, r_on, _, rcv2, _) = park_on_safe_height(false, true).await;
+    let (mut a, a_on, r, _, asset_id, rcv2, txid2) = park_on_safe_height(false, true).await;
+    let dir = &rcv2.recipient_id;
+    let (mut r, r_on) = reopened_checked(r).await;
+    assert!(!r.received_unsafe_txids[dir].is_empty());
+    assert!(!r.received_consignment_meta.contains_key(dir));
+
+    // the history is not safe yet
+    spy_rpc();
+    clear_rpc_hooks();
+    let res = r
+        .refresh(r_on.clone(), None, vec![WAITING_SAFE_HEIGHT], false)
+        .await
+        .unwrap();
+    assert!(
+        res.values()
+            .all(|t| t.updated_status.is_none() && t.failure.is_none())
+    );
+    assert_eq!(
+        transfer_of(&r, &rcv2.recipient_id).status,
+        TransferStatus::WaitingSafeHeight
+    );
+
+    // the history is safe
     mine_blocks(1).await;
     wait_for_esplora_sync().await;
     let res = r
         .refresh(r_on.clone(), None, vec![WAITING_SAFE_HEIGHT], false)
         .await
         .unwrap();
+    let refreshed = &res[&rcv2.batch_transfer_idx];
     assert_eq!(
-        res[&rcv2.batch_transfer_idx].updated_status,
+        refreshed.updated_status,
         Some(TransferStatus::WaitingBroadcast)
     );
+    assert!(refreshed.failure.is_none());
+
+    let acked = a
+        .provide_out_of_band_ack(a_on.clone(), rcv2.recipient_id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(acked.txid, txid2);
+    assert_eq!(
+        sent(&a, &txid2).status,
+        TransferStatus::WaitingConfirmations
+    );
+
+    // the receiver sees the broadcast
+    wait_unconfirmed(&txid2).await;
+    let res = r.refresh(r_on.clone(), None, vec![], false).await.unwrap();
+    assert_eq!(
+        res[&rcv2.batch_transfer_idx].updated_status,
+        Some(TransferStatus::WaitingConfirmations)
+    );
+
+    // one confirmation settles the sender, the receive needs two
+    mine_until_confirmed(&txid2).await;
+    refresh(&mut a, &a_on).await;
+    assert_eq!(sent(&a, &txid2).status, TransferStatus::Settled);
+    let res = r.refresh(r_on.clone(), None, vec![], false).await.unwrap();
+    let refreshed = &res[&rcv2.batch_transfer_idx];
+    assert_eq!(refreshed.updated_status, None);
+    assert!(refreshed.failure.is_none());
+    assert_eq!(
+        transfer_of(&r, &rcv2.recipient_id).status,
+        TransferStatus::WaitingConfirmations
+    );
+
+    mine_blocks(1).await;
+    let res = r.refresh(r_on.clone(), None, vec![], false).await.unwrap();
+    assert_eq!(
+        res[&rcv2.batch_transfer_idx].updated_status,
+        Some(TransferStatus::Settled)
+    );
+    assert_eq!(balance(&r, &asset_id).settled, 99);
+    assert!(!r.received_unsafe_txids.contains_key(dir));
+    assert_eq!(rpc_total(), 0);
+}
+
+// an out-of-band donation with unsafe history is broadcast by the receiver when the history is safe
+#[wasm_bindgen_test]
+async fn out_of_band_unsafe_history_donation_resumes() {
+    let _reset = ResetMocks;
+    let (_, _, r, _, _, rcv2, txid2) = park_on_safe_height(true, true).await;
+    let (mut r, r_on) = reopened_checked(r).await;
+    mine_blocks(1).await;
+    wait_for_esplora_sync().await;
+    spy_rpc();
+    clear_rpc_hooks();
+    BROADCAST_TXIDS.with_borrow_mut(Vec::clear);
+    let res = r
+        .refresh(r_on.clone(), None, vec![WAITING_SAFE_HEIGHT], false)
+        .await
+        .unwrap();
+    assert_eq!(BROADCAST_TXIDS.with_borrow(Clone::clone), vec![txid2]);
+    assert_eq!(rpc_total(), 0);
+    let refreshed = &res[&rcv2.batch_transfer_idx];
+    assert_eq!(
+        refreshed.updated_status,
+        Some(TransferStatus::WaitingConfirmations)
+    );
+    assert!(refreshed.failure.is_none());
 }
 
 #[wasm_bindgen_test]
@@ -3350,16 +3441,8 @@ async fn min_confirmations() {
         assert_eq!(sent(&s, &txid).status, TransferStatus::WaitingConfirmations);
 
         if min_conf == 2 {
-            // one block is not enough: mine single blocks until the first one holds the TX
-            for _ in 0..20 {
-                mine_raw(1).await;
-                wait_for_esplora_sync().await;
-                if tx_confirmed(&txid).await == Some(true) {
-                    break;
-                }
-                sleep_ms(500).await;
-            }
-            assert_eq!(tx_confirmed(&txid).await, Some(true));
+            // one block is not enough
+            mine_until_confirmed(&txid).await;
             for (w, o) in [(&mut r, &r_on), (&mut s, &s_on)] {
                 let res = w.refresh(o.clone(), None, vec![], false).await.unwrap();
                 assert!(res.values().all(|t| t.updated_status.is_none()));
