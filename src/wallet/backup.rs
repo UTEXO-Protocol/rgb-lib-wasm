@@ -69,6 +69,8 @@ pub(crate) struct WalletBackupPayload {
     pub(crate) received_consignments: std::collections::HashMap<String, Vec<u8>>,
     pub(crate) received_consignment_meta:
         std::collections::HashMap<String, super::ReceivedConsignmentMeta>,
+    pub(crate) received_unsafe_txids:
+        std::collections::HashMap<String, std::collections::BTreeSet<String>>,
     pub(crate) received_signed_txs: std::collections::HashMap<String, Vec<u8>>,
     /// Received mints, keyed by receive dir of the transfer.
     pub(crate) received_mints: std::collections::HashMap<String, super::ReceivedMint>,
@@ -222,6 +224,7 @@ impl super::Wallet {
             transfer_artifacts: payload.transfer_artifacts,
             received_consignments: payload.received_consignments,
             received_consignment_meta: payload.received_consignment_meta,
+            received_unsafe_txids: payload.received_unsafe_txids,
             received_signed_txs: payload.received_signed_txs,
             received_mints: payload.received_mints,
             pending_mint_locks: payload.pending_mint_locks,
@@ -482,6 +485,7 @@ impl super::Wallet {
             transfer_artifacts: self.transfer_artifacts.clone(),
             received_consignments: self.received_consignments.clone(),
             received_consignment_meta: self.received_consignment_meta.clone(),
+            received_unsafe_txids: self.received_unsafe_txids.clone(),
             received_signed_txs: self.received_signed_txs.clone(),
             received_mints: self.received_mints.clone(),
             pending_mint_locks: self.pending_mint_locks.clone(),
@@ -1116,8 +1120,11 @@ mod tests {
             sender_pubkey: "11".repeat(32),
             consignment_hash: "22".repeat(32),
             batch: true,
-            unsafe_txids: BTreeSet::from(["33".repeat(32)]),
         };
+        let unsafe_txids = BTreeSet::from(["33".repeat(32)]);
+        sender
+            .received_unsafe_txids
+            .insert(s!("recipient"), unsafe_txids.clone());
         sender
             .received_consignments
             .insert(s!("recipient"), vec![1, 2, 3]);
@@ -1158,6 +1165,10 @@ mod tests {
             assert_eq!(
                 restored.received_consignment_meta.get("recipient"),
                 Some(&meta)
+            );
+            assert_eq!(
+                restored.received_unsafe_txids.get("recipient"),
+                Some(&unsafe_txids)
             );
             assert_eq!(
                 restored.received_signed_txs.get("recipient"),

@@ -487,7 +487,7 @@ async fn bfa_mint_settles_and_is_spendable() {
     let psbt = Psbt::from_str(&res.psbt).unwrap();
 
     let txid = psbt.unsigned_tx.compute_txid().to_string();
-    let bytes = a.send_consignment_bytes(&txid, &asset_id).unwrap();
+    let bytes = a.get_send_consignment(&asset_id, &txid).unwrap();
     // the stored hash and the used flags of the outgoing row
     let stored = |w: &Wallet| {
         let t = transfer_of(w, &receive.recipient_id);
@@ -1086,7 +1086,7 @@ async fn bfa_mint_history_refused_by_reject_list() {
         .list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
         .unwrap();
     let txid = transfers.last().unwrap().txid.clone().unwrap();
-    let bytes = a.send_consignment_bytes(&txid, &asset_id).unwrap();
+    let bytes = a.get_send_consignment(&asset_id, &txid).unwrap();
     let result = validate_consignment(
         &bytes,
         &esplora_config(),
@@ -2991,7 +2991,7 @@ async fn bfa_send_mint_right() {
     .await;
     // only propagate transitions move the mint right
     let inspection = inspect_consignment(
-        &a.send_consignment_bytes(&txid, &asset_id).unwrap(),
+        &a.get_send_consignment(&asset_id, &txid).unwrap(),
         BundleFilter::All,
     )
     .unwrap();
@@ -3379,4 +3379,48 @@ async fn bfa_moved_mint_right_no_btc_change() {
             .all(|u| u.utxo.outpoint != s_utxo)
     );
     assert_eq!(a.get_asset_balance(nia).unwrap().settled, 50);
+}
+
+// A mint provided out-of-band is refused before it is checked.
+#[wasm_bindgen_test]
+async fn out_of_band_mint_refused() {
+    let (mut a, a_online) = funded_wallet(wallet_data(vec![AssetSchema::Bfa]), 3).await;
+    let (mut b, b_online) = funded_wallet(wallet_data(vec![AssetSchema::Bfa]), 2).await;
+    let bridge = new_evm_address();
+    deploy_bridge(&bridge).await;
+    let asset_id = issue_bfa(&mut a, 2, &bridge);
+
+    // the minter posts to a proxy, so the test reserves the out-of-band invoice there
+    let exp = default_rcv_expiration();
+    let rcv = blind_rcv(
+        &mut b,
+        &b_online,
+        None,
+        Assignment::Fungible(MINT_AMOUNT),
+        exp,
+        vec![],
+    );
+    let rcv = rcv.await.unwrap();
+    let invoice_id = crate::encryption::invoice_id(&rcv.recipient_id, &rcv.public_key);
+    let proxy = crate::api::proxy_v1::ProxyClient::new(PROXY_URL).unwrap();
+    let expiration = rcv.expiration_timestamp.to_string();
+    let reserved = proxy.prepare_invoice(&invoice_id, &expiration, &rcv.public_key, 1, None);
+    assert!(reserved.await.unwrap().error.is_none());
+    let res = mint_begin(
+        &mut a,
+        &a_online,
+        &asset_id,
+        mint_recipient(&rcv, MINT_AMOUNT),
+    );
+    let txid = Psbt::from_str(&res.await.unwrap().psbt)
+        .unwrap()
+        .unsigned_tx
+        .compute_txid()
+        .to_string();
+    let bytes = a.get_send_consignment(&asset_id, &txid).unwrap();
+
+    let res = b.provide_out_of_band_consignment(b_online.clone(), &bytes, vec![]);
+    let status = &res.await.unwrap()[&rcv.batch_transfer_idx].updated_status;
+    assert_eq!(status, &Some(TransferStatus::Failed));
+    assert!(b.get_received_mint(rcv.recipient_id).unwrap().is_empty());
 }

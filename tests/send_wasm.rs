@@ -9,10 +9,11 @@ mod utils;
 
 use rgb_lib_wasm::bitcoin::psbt::Psbt;
 use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
+use rgb_lib_wasm::no_wallet::{BundleFilter, inspect_consignment};
 use rgb_lib_wasm::wallet::TransferKind;
 use rgb_lib_wasm::wallet::{
     AssetFilter, Balance, DatabaseType, Online, Outpoint, Recipient, SendBeginResult,
-    SinglesigKeys, Transfer, TransferScope, Wallet, WalletData,
+    SinglesigKeys, Transfer, TransferScope, Wallet, WalletData, WitnessData,
 };
 use rgb_lib_wasm::{
     AssetSchema, Assignment, BitcoinNetwork, Encryption, Error, ReceiveAmountPolicy, TransferStatus,
@@ -334,6 +335,11 @@ async fn begin_end() {
     let saved = sends(&wallet, &txid);
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].status, TransferStatus::WaitingCounterparty);
+    let res = wallet.provide_out_of_band_ack(online, rid).await;
+    assert!(
+        matches!(res, Err(Error::CannotProvideOutOfBandAck { details })
+        if details == "recipient uses an automated transport; use refresh() to complete it instead")
+    );
 }
 
 #[wasm_bindgen_test]
@@ -1905,4 +1911,221 @@ async fn send_post_error_not_revoked_batch() {
             .all(|t| t.status == TransferStatus::WaitingCounterparty)
     );
     assert!(!outpoint_spent(&outpoint).await);
+}
+
+async fn oob_begin(
+    wallet: &mut Wallet,
+    online: &Online,
+    map: HashMap<String, Vec<Recipient>>,
+    endpoint: Option<&str>,
+    dry_run: bool,
+) -> Result<SendBeginResult, Error> {
+    let exp = default_send_expiration();
+    let endpoint = endpoint.map(str::to_string);
+    let online = online.clone();
+    wallet
+        .send_begin(online, map, false, 1, 1, exp, endpoint, None, dry_run)
+        .await
+}
+
+// An out-of-band send needs no proxy: the sender hands over the consignment and records the ACKs.
+#[wasm_bindgen_test]
+async fn out_of_band_send_ack_and_consignment() {
+    let (mut s, s_on) = sender().await;
+    let asset_id = issue(&s, "OOB", 1000);
+    let (mut r, r_on) = sender().await;
+    let exp = default_rcv_expiration();
+    let any = || Assignment::Any;
+    let w = ReceiveAmountPolicy::Whatever;
+    let blind = r.blind_receive(None, None, any(), w, exp, vec![], 1, None, None);
+    let blind = blind.await.unwrap();
+    let witness = r.witness_receive(None, None, any(), w, exp, vec![], 1, None, None, None);
+    let witness = witness.await.unwrap();
+    let unpaid = r.blind_receive(None, None, any(), w, exp, vec![], 1, None, None);
+    let unpaid = unpaid.await.unwrap();
+    // a malformed key and a past expiry are ignored
+    let blind_recipient = Recipient {
+        recipient_id: blind.recipient_id.clone(),
+        witness_data: None,
+        assignment: Assignment::Fungible(100),
+        transport_endpoints: vec![],
+        public_key: Some("zz".to_string()),
+        encryption: Encryption::Required,
+        expiration_timestamp: Some(1),
+    };
+    let witness_recipient = Recipient {
+        recipient_id: witness.recipient_id.clone(),
+        witness_data: Some(WitnessData {
+            amount_sat: 1000,
+            blinding: Some(7777),
+        }),
+        assignment: Assignment::Fungible(200),
+        transport_endpoints: vec![],
+        public_key: None,
+        encryption: Encryption::Required,
+        expiration_timestamp: None,
+    };
+    let proxy_recipient = |blinding| Recipient {
+        transport_endpoints: vec![transport_endpoint(PROXY_URL)],
+        public_key: Some(witness.public_key.clone()),
+        expiration_timestamp: Some(exp),
+        witness_data: Some(WitnessData {
+            amount_sat: 1000,
+            blinding,
+        }),
+        ..witness_recipient.clone()
+    };
+    let map = |recipients: Vec<Recipient>| HashMap::from([(asset_id.clone(), recipients)]);
+    let oob = || map(vec![blind_recipient.clone(), witness_recipient.clone()]);
+
+    let res = oob_begin(
+        &mut s,
+        &s_on,
+        map(vec![proxy_recipient(Some(1))]),
+        Some(&transport_endpoint(PROXY_URL)),
+        true,
+    )
+    .await;
+    assert!(matches!(res, Err(Error::InvalidRecipientData { details })
+        if details == "cannot provide a blinding for a witness recipient with transport endpoints"));
+    let res = oob_begin(&mut s, &s_on, oob(), Some("not an endpoint"), true).await;
+    assert!(
+        matches!(res, Err(Error::InvalidTransportEndpoint { .. })),
+        "{res:?}"
+    );
+    let mixed = map(vec![blind_recipient.clone(), proxy_recipient(None)]);
+    let res = oob_begin(
+        &mut s,
+        &s_on,
+        mixed,
+        Some(&transport_endpoint(PROXY_URL)),
+        true,
+    )
+    .await;
+    assert!(
+        matches!(res, Err(Error::InvalidTransportEndpoints { details })
+        if details == "proxy and out-of-band recipients cannot be mixed in the same transfer")
+    );
+
+    // a dry run keeps the consignment and stores no transfer
+    let dry = oob_begin(&mut s, &s_on, oob(), None, true).await.unwrap();
+    let signed = s.sign_psbt(dry.psbt, None).unwrap();
+    s.create_consignments(signed.clone()).await.unwrap();
+    let dry_txid = txid_of(&signed);
+    assert!(s.get_send_consignment(&asset_id, &dry_txid).is_some());
+    assert!(sends(&s, &dry_txid).is_empty());
+    assert_eq!(s.get_send_consignment(&asset_id, &"00".repeat(32)), None);
+
+    spy_rpc();
+    clear_rpc_hooks();
+    let begin = oob_begin(&mut s, &s_on, oob(), None, false).await.unwrap();
+    let signed = s.sign_psbt(begin.psbt, None).unwrap();
+    let sent = s.send_end(s_on.clone(), signed).await.unwrap();
+    assert_eq!(rpc_total(), 0);
+    let transfers = sends(&s, &sent.txid);
+    assert_eq!(transfers.len(), 2);
+    for t in &transfers {
+        assert_eq!(t.status, TransferStatus::WaitingCounterparty);
+        assert!(t.transport_endpoints.is_empty());
+        assert_eq!(t.sender_transport_endpoint, None);
+    }
+    let bytes = s.get_send_consignment(&asset_id, &sent.txid).unwrap();
+    assert_eq!(
+        s.get_consignment(transfers[0].idx).unwrap(),
+        Some(bytes.clone())
+    );
+    let (saved, _) = saved_wallet(&s).await;
+    assert_eq!(
+        saved.get_send_consignment(&asset_id, &sent.txid),
+        Some(bytes.clone())
+    );
+    assert_eq!(
+        saved.get_consignment(transfers[0].idx).unwrap(),
+        Some(bytes.clone())
+    );
+    drop(saved);
+    // the witness seal keeps the blinding of the sender
+    let inspection = inspect_consignment(&bytes, BundleFilter::Terminals).unwrap();
+    let blindings: Vec<Option<u64>> = inspection
+        .witnesses
+        .iter()
+        .flat_map(|w| &w.operations)
+        .flat_map(|o| &o.transitions)
+        .flat_map(|t| &t.outputs)
+        .filter(|o| o.vout.is_some())
+        .map(|o| o.blinding)
+        .collect();
+    assert!(blindings.contains(&Some(7777)), "{blindings:?}");
+
+    // the receiver matches the bytes to both paid receives
+    r.backup("pw").unwrap();
+    assert!(!r.backup_info().unwrap());
+    clear_rpc_hooks();
+    let provided = r
+        .provide_out_of_band_consignment(r_on.clone(), &bytes, vec![])
+        .await
+        .unwrap();
+    assert_eq!(provided.len(), 2);
+    for idx in [blind.batch_transfer_idx, witness.batch_transfer_idx] {
+        assert_eq!(
+            provided[&idx].updated_status,
+            Some(TransferStatus::WaitingBroadcast)
+        );
+        assert!(provided[&idx].failure.is_none());
+    }
+    assert!(r.backup_info().unwrap());
+    let unpaid_status = transfer_at(&r, unpaid.batch_transfer_idx).status;
+    assert_eq!(unpaid_status, TransferStatus::WaitingCounterparty);
+    assert_eq!(rpc_total(), 0);
+    let res = r.provide_out_of_band_consignment(r_on.clone(), &bytes, vec![]);
+    assert!(
+        matches!(res.await, Err(Error::CannotProvideOutOfBandConsignment { details })
+        if details == "no pending receive transfer matches the provided consignment")
+    );
+    let res = r.provide_out_of_band_consignment(r_on.clone(), &[1, 2, 3], vec![]);
+    assert_eq!(res.await, Err(Error::InvalidConsignment));
+
+    // the sender records the ACKs and broadcasts at the last one
+    let ack_err = |details: &str| {
+        Err(Error::CannotProvideOutOfBandAck {
+            details: details.to_string(),
+        })
+    };
+    let res = s
+        .provide_out_of_band_ack(s_on.clone(), "unknown".to_string())
+        .await;
+    assert_eq!(
+        res.map(|_| ()),
+        ack_err("no transfer found for the provided recipient ID")
+    );
+    let res = r.provide_out_of_band_ack(r_on.clone(), unpaid.recipient_id.clone());
+    assert_eq!(
+        res.await.map(|_| ()),
+        ack_err("only outgoing transfers can be ACKed")
+    );
+    s.backup("pw").unwrap();
+    assert!(!s.backup_info().unwrap());
+    clear_rpc_hooks();
+    let ack = s.provide_out_of_band_ack(s_on.clone(), blind.recipient_id.clone());
+    assert!(ack.await.unwrap().is_none());
+    assert!(s.backup_info().unwrap());
+    let status = sends(&s, &sent.txid)[0].status;
+    assert_eq!(status, TransferStatus::WaitingCounterparty);
+    let ack = s.provide_out_of_band_ack(s_on.clone(), witness.recipient_id.clone());
+    assert!(ack.await.unwrap().is_some());
+    assert_eq!(rpc_total(), 0);
+    let res = s.provide_out_of_band_ack(s_on.clone(), witness.recipient_id.clone());
+    assert_eq!(
+        res.await.map(|_| ()),
+        ack_err("only WaitingCounterparty transfers can be ACKed")
+    );
+
+    mine_blocks(1).await;
+    wait_for_esplora_sync().await;
+    full_sync(&mut r, &r_on).await;
+    refresh(&mut r, &r_on).await;
+    for id in [&blind.recipient_id, &witness.recipient_id] {
+        assert_eq!(transfer_of(&r, id).status, TransferStatus::Settled);
+    }
+    assert_eq!(balance(&r, &asset_id), 300);
 }

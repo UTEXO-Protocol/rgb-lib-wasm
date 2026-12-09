@@ -174,7 +174,7 @@ async fn post_test_consignment(data: &ReceiveData, bytes: &[u8], consignment_has
 /// The consignment bytes and hash of the send with `txid`, read before the sender broadcasts it.
 fn sent_consignment(sender: &Wallet, txid: &str, asset_id: &str) -> (Vec<u8>, String) {
     (
-        sender.send_consignment_bytes(txid, asset_id).unwrap(),
+        sender.get_send_consignment(asset_id, txid).unwrap(),
         sent_consignment_hash(sender, txid),
     )
 }

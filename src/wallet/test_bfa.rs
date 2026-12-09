@@ -813,7 +813,7 @@ async fn bfa_receive_refuses_rejected_allocation() {
     )
     .await;
     deploy_reject_list(&reject_list, &[(opid, 0)]).await;
-    let bytes = a.send_consignment_bytes(&txid, &asset_id).unwrap();
+    let bytes = a.get_send_consignment(&asset_id, &txid).unwrap();
     let result = b
         .save_new_asset(
             b_online.clone(),

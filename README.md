@@ -264,7 +264,8 @@ const recipientMap = {
     expirationTimestamp: invoiceData.expirationTimestamp,
   }]
 };
-// the sender's own proxy, where the recipients post their ACK and get the signed TX from
+// the sender's own proxy, where the recipients post their ACK and get the signed TX from.
+// Only a recipient with transport endpoints needs it: pass null when all recipients are out-of-band.
 const senderEndpoint = 'rpc://localhost:3000/json-rpc';
 const begin = await wallet.sendBegin(online, recipientMap, false, 1n, 1, Math.floor(Date.now() / 1000) + 3600, senderEndpoint, null, false);
 // begin: { psbt, batchTransferIdx, details }; dryRun = true saves nothing and gives batchTransferIdx null
@@ -286,6 +287,7 @@ const txid = await wallet.sendBtcEnd(online, signed);
 ```javascript
 // Blind receive (UTXO-based)
 // The wallet reserves the invoice on its proxies, so it takes the Online object.
+// With no transport endpoints ([]) the receive is out-of-band: online can be null.
 // The last two arguments are the encryption preference and the quota.
 // Encryption is 'Required' (default), 'Unsupported' or 'Optional'.
 // The quota is the number of transfers (default 1). Above 1, it needs transport endpoints.
@@ -300,7 +302,10 @@ const witness = await wallet.witnessReceive(online, null, { Fungible: 100 }, 'Wh
 const again = await wallet.witnessReceive(online, null, { Fungible: 50 }, 'Whatever', Math.floor(Date.now() / 1000) + 86400, ['rpc://localhost:3000/json-rpc'], 1, null, null, witness.address);
 ```
 
-A receive, and each recipient of a send, takes exactly 1 transport endpoint. Each proxy enforces the invoice quota on its own. More endpoints fail with `Invalid transport endpoints: library supports at max 1 transport endpoints`.
+A recipient with `transportEndpoints: []` is out-of-band. It needs no `publicKey` or `expirationTimestamp` (both are ignored), and its `witnessData.blinding` is the sender's choice (null gives a random one). The wallet contacts no proxy for it: the sender hands over the consignment (`getConsignment`), and the receiver calls `provideOutOfBandConsignment` with it. For a send that is not a donation, the sender then records the receiver's ACK with `provideOutOfBandAck`, which broadcasts the TX at the last ACK. A donation broadcasts at `sendEnd` and takes no ACK. Temporarily, a send that is not a donation cannot mix proxy and out-of-band recipients.
+
+A receive, and each recipient of a send, takes at most 1 transport endpoint. Each proxy enforces the invoice quota on its own. More endpoints fail with `Invalid transport endpoints: library supports at max 1 transport endpoints`.
+An empty list (`[]`) selects the out-of-band exchange. The receive needs no proxy and no `online` (it can be `null`), and the wallet does not reserve the invoice. The consignment comes through `provideOutOfBandConsignment`.
 
 `address` is the address a witness receive pays. It is `null` for a blind receive.
 A witness receive can reuse a revealed colored address:
@@ -462,7 +467,7 @@ const deleted = wallet.deleteTransfers(null, false);
 - A send, burn, link or mint gives the consignment the wallet sent.
 - A blind or witness receive gives the consignment the wallet received and validated. It gives it while the receive is pending, also for a mint that waits for its lock, and after `Settled`.
 - An issuance gives the contract.
-- It gives `null` for an inflation, for a receive before its consignment arrives, and for a failed receive.
+- It gives `null` for an inflation, for a receive before its consignment arrives, and for a failed receive. A failed out-of-band receive gives the bytes it was given.
 - An unknown `idx` fails.
 
 ### Stopping a call
@@ -473,13 +478,14 @@ await wallet.sync(online, { keychain: 'Colored', strategy: 'FullScan' }, control
 await wallet.refresh(online, null, [], false, AbortSignal.timeout(30000));
 ```
 
-- Every call that fetches takes an `AbortSignal` as its last argument, except the `*End` calls. When it fires, the call stops its requests.
+- Every call that fetches takes an `AbortSignal` as its last argument, except the `*End` calls and `provideOutOfBandAck`. When it fires, the call stops its requests.
 - A one-shot call (`createUtxos`, `send`, `sendBtc`, `drainTo`, `inflate`, `burn`, `link`) stops only before its end step. After that, it returns the result of that step: success or its own error.
 - `backupToStore` and `ensureInitialBackup` stop only before the upload. `restoreFromStore` stops only before it applies the backup.
 - `failTransfers` fails no batch after the signal fires. It keeps the batches it handled when it made a proxy write, as `refresh` does.
 - `blindReceive` and `witnessReceive` drop their local changes, but a proxy reservation they made stays.
 - The promise rejects with code `Aborted` after the wallet is restored. The wallet can make the call again.
 - A `refresh` that already broadcast a TX or wrote to a proxy keeps that change, as a failure at that point does.
+- A `provideOutOfBandConsignment` that already broadcast a donation TX runs to the end.
 
 ### Utilities
 
@@ -587,8 +593,8 @@ Network and witness version arguments take the exact names: `'Mainnet'`, `'Testn
 | `issueAssetNia(ticker, name, precision, amounts)` | no | Issue a Non-Inflatable Asset |
 | `issueAssetIfa(ticker, name, precision, amounts, inflationAmounts, rejectListUrl?, linkRight, linkedFromContract?, skipContractChecks)` | no | Issue an Inflatable Fungible Asset, with its link right if `linkRight`; `skipContractChecks` skips the checks on `linkedFromContract` |
 | `issueAssetBfa(ticker, name, precision, mintRights, chainId, contractAddress, rejectListAddress?, linkRight, linkedFromContract?, skipContractChecks)` | no | Issue a Bridged Fungible Asset with mint rights and no units, with its link right if `linkRight`; `skipContractChecks` skips the checks on `linkedFromContract` |
-| `blindReceive(..., quota?, signal?)` | yes | Create a blind receive invoice and reserve it on the proxies. `receiveAmountPolicy` checks the received amount (`'Exact'` and `'AtLeast'` need a non-zero amount). `quota` is the number of transfers it can receive (default 1) |
-| `witnessReceive(..., quota?, address?, signal?)` | yes | Create a witness receive invoice and reserve it on the proxies. `receiveAmountPolicy` checks the received amount (`'Exact'` and `'AtLeast'` need a non-zero amount). `quota` is the number of transfers it can receive (default 1). `address` reuses the address of an earlier witness receive |
+| `blindReceive(..., quota?, signal?)` | yes | Create a blind receive invoice and reserve it on the proxies. With `[]` transport endpoints it is out-of-band: no reservation, and `online` can be `null`. `receiveAmountPolicy` checks the received amount (`'Exact'` and `'AtLeast'` need a non-zero amount). `quota` is the number of transfers it can receive (default 1) |
+| `witnessReceive(..., quota?, address?, signal?)` | yes | Create a witness receive invoice and reserve it on the proxies. With `[]` transport endpoints it is out-of-band: no reservation, and `online` can be `null`. `receiveAmountPolicy` checks the received amount (`'Exact'` and `'AtLeast'` need a non-zero amount). `quota` is the number of transfers it can receive (default 1). `address` reuses the address of an earlier witness receive |
 | `send(online, recipientMap, donation, feeRate, minConf, expiration, senderEndpoint?, signal?)` | yes | Send RGB assets, signing with the wallet keys |
 | `sendBegin(..., signal?)` | yes | Prepare RGB send PSBT, save it as Initiated unless dryRun |
 | `sendEnd(online, psbt)` | yes | Broadcast RGB send PSBT |
@@ -613,6 +619,8 @@ Network and witness version arguments take the exact names: `'Mainnet'`, `'Testn
 | `getReceivedMint(recipientId)` | no | Return what the lock of each checked mint received on a recipient ID has to match (`lockId`, `amount`, `beforeBlock`), one per transfer; an empty array if none |
 | `getConsignment(transferIdx)` | no | Return the consignment of a transfer (`Uint8Array`) or `null` |
 | `refresh(online, assetId?, filter, skipSync, signal?)` | yes | Refresh pending transfers |
+| `provideOutOfBandConsignment(online, consignment, media, signal?)` | yes | Receive the consignment of out-of-band receives (bytes from the sender). `media` gives the bytes of the media an unknown asset needs. Returns a `Map` as `refresh` does |
+| `provideOutOfBandAck(online, recipientId)` | yes | Record the ACK of an out-of-band recipient of a `WaitingCounterparty` send. Returns the `OperationResult` when the last ACK broadcasts the TX, else `null`. Takes no signal |
 | `failTransfers(online, batchIdx?, noAssetOnly, skipSync, signal?)` | yes | Fail pending transfers |
 | `deleteTransfers(batchIdx?, noAssetOnly)` | no | Delete failed transfers |
 | `signPsbt(psbt, signOptions?)` | no | Sign a PSBT. `signOptions` (`SignOptions`) takes `trustWitnessUtxo`, `assumeHeight`, `allowAllSighashes`, `tryFinalize`, `signWithTapInternalKey`, `allowGrinding`; an omitted field takes the BDK default |

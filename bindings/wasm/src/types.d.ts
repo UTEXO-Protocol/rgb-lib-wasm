@@ -126,6 +126,8 @@ export type RgbLibErrorVariant =
         code:
         | "BackupStoreError"
         | "BackupStoreVersionConflict"
+        | "CannotProvideOutOfBandAck"
+        | "CannotProvideOutOfBandConsignment"
         | "CannotReuseAddress"
         | "ConsignmentValidationFailed"
         | "Database"

@@ -54,7 +54,7 @@ async fn sent_consignment(
     c_on: &Online,
 ) -> (RgbTransfer, String) {
     let txid = send(a, a_on, c, c_on, asset_id, Assignment::Fungible(100)).await;
-    let bytes = a.send_consignment_bytes(&txid, asset_id).unwrap();
+    let bytes = a.get_send_consignment(asset_id, &txid).unwrap();
     settle_both(a, a_on, c, c_on).await;
     (RgbTransfer::load(&bytes[..]).unwrap(), txid)
 }
@@ -305,7 +305,7 @@ async fn import_contract_reject_list() {
     assert_eq!(reported(&d), (expected.clone(), expected, None));
 
     // validation checks the inputs and outputs of the terminal transfer
-    let bytes = a.send_consignment_bytes(&txid, &asset_id).unwrap();
+    let bytes = a.get_send_consignment(&asset_id, &txid).unwrap();
     let transfer = consignment
         .bundles
         .iter()

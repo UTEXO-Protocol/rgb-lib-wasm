@@ -4,7 +4,7 @@ use bdk_wallet::ChangeSet;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use rgbstd::persistence::Stock;
 
@@ -36,6 +36,8 @@ pub(crate) struct WalletSnapshot {
     pub received_consignments: HashMap<String, Vec<u8>>,
     /// Proxy data of each received consignment keyed by receive dir of the transfer.
     pub(crate) received_consignment_meta: HashMap<String, super::ReceivedConsignmentMeta>,
+    /// History TXs that must reach the safe height, keyed by receive dir of the transfer.
+    pub(crate) received_unsafe_txids: HashMap<String, BTreeSet<String>>,
     /// Signed TXs released by the sender proxy keyed by receive dir of the transfer.
     pub received_signed_txs: HashMap<String, Vec<u8>>,
     /// Received mints keyed by receive dir of the transfer.
@@ -399,8 +401,11 @@ mod tests {
                     sender_pubkey: "pk".to_owned(),
                     consignment_hash: "hash".to_owned(),
                     batch: true,
-                    unsafe_txids: BTreeSet::from(["txid".to_owned()]),
                 },
+            )]),
+            received_unsafe_txids: HashMap::from([(
+                "rid".to_owned(),
+                BTreeSet::from(["txid".to_owned()]),
             )]),
             received_signed_txs: HashMap::from([("rid".to_owned(), vec![6])]),
             received_mints: HashMap::from([(
@@ -443,6 +448,10 @@ mod tests {
         assert_eq!(
             restored_snapshot.received_consignment_meta,
             snapshot.received_consignment_meta
+        );
+        assert_eq!(
+            restored_snapshot.received_unsafe_txids,
+            snapshot.received_unsafe_txids
         );
         assert_eq!(
             restored_snapshot.received_signed_txs,

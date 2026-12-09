@@ -9,7 +9,8 @@ use wasm_bindgen::prelude::*;
 
 use rgb_lib_wasm::wallet::Wallet;
 use rgb_lib_wasm::wallet::{
-    Online, OnlineOptions, Recipient, RefreshFilter, SinglesigKeys, SyncOptions, WalletData,
+    Online, OnlineOptions, Recipient, RefreshFilter, RefreshResult, SinglesigKeys, SyncOptions,
+    WalletData,
 };
 
 /// Serialize to JsValue: 64-bit numbers as BigInt, maps as objects, a missing value as null.
@@ -142,6 +143,23 @@ fn set_close_method(obj: &JsValue, close_method: &impl std::fmt::Debug) -> Resul
         &format!("{close_method:?}").into(),
     )?;
     Ok(())
+}
+
+/// Convert a refresh result to a `Map` from the batch transfer index to
+/// `{ updatedStatus, failure }`.
+fn refresh_result_to_js(result: RefreshResult) -> Result<JsValue, JsValue> {
+    let map = js_sys::Map::new();
+    for (idx, rt) in result {
+        let entry = js_sys::Object::new();
+        js_sys::Reflect::set(&entry, &"updatedStatus".into(), &to_js(&rt.updated_status)?)?;
+        js_sys::Reflect::set(
+            &entry,
+            &"failure".into(),
+            &rt.failure.map_or(JsValue::NULL, js_err),
+        )?;
+        map.set(&idx.into(), &entry);
+    }
+    Ok(map.into())
 }
 
 /// Convert an exported contract to `{ contract: Uint8Array, media: Uint8Array[] }`.
@@ -828,14 +846,15 @@ impl WasmWallet {
 
     /// Blind an UTXO to receive RGB assets. Returns ReceiveData as a JS object.
     ///
-    /// `online` is the Online object returned by `goOnline` (the wallet reserves the invoice on
-    /// its proxies).
+    /// `online` is the Online object returned by `goOnline`. It can be null for an out-of-band
+    /// receive.
     /// `assignment` is a JS object like `{ "Fungible": 100 }` or `"NonFungible"`, `"MintRight"`
     /// or `"Any"`.
     /// `receiveAmountPolicy` is "Whatever", "Exact" or "AtLeast": how the received amount is
     /// checked. "Exact" and "AtLeast" need a non-zero amount.
     /// `expirationTimestamp` is a UTC timestamp in seconds, as a BigInt or a safe-integer Number.
-    /// `transportEndpoints` is a JS array with exactly 1 endpoint string.
+    /// `transportEndpoints` is a JS array with at most 1 endpoint string. An empty array selects
+    /// the out-of-band exchange: the wallet does not reserve the invoice on a proxy.
     /// `encryption` is "Required" (default), "Unsupported" or "Optional".
     /// `quota` is the number of transfers the invoice can receive (default 1).
     #[wasm_bindgen(js_name = "blindReceive", unchecked_return_type = "ReceiveData")]
@@ -898,7 +917,10 @@ impl WasmWallet {
 
     /// Create an address to receive RGB assets via witness TX. Returns ReceiveData as a JS object.
     ///
-    /// `online` is the Online object returned by `goOnline`.
+    /// `online` is the Online object returned by `goOnline`. It can be null for an out-of-band
+    /// receive.
+    /// `transportEndpoints` is a JS array with at most 1 endpoint string. An empty array selects
+    /// the out-of-band exchange: the wallet does not reserve the invoice on a proxy.
     /// `assignment` is a JS object like `{ "Fungible": 100 }`, `"MintRight"` or `"Any"`.
     /// `receiveAmountPolicy` is "Whatever", "Exact" or "AtLeast": how the received amount is
     /// checked. "Exact" and "AtLeast" need a non-zero amount.
@@ -1178,7 +1200,12 @@ impl WasmWallet {
     /// `recipientMap` is a JS object mapping asset IDs to arrays of Recipient objects.
     /// `expirationTimestamp` is a UTC timestamp in seconds, as a BigInt or a safe-integer Number.
     /// `senderTransportEndpoint` is the sender's own proxy (e.g. `rpc://127.0.0.1:3000/json-rpc`),
-    /// where the recipients post their ACK.
+    /// where the proxy recipients post their ACK. Only a recipient with transport endpoints needs
+    /// it.
+    /// A recipient with empty `transportEndpoints` is out-of-band: the wallet does not contact a
+    /// proxy for it. Hand over its consignment (`getConsignment`) and record its ACK with
+    /// `provideOutOfBandAck`. Temporarily, a send that is not a donation cannot mix proxy and
+    /// out-of-band recipients.
     /// If `dryRun` is true, the wallet does not save the transfer as Initiated.
     #[wasm_bindgen(js_name = "sendBegin", unchecked_return_type = "SendBeginResult")]
     #[allow(clippy::too_many_arguments)]
@@ -1352,18 +1379,58 @@ impl WasmWallet {
             })
             .await
             .map_err(js_err)?;
-        let map = js_sys::Map::new();
-        for (idx, rt) in result {
-            let entry = js_sys::Object::new();
-            js_sys::Reflect::set(&entry, &"updatedStatus".into(), &to_js(&rt.updated_status)?)?;
-            js_sys::Reflect::set(
-                &entry,
-                &"failure".into(),
-                &rt.failure.map_or(JsValue::NULL, js_err),
-            )?;
-            map.set(&idx.into(), &entry);
-        }
-        Ok(map.into())
+        refresh_result_to_js(result)
+    }
+
+    /// Receive a transfer whose consignment was exchanged out-of-band. Returns a `Map` from the
+    /// batch transfer index to `{ updatedStatus, failure }`, as `refresh` does.
+    ///
+    /// `consignment` is the consignment bytes the sender handed over. `media` holds the bytes of
+    /// the media an unknown asset needs; each one matches an attachment by its SHA-256 digest.
+    #[wasm_bindgen(
+        js_name = "provideOutOfBandConsignment",
+        unchecked_return_type = "RefreshResult"
+    )]
+    pub async fn provide_out_of_band_consignment(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        consignment: Vec<u8>,
+        media: Vec<js_sys::Uint8Array>,
+        signal: Option<JsAbortSignal>,
+    ) -> Result<JsValue, JsValue> {
+        let online: Online = from_js(online, "Online object")?;
+        let media = media.iter().map(|m| m.to_vec()).collect();
+        let abort = JsAbort::new(signal)?;
+        let mut wallet = self.inner.borrow_mut();
+        let result = wallet
+            .with_abort(JsAbort::signal(&abort), async move |w| {
+                w.provide_out_of_band_consignment(online, &consignment, media)
+                    .await
+            })
+            .await
+            .map_err(js_err)?;
+        refresh_result_to_js(result)
+    }
+
+    /// Record the ACK of an out-of-band recipient of an outgoing `WaitingCounterparty` transfer.
+    /// Returns the OperationResult when this ACK completes the batch and broadcasts its TX, or
+    /// null while other recipients still need to ACK. The call takes no abort signal.
+    #[wasm_bindgen(
+        js_name = "provideOutOfBandAck",
+        unchecked_return_type = "OperationResult | null"
+    )]
+    pub async fn provide_out_of_band_ack(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        #[wasm_bindgen(js_name = "recipientId")] recipient_id: String,
+    ) -> Result<JsValue, JsValue> {
+        let online: Online = from_js(online, "Online object")?;
+        let mut wallet = self.inner.borrow_mut();
+        let result = wallet
+            .provide_out_of_band_ack(online, recipient_id)
+            .await
+            .map_err(js_err)?;
+        to_js(&result)
     }
 
     /// Fail pending transfers. Returns true if any transfers were failed.

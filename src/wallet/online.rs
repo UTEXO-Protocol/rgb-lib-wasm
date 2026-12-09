@@ -1030,12 +1030,22 @@ pub(crate) struct ConsignmentPayment<'c> {
 
 pub(crate) enum ReceiveMatcher {
     Blind(SecretSeal),
-    /// the script paid and the blinding of the seal, derived from the keys of both parties
-    Witness(ScriptBuf, u64),
+    /// the script paid and the blinding of the seal, derived from the keys of both parties.
+    /// `None` (out-of-band) accepts any blinding.
+    Witness(ScriptBuf, Option<u64>),
+}
+
+/// How a receive gets its consignment.
+pub(crate) enum ReceiveMode<'a> {
+    Proxy(&'a ProxyReceiveData),
+    /// The consignment and its media come from the user.
+    OutOfBand {
+        media: &'a [Vec<u8>],
+    },
 }
 
 impl DbTransfer {
-    pub(crate) fn receive_matcher(&self, blinding: u64) -> Result<ReceiveMatcher, Error> {
+    pub(crate) fn receive_matcher(&self, blinding: Option<u64>) -> Result<ReceiveMatcher, Error> {
         let recipient_id = self
             .recipient_id
             .clone()
@@ -2079,7 +2089,7 @@ impl Wallet {
                         }
                         // the blinding is derived from the keys of both parties, so a seal with a
                         // different one doesn't pay this transfer
-                        if *blinding != seal.blinding {
+                        if blinding.is_some_and(|b| b != seal.blinding) {
                             continue;
                         }
                         let vout = seal.vout.into_u32();
@@ -3623,6 +3633,7 @@ impl Wallet {
         {
             Ok(Ok(())) => {
                 debug!(self.logger, "Broadcasted TX with ID '{}'", txid);
+                fault_point("broadcast_sent")?;
                 return Ok(tx);
             }
             Ok(Err(e)) => {
@@ -5061,13 +5072,14 @@ impl Wallet {
         let key = self.get_receive_dir(transfer);
         self.received_valid_consignments.remove(&key);
         self.received_consignment_meta.remove(&key);
+        self.received_unsafe_txids.remove(&key);
         self.received_signed_txs.remove(&key);
         self.pending_mint_locks.remove(&key);
     }
 
     async fn _refuse_consignment_async(
         &mut self,
-        data: &ProxyReceiveData,
+        mode: &ReceiveMode<'_>,
         transfer: &DbTransfer,
         recipient_seed: &[u8],
         updated_batch_transfer: &mut DbBatchTransferActMod,
@@ -5081,8 +5093,11 @@ impl Wallet {
             self.logger,
             "Refusing invalid consignment for {recipient_id}"
         );
-        // a mint has no operation on the sender proxy: it gets no NACK
-        if !mint {
+        // A mint has no operation on the sender proxy, and an out-of-band receive has no proxy:
+        // neither gets a NACK.
+        if let ReceiveMode::Proxy(data) = mode
+            && !mint
+        {
             match self
                 .sign_and_post_ack(
                     &data.sender_proxy,
@@ -5114,8 +5129,11 @@ impl Wallet {
             self._unflag_pending_witness_txos(&HashSet::new(), &scripts)?;
         }
         self.clear_received_data(transfer);
-        let key = self.get_receive_dir(transfer);
-        self.received_consignments.remove(&key);
+        // An out-of-band receive keeps the consignment it was given.
+        if let ReceiveMode::Proxy(_) = mode {
+            let key = self.get_receive_dir(transfer);
+            self.received_consignments.remove(&key);
+        }
         updated_batch_transfer.status = ActiveValue::Set(TransferStatus::Failed);
         Ok(Some(
             self.database
@@ -5505,7 +5523,7 @@ impl Wallet {
         batch_transfer: &DbBatchTransfer,
         transfer: &DbTransfer,
         updated_batch_transfer: &mut DbBatchTransferActMod,
-        data: &ProxyReceiveData,
+        mode: &ReceiveMode<'_>,
         recipient_seed: &[u8],
         donation_tx: Option<BdkTransaction>,
         mint: bool,
@@ -5521,6 +5539,26 @@ impl Wallet {
                     .update_batch_transfer(updated_batch_transfer)?,
             ));
         }
+        let data = match mode {
+            ReceiveMode::Proxy(data) => data,
+            // The ACK goes to the sender out-of-band.
+            ReceiveMode::OutOfBand { .. } => {
+                let mut updated_transfer: DbTransferActMod = transfer.clone().into();
+                updated_transfer.ack = ActiveValue::Set(Some(true));
+                self.database.update_transfer(&mut updated_transfer)?;
+                let status = if let Some(tx) = donation_tx {
+                    self._broadcast_tx(tx).await?;
+                    TransferStatus::WaitingConfirmations
+                } else {
+                    TransferStatus::WaitingBroadcast
+                };
+                updated_batch_transfer.status = ActiveValue::Set(status);
+                return Ok(Some(
+                    self.database
+                        .update_batch_transfer(updated_batch_transfer)?,
+                ));
+            }
+        };
         #[cfg(test)]
         if MOCK_ACK_PENDING.take() {
             return Ok(None);
@@ -5539,7 +5577,7 @@ impl Wallet {
                 );
                 return self
                     ._refuse_consignment_async(
-                        data,
+                        mode,
                         transfer,
                         recipient_seed,
                         updated_batch_transfer,
@@ -5570,10 +5608,25 @@ impl Wallet {
         runtime: &RgbRuntime,
         valid_contract: &ValidContract,
         asset_schema: AssetSchema,
-        data: &ProxyReceiveData,
+        mode: &ReceiveMode<'_>,
         recipient_seed: &[u8],
     ) -> Result<bool, Error> {
         let attachments = self.extract_attachments(runtime, valid_contract, asset_schema)?;
+        let data = match mode {
+            ReceiveMode::Proxy(data) => data,
+            // Use the wallet media first, then the given bytes that match the digest.
+            ReceiveMode::OutOfBand { media } => {
+                let Some(new_media) = self.match_media(attachments, media) else {
+                    error!(
+                        self.logger,
+                        "Cannot find the media file but the contract defines one"
+                    );
+                    return Ok(false);
+                };
+                self.media.borrow_mut().extend(new_media);
+                return Ok(true);
+            }
+        };
         let seed: &[u8; 32] = &recipient_seed.try_into().map_err(|_| Error::Internal {
             details: s!("invalid recipient secret key"),
         })?;
@@ -5856,6 +5909,10 @@ impl Wallet {
             .clone()
             .expect("transfer should have a recipient ID");
         debug!(self.logger, "Recipient ID: {recipient_id}");
+        if transfer.uses_out_of_band_exchange() {
+            debug!(self.logger, "Skipping consignment exchange out-of-band");
+            return Ok(None);
+        }
 
         let tte_data = self
             .database
@@ -6004,7 +6061,7 @@ impl Wallet {
                 // An unreadable consignment is not a known mint, so it gets a NACK.
                 let res = self
                     ._refuse_consignment_async(
-                        &data,
+                        &ReceiveMode::Proxy(&data),
                         &transfer,
                         &recipient_seed,
                         &mut updated_batch_transfer,
@@ -6029,7 +6086,7 @@ impl Wallet {
                 batch_transfer,
                 &asset_transfer,
                 &transfer,
-                &data,
+                &ReceiveMode::Proxy(&data),
                 &recipient_seed,
                 &mut updated_batch_transfer,
             )
@@ -6109,7 +6166,6 @@ impl Wallet {
                 sender_pubkey: data.sender_pubkey.clone(),
                 consignment_hash: data.consignment_hash.clone(),
                 batch: data.batch,
-                unsafe_txids: BTreeSet::new(),
             },
         );
         Ok(())
@@ -6468,7 +6524,7 @@ impl Wallet {
             error!(self.logger, "Invalid sender pubkey");
             return Ok(None);
         };
-        let matcher = first.receive_matcher(blinding)?;
+        let matcher = first.receive_matcher(Some(blinding))?;
         let (payments, _) = self.new_payments(&consignment, &matcher, first, None)?;
         if payments.len() != 1 {
             error!(
@@ -6527,7 +6583,7 @@ impl Wallet {
         batch_transfer: &DbBatchTransfer,
         asset_transfer: &DbAssetTransfer,
         transfer: &DbTransfer,
-        data: &ProxyReceiveData,
+        mode: &ReceiveMode<'_>,
         recipient_seed: &[u8],
         updated_batch_transfer: &mut DbBatchTransferActMod,
     ) -> Result<Option<DbBatchTransfer>, Error> {
@@ -6560,7 +6616,7 @@ impl Wallet {
                 error!(self.logger, "Failed to deserialize consignment: {e}");
                 return self
                     ._refuse_consignment_async(
-                        data,
+                        mode,
                         transfer,
                         recipient_seed,
                         updated_batch_transfer,
@@ -6580,7 +6636,7 @@ impl Wallet {
             );
             return self
                 ._refuse_consignment_async(
-                    data,
+                    mode,
                     transfer,
                     recipient_seed,
                     updated_batch_transfer,
@@ -6599,7 +6655,7 @@ impl Wallet {
             );
             return self
                 ._refuse_consignment_async(
-                    data,
+                    mode,
                     transfer,
                     recipient_seed,
                     updated_batch_transfer,
@@ -6620,7 +6676,7 @@ impl Wallet {
                         );
                         return self
                             ._refuse_consignment_async(
-                                data,
+                                mode,
                                 transfer,
                                 recipient_seed,
                                 updated_batch_transfer,
@@ -6633,17 +6689,26 @@ impl Wallet {
             _ => None,
         };
 
-        let Some(blinding) = Self::proxy_seal_blinding(recipient_seed, &data.sender_pubkey)? else {
-            error!(self.logger, "Invalid sender pubkey");
-            return self
-                ._refuse_consignment_async(
-                    data,
-                    transfer,
-                    recipient_seed,
-                    updated_batch_transfer,
-                    mint_known,
-                )
-                .await;
+        // An out-of-band witness seal has the blinding the sender chose.
+        let blinding = match mode {
+            ReceiveMode::Proxy(data) => {
+                let Some(blinding) =
+                    Self::proxy_seal_blinding(recipient_seed, &data.sender_pubkey)?
+                else {
+                    error!(self.logger, "Invalid sender pubkey");
+                    return self
+                        ._refuse_consignment_async(
+                            mode,
+                            transfer,
+                            recipient_seed,
+                            updated_batch_transfer,
+                            mint_known,
+                        )
+                        .await;
+                };
+                Some(blinding)
+            }
+            ReceiveMode::OutOfBand { .. } => None,
         };
         let matcher = transfer.receive_matcher(blinding)?;
 
@@ -6668,7 +6733,7 @@ impl Wallet {
                 error!(self.logger, "Consignment is invalid: {}", e);
                 return self
                     ._refuse_consignment_async(
-                        data,
+                        mode,
                         transfer,
                         recipient_seed,
                         updated_batch_transfer,
@@ -6684,7 +6749,7 @@ impl Wallet {
                 error!(self.logger, "Consignment is invalid: {details}");
                 return self
                     ._refuse_consignment_async(
-                        data,
+                        mode,
                         transfer,
                         recipient_seed,
                         updated_batch_transfer,
@@ -6716,7 +6781,7 @@ impl Wallet {
             }
             return self
                 ._refuse_consignment_async(
-                    data,
+                    mode,
                     transfer,
                     recipient_seed,
                     updated_batch_transfer,
@@ -6744,7 +6809,7 @@ impl Wallet {
             );
             return self
                 ._refuse_consignment_async(
-                    data,
+                    mode,
                     transfer,
                     recipient_seed,
                     updated_batch_transfer,
@@ -6789,7 +6854,7 @@ impl Wallet {
             );
             return self
                 ._refuse_consignment_async(
-                    data,
+                    mode,
                     transfer,
                     recipient_seed,
                     updated_batch_transfer,
@@ -6802,6 +6867,21 @@ impl Wallet {
         // that amount must come from this mint.
         let mut paying_claim = None;
         if let Some(paying_opid) = paying_opid {
+            if matches!(mode, ReceiveMode::OutOfBand { .. }) {
+                error!(
+                    self.logger,
+                    "Consignment is a mint, which cannot be received out-of-band"
+                );
+                return self
+                    ._refuse_consignment_async(
+                        mode,
+                        transfer,
+                        recipient_seed,
+                        updated_batch_transfer,
+                        mint_known,
+                    )
+                    .await;
+            }
             let claim = claims.as_ref().and_then(|p| {
                 p.claims
                     .iter()
@@ -6817,7 +6897,7 @@ impl Wallet {
                 );
                 return self
                     ._refuse_consignment_async(
-                        data,
+                        mode,
                         transfer,
                         recipient_seed,
                         updated_batch_transfer,
@@ -6854,7 +6934,7 @@ impl Wallet {
             );
             return self
                 ._refuse_consignment_async(
-                    data,
+                    mode,
                     transfer,
                     recipient_seed,
                     updated_batch_transfer,
@@ -6875,7 +6955,7 @@ impl Wallet {
             );
             return self
                 ._refuse_consignment_async(
-                    data,
+                    mode,
                     transfer,
                     recipient_seed,
                     updated_batch_transfer,
@@ -6897,7 +6977,7 @@ impl Wallet {
             );
             return self
                 ._refuse_consignment_async(
-                    data,
+                    mode,
                     transfer,
                     recipient_seed,
                     updated_batch_transfer,
@@ -6913,7 +6993,7 @@ impl Wallet {
             );
             return self
                 ._refuse_consignment_async(
-                    data,
+                    mode,
                     transfer,
                     recipient_seed,
                     updated_batch_transfer,
@@ -6957,7 +7037,7 @@ impl Wallet {
                 error!(self.logger, "{e}");
                 return self
                     ._refuse_consignment_async(
-                        data,
+                        mode,
                         transfer,
                         recipient_seed,
                         updated_batch_transfer,
@@ -7030,7 +7110,7 @@ impl Wallet {
                                 );
                                 return self
                                     ._refuse_consignment_async(
-                                        data,
+                                        mode,
                                         transfer,
                                         recipient_seed,
                                         updated_batch_transfer,
@@ -7062,7 +7142,7 @@ impl Wallet {
                         let Some((valid_consignment, ..)) = checked else {
                             return self
                                 ._refuse_consignment_async(
-                                    data,
+                                    mode,
                                     transfer,
                                     recipient_seed,
                                     updated_batch_transfer,
@@ -7078,14 +7158,14 @@ impl Wallet {
                                     &runtime,
                                     &valid_consignment.into_valid_contract(),
                                     asset_schema,
-                                    data,
+                                    mode,
                                     recipient_seed,
                                 )
                                 .await?
                         {
                             return self
                                 ._refuse_consignment_async(
-                                    data,
+                                    mode,
                                     transfer,
                                     recipient_seed,
                                     updated_batch_transfer,
@@ -7138,7 +7218,7 @@ impl Wallet {
         else {
             return self
                 ._refuse_consignment_async(
-                    data,
+                    mode,
                     transfer,
                     recipient_seed,
                     updated_batch_transfer,
@@ -7173,14 +7253,14 @@ impl Wallet {
                         &runtime,
                         &valid_contract,
                         asset_schema,
-                        data,
+                        mode,
                         recipient_seed,
                     )
                     .await?
                 {
                     return self
                         ._refuse_consignment_async(
-                            data,
+                            mode,
                             transfer,
                             recipient_seed,
                             updated_batch_transfer,
@@ -7272,12 +7352,8 @@ impl Wallet {
                 self.logger,
                 "Unsafe history detected in consignment: {unsafe_txids:?}"
             );
-            self.received_consignment_meta
-                .get_mut(&self.get_receive_dir(transfer))
-                .ok_or_else(|| Error::Internal {
-                    details: s!("consignment meta not found in memory"),
-                })?
-                .unsafe_txids = unsafe_txids;
+            self.received_unsafe_txids
+                .insert(self.get_receive_dir(transfer), unsafe_txids);
             updated_batch_transfer.status = ActiveValue::Set(TransferStatus::WaitingSafeHeight);
             return Ok(Some(
                 self.database
@@ -7289,7 +7365,7 @@ impl Wallet {
             batch_transfer,
             transfer,
             updated_batch_transfer,
-            data,
+            mode,
             recipient_seed,
             donation_tx,
             is_mint,
@@ -7454,6 +7530,125 @@ impl Wallet {
             .for_each(|atd| batch_transfer_transfers.extend(atd.transfers.clone()));
         self.try_complete_batch(batch_transfer, &batch_transfer_transfers)
             .await
+    }
+
+    /// Record the out-of-band ACK for an out-of-band recipient of an outgoing
+    /// [`TransferStatus::WaitingCounterparty`] batch transfer, identified by its `recipient_id`,
+    /// after the ACK has been received out-of-band.
+    ///
+    /// This is the out-of-band counterpart of the proxy ACK flow driven by
+    /// [`refresh`](Wallet::refresh). The batch is broadcast only once every recipient has ACKed
+    /// through this call. A batch waiting for ACKs cannot (temporarily, see
+    /// [`send_begin`](Wallet::send_begin)) mix out-of-band and proxy recipients. Recipients that
+    /// use a proxy are refused here, as `refresh` completes them.
+    ///
+    /// Returns the broadcast [`OperationResult`] (transfer moved to
+    /// [`TransferStatus::WaitingConfirmations`]) when this ACK completed the batch, or `None` when
+    /// the batch still has recipients waiting to ACK.
+    ///
+    /// The call takes no abort signal: its broadcast and save run to the end.
+    pub async fn provide_out_of_band_ack(
+        &mut self,
+        online: Online,
+        recipient_id: String,
+    ) -> Result<Option<OperationResult>, Error> {
+        info!(
+            self.logger,
+            "Providing out-of-band ACK for recipient {recipient_id}..."
+        );
+        self.check_online(online)?;
+        let cp = self.checkpoint("provide_out_of_band_ack");
+        let res = crate::abort::end(async {
+            let res = self._provide_out_of_band_ack(recipient_id).await?;
+            self.update_backup_info(false)?;
+            Ok(res)
+        })
+        .await;
+        let res = crate::abort::shield(self.commit(cp, res, |_| false)).await;
+        info!(self.logger, "Provide out-of-band ACK completed");
+        res
+    }
+
+    async fn _provide_out_of_band_ack(
+        &mut self,
+        recipient_id: String,
+    ) -> Result<Option<OperationResult>, Error> {
+        let db_data = self.database.get_db_data(false)?;
+        let transfer = db_data
+            .transfers
+            .iter()
+            .find(|t| t.recipient_id.as_deref() == Some(recipient_id.as_str()))
+            .cloned()
+            .ok_or(Error::CannotProvideOutOfBandAck {
+                details: s!("no transfer found for the provided recipient ID"),
+            })?;
+        let (_, batch_transfer) =
+            transfer.related_transfers(&db_data.asset_transfers, &db_data.batch_transfers)?;
+        if transfer.incoming {
+            return Err(Error::CannotProvideOutOfBandAck {
+                details: s!("only outgoing transfers can be ACKed"),
+            });
+        }
+        if batch_transfer.status != TransferStatus::WaitingCounterparty {
+            return Err(Error::CannotProvideOutOfBandAck {
+                details: s!("only WaitingCounterparty transfers can be ACKed"),
+            });
+        }
+        // A sender proxy row alone does not make the recipient automated.
+        let tte_data = self
+            .database
+            .get_transfer_transport_endpoints_data(transfer.idx)?;
+        if tte_data
+            .iter()
+            .any(|(tte, _)| tte.kind == TransportEndpointKind::RecipientProxy)
+        {
+            return Err(Error::CannotProvideOutOfBandAck {
+                details: s!(
+                    "recipient uses an automated transport; use refresh() to complete it instead"
+                ),
+            });
+        }
+        // Read the entropy now: the broadcast drops the batch info.
+        let txid = batch_transfer
+            .txid
+            .clone()
+            .expect("outgoing batch transfer should have a TXID");
+        let entropy = self
+            .transfer_artifacts
+            .get(&txid)
+            .and_then(|a| a.batch_info.as_ref())
+            .map(|i| i.entropy)
+            .ok_or_else(|| Error::MissingTransferArtifacts { txid: txid.clone() })?;
+
+        if transfer.ack != Some(true) {
+            let mut updated_transfer: DbTransferActMod = transfer.clone().into();
+            updated_transfer.ack = ActiveValue::Set(Some(true));
+            self.database.update_transfer(&mut updated_transfer)?;
+        }
+        let batch_transfer_data =
+            batch_transfer.get_transfers(&db_data.asset_transfers, &db_data.transfers)?;
+        let mut transfers: Vec<DbTransfer> = batch_transfer_data
+            .asset_transfers_data
+            .into_iter()
+            .flat_map(|atd| atd.transfers)
+            .collect();
+        // `db_data` predates the ACK.
+        for t in transfers.iter_mut().filter(|t| t.idx == transfer.idx) {
+            t.ack = Some(true);
+        }
+        let Some(updated) = self.try_complete_batch(&batch_transfer, &transfers).await? else {
+            return Ok(None);
+        };
+        if updated.status != TransferStatus::WaitingConfirmations {
+            return Err(Error::CannotProvideOutOfBandAck {
+                details: s!("transfer could not be completed"),
+            });
+        }
+        Ok(Some(OperationResult {
+            txid,
+            batch_transfer_idx: updated.idx,
+            entropy,
+        }))
     }
 
     async fn try_complete_batch(
@@ -7785,16 +7980,16 @@ impl Wallet {
             .txid
             .clone()
             .expect("batch_transfer in WaitingSafeHeight must have a txid");
-        let meta = self
-            .received_consignment_meta
+        let unsafe_txids = self
+            .received_unsafe_txids
             .get(&self.get_receive_dir(&transfer))
             .cloned()
             .ok_or_else(|| Error::Internal {
-                details: s!("consignment meta not found in memory"),
+                details: s!("unsafe TXIDs not found in memory"),
             })?;
 
         let safe_height = self.safe_height(batch_transfer.min_confirmations).await?;
-        for unsafe_txid in &meta.unsafe_txids {
+        for unsafe_txid in &unsafe_txids {
             let Some(tx_height) = self.indexer().get_tx_height(unsafe_txid).await? else {
                 return Ok(None);
             };
@@ -7825,29 +8020,45 @@ impl Wallet {
                 .ok_or_else(|| Error::Internal {
                     details: s!("missing operation secret key"),
                 })?;
-        let data = ProxyReceiveData {
-            proxy_url: meta.proxy_url.clone().ok_or_else(|| Error::Internal {
-                details: s!("missing proxy URL"),
-            })?,
-            transfer_id: transfer
-                .proxy_transfer_id
-                .clone()
-                .or(meta.transfer_id.clone())
+        let data;
+        let tte_data = self
+            .database
+            .get_transfer_transport_endpoints_data(transfer.idx)?;
+        let mode = if tte_data.is_empty() {
+            ReceiveMode::OutOfBand { media: &[] }
+        } else {
+            let meta = self
+                .received_consignment_meta
+                .get(&self.get_receive_dir(&transfer))
+                .cloned()
                 .ok_or_else(|| Error::Internal {
-                    details: s!("missing transfer ID"),
+                    details: s!("consignment meta not found in memory"),
+                })?;
+            data = ProxyReceiveData {
+                proxy_url: meta.proxy_url.clone().ok_or_else(|| Error::Internal {
+                    details: s!("missing proxy URL"),
                 })?,
-            sender_proxy: meta.sender_transport_endpoint,
-            sender_pubkey: meta.sender_pubkey,
-            consignment_hash: meta.consignment_hash,
-            recipient_encryption: transfer.recipient_encryption,
-            batch: meta.batch,
+                transfer_id: transfer
+                    .proxy_transfer_id
+                    .clone()
+                    .or(meta.transfer_id.clone())
+                    .ok_or_else(|| Error::Internal {
+                        details: s!("missing transfer ID"),
+                    })?,
+                sender_proxy: meta.sender_transport_endpoint,
+                sender_pubkey: meta.sender_pubkey,
+                consignment_hash: meta.consignment_hash,
+                recipient_encryption: transfer.recipient_encryption,
+                batch: meta.batch,
+            };
+            ReceiveMode::Proxy(&data)
         };
         let mut updated: DbBatchTransferActMod = batch_transfer.clone().into();
         self._ack_received_consignment(
             batch_transfer,
             &transfer,
             &mut updated,
-            &data,
+            &mode,
             &recipient_seed,
             donation_tx,
             mint,
@@ -8188,6 +8399,148 @@ impl Wallet {
         // an aborted refresh keeps what its writes did
         self.commit(cp, res, |e| *e == Error::Aborted && crate::abort::wrote())
             .await
+    }
+
+    /// Receive an RGB transfer whose consignment was exchanged out-of-band, without a proxy.
+    ///
+    /// This is the out-of-band counterpart of [`refresh`](Wallet::refresh) for receives created
+    /// with an empty transport endpoint list. The `consignment` bytes (received through any
+    /// external channel) are matched against the pending incoming out-of-band transfers,
+    /// validated, and an unknown asset is imported.
+    ///
+    /// A single consignment transfers a single asset but can pay more than one pending invoice of
+    /// this wallet (e.g. a sender batched a send to several of them). Every matched receive is
+    /// processed and the result is keyed by batch transfer idx, as in
+    /// [`refresh`](Wallet::refresh). All of them are saved, or none.
+    ///
+    /// Media of an unknown asset come from the wallet, else from the `media` bytes (matched by
+    /// content hash). A consignment that defines media that are neither known nor given fails
+    /// locally.
+    ///
+    /// A consignment with unsafe history waits in [`TransferStatus::WaitingSafeHeight`] first.
+    ///
+    /// On success, a signed witness transaction in the consignment is broadcast and the transfer
+    /// moves to [`TransferStatus::WaitingConfirmations`], otherwise it moves to
+    /// [`TransferStatus::WaitingBroadcast`], and the ACK goes to the sender out-of-band. An invalid
+    /// consignment fails the transfer locally, without any proxy NACK, and so does a mint, as mints
+    /// are only received through proxies (see [`get_received_mint`](Wallet::get_received_mint)).
+    pub async fn provide_out_of_band_consignment(
+        &mut self,
+        online: Online,
+        consignment: &[u8],
+        media: Vec<Vec<u8>>,
+    ) -> Result<RefreshResult, Error> {
+        info!(self.logger, "Providing out-of-band consignment...");
+        self.check_online(online)?;
+        let cp = self.checkpoint("provide_out_of_band_consignment");
+        let writes = crate::abort::writes();
+        let res = self
+            ._provide_out_of_band_consignment(consignment, media)
+            .await
+            .and_then(|r| {
+                self.update_backup_info(false)?;
+                Ok(r)
+            });
+        let broadcast = res.is_ok() && crate::abort::writes() != writes;
+        let commit = self.commit(cp, res, |_| false);
+        // the signal cannot undo the record of a broadcast TX
+        let res = if broadcast {
+            crate::abort::finish(commit).await
+        } else if crate::abort::writes() == writes {
+            commit.await
+        } else {
+            crate::abort::shield(commit).await
+        };
+        info!(self.logger, "Provide out-of-band consignment completed");
+        res
+    }
+
+    async fn _provide_out_of_band_consignment(
+        &mut self,
+        consignment_bytes: &[u8],
+        media: Vec<Vec<u8>>,
+    ) -> Result<RefreshResult, Error> {
+        let consignment =
+            RgbTransfer::load(consignment_bytes).map_err(|_| Error::InvalidConsignment)?;
+        let db_data = self.database.get_db_data(false)?;
+        let asset_id = consignment.contract_id().to_string();
+        let spent = Self::known_spent_opouts(&consignment);
+        let mut matches = vec![];
+        for batch_transfer in &db_data.batch_transfers {
+            if batch_transfer.status != TransferStatus::WaitingCounterparty
+                || !batch_transfer.incoming(&db_data.asset_transfers, &db_data.transfers)?
+            {
+                continue;
+            }
+            let (asset_transfer, transfer) = self.database.get_incoming_transfer(
+                &batch_transfer.get_transfers(&db_data.asset_transfers, &db_data.transfers)?,
+            )?;
+            if asset_transfer
+                .asset_id
+                .as_ref()
+                .is_some_and(|aid| aid != &asset_id)
+                || !transfer.uses_out_of_band_exchange()
+            {
+                continue;
+            }
+            // Any payment selects the receive. The processor then refuses it unless the
+            // consignment pays it at exactly one destination.
+            let matcher = transfer.receive_matcher(None)?;
+            if self
+                .find_payments(&consignment, &matcher, &spent)
+                .next()
+                .is_some()
+            {
+                matches.push((batch_transfer.clone(), asset_transfer, transfer));
+            }
+        }
+        if matches.is_empty() {
+            return Err(Error::CannotProvideOutOfBandConsignment {
+                details: s!("no pending receive transfer matches the provided consignment"),
+            });
+        }
+
+        let mode = ReceiveMode::OutOfBand { media: &media };
+        let mut results: RefreshResult = HashMap::new();
+        let writes = crate::abort::writes();
+        for (batch_transfer, asset_transfer, transfer) in matches {
+            debug!(
+                self.logger,
+                "Providing out-of-band consignment for recipient ID: {:?}", transfer.recipient_id
+            );
+            self.received_consignments
+                .insert(self.get_receive_dir(&transfer), consignment_bytes.to_vec());
+            let recipient_seed =
+                batch_transfer
+                    .operation_secret_key
+                    .clone()
+                    .ok_or_else(|| Error::Internal {
+                        details: s!("missing operation secret key"),
+                    })?;
+            let mut updated_batch_transfer: DbBatchTransferActMod = batch_transfer.clone().into();
+            let process = self._process_received_consignment_async(
+                &batch_transfer,
+                &asset_transfer,
+                &transfer,
+                &mode,
+                &recipient_seed,
+                &mut updated_batch_transfer,
+            );
+            // after a broadcast, the other receives run to the end
+            let updated = if crate::abort::writes() == writes {
+                process.await?
+            } else {
+                crate::abort::finish(process).await?
+            };
+            results.insert(
+                batch_transfer.idx,
+                RefreshedTransfer {
+                    updated_status: updated.map(|t| t.status),
+                    failure: None,
+                },
+            );
+        }
+        Ok(results)
     }
 
     async fn _refresh(
@@ -8675,58 +9028,68 @@ impl Wallet {
             return Err(Error::InvalidRecipientNetwork);
         }
 
-        self.check_transport_endpoints(&recipient.transport_endpoints)?;
-        let mut transport_endpoints: Vec<LocalTransportEndpoint> = vec![];
-        for endpoint_str in &recipient.transport_endpoints {
-            let transport_endpoint = TransportEndpoint::new(endpoint_str.clone())?;
-            transport_endpoints.push(LocalTransportEndpoint {
-                transport_type: transport_endpoint.transport_type,
-                endpoint: transport_endpoint.endpoint,
-                used: false,
-                usable: false,
-            });
-        }
+        // An out-of-band recipient needs no endpoint, key or invoice expiration.
+        let (transport_endpoints, public_key, recipient_vk, invoice_expiration) =
+            if recipient.transport_endpoints.is_empty() {
+                (vec![], vec![], None, None)
+            } else {
+                self.check_transport_endpoints(&recipient.transport_endpoints)?;
+                let mut transport_endpoints: Vec<LocalTransportEndpoint> = vec![];
+                for endpoint_str in &recipient.transport_endpoints {
+                    let transport_endpoint = TransportEndpoint::new(endpoint_str.clone())?;
+                    transport_endpoints.push(LocalTransportEndpoint {
+                        transport_type: transport_endpoint.transport_type,
+                        endpoint: transport_endpoint.endpoint,
+                        used: false,
+                        usable: false,
+                    });
+                }
 
-        // decode and validate the recipient's Ed25519 public key, needed to encrypt data for and
-        // verify the ACK from the recipient
-        let public_key_hex =
-            recipient
-                .public_key
-                .as_deref()
-                .ok_or_else(|| Error::InvalidPubkey {
-                    details: s!("missing recipient public key"),
+                let public_key_hex =
+                    recipient
+                        .public_key
+                        .as_deref()
+                        .ok_or_else(|| Error::InvalidPubkey {
+                            details: s!("missing recipient public key"),
+                        })?;
+                let public_key = hex::decode(public_key_hex).map_err(|_| Error::InvalidPubkey {
+                    details: s!("recipient public key is not valid hex"),
                 })?;
-        let public_key = hex::decode(public_key_hex).map_err(|_| Error::InvalidPubkey {
-            details: s!("recipient public key is not valid hex"),
-        })?;
-        let recipient_vk = verifying_key_from_bytes(&public_key)?;
+                let recipient_vk = verifying_key_from_bytes(&public_key)?;
 
-        // a mint expires by the external chain block its lock has to be included before, never
-        // by a timestamp, so its recipient must have no expiration
-        let invoice_expiration = if mint {
-            if recipient.expiration_timestamp.is_some() {
-                return Err(Error::InvalidRecipientData {
-                    details: s!("a mint recipient cannot have an expiration"),
-                });
-            }
-            None
-        } else {
-            // a transfer cannot be created after the invoice expiration
-            let invoice_expiration =
-                recipient
-                    .expiration_timestamp
-                    .ok_or_else(|| Error::InvalidRecipientData {
-                        details: s!("missing invoice expiration"),
+                // a mint expires by the external chain block its lock has to be included before, never
+                // by a timestamp, so its recipient must have no expiration
+                let invoice_expiration = if mint {
+                    if recipient.expiration_timestamp.is_some() {
+                        return Err(Error::InvalidRecipientData {
+                            details: s!("a mint recipient cannot have an expiration"),
+                        });
+                    }
+                    None
+                } else {
+                    // a transfer cannot be created after the invoice expiration
+                    let invoice_expiration = recipient.expiration_timestamp.ok_or_else(|| {
+                        Error::InvalidRecipientData {
+                            details: s!("missing invoice expiration"),
+                        }
                     })? as i64;
-            if invoice_expiration <= now_ts {
-                return Err(Error::InvoiceExpired);
-            }
-            // the counterparty sets the invoice expiration, so it has the same bound
-            if invoice_expiration > now_ts + i64::from(MAX_EXPIRATION_SECS) {
-                return Err(Error::InvalidExpiration);
-            }
-            Some(invoice_expiration)
-        };
+                    if invoice_expiration <= now_ts {
+                        return Err(Error::InvoiceExpired);
+                    }
+                    // the counterparty sets the invoice expiration, so it has the same bound
+                    if invoice_expiration > now_ts + i64::from(MAX_EXPIRATION_SECS) {
+                        return Err(Error::InvalidExpiration);
+                    }
+                    Some(invoice_expiration)
+                };
+
+                (
+                    transport_endpoints,
+                    public_key,
+                    Some(recipient_vk),
+                    invoice_expiration,
+                )
+            };
 
         let local_recipient_data = match xchainnet_beneficiary.into_inner() {
             Beneficiary::BlindedSeal(secret_seal) => {
@@ -8741,16 +9104,21 @@ impl Wallet {
                 if let Some(ref witness_data) = recipient.witness_data {
                     let script_buf = pay_2_vout.to_script();
                     witness_recipients.push((script_buf.clone(), witness_data.amount_sat));
-                    // the blinding of the recipient seal is derived from the keys of both
-                    // parties, so the sender cannot choose it
-                    if witness_data.blinding.is_some() {
-                        return Err(Error::InvalidRecipientData {
-                            details: s!(
-                                "cannot provide a blinding for a witness recipient with transport endpoints"
-                            ),
-                        });
-                    }
-                    let blinding = Some(derive_shared(operation_sk, &recipient_vk)?.seal_blinding);
+                    // The blinding of a proxy recipient seal is derived from the keys of both
+                    // parties, so the sender cannot choose it.
+                    let blinding = match &recipient_vk {
+                        None => witness_data.blinding,
+                        Some(recipient_vk) => {
+                            if witness_data.blinding.is_some() {
+                                return Err(Error::InvalidRecipientData {
+                                    details: s!(
+                                        "cannot provide a blinding for a witness recipient with transport endpoints"
+                                    ),
+                                });
+                            }
+                            Some(derive_shared(operation_sk, recipient_vk)?.seal_blinding)
+                        }
+                    };
                     let local_witness_data = LocalWitnessData {
                         amount_sat: witness_data.amount_sat,
                         blinding,
@@ -8784,6 +9152,9 @@ impl Wallet {
     ) -> Result<(), Error> {
         let mut usable_endpoints: HashMap<String, bool> = HashMap::new();
         for local_recipient in recipients {
+            if local_recipient.transport_endpoints.is_empty() {
+                continue;
+            }
             for transport_endpoint in &mut local_recipient.transport_endpoints {
                 let usable = match usable_endpoints.get(&transport_endpoint.endpoint) {
                     Some(usable) => *usable,
@@ -8893,9 +9264,19 @@ impl Wallet {
     /// [`Error::InvalidExpiration`] is returned. A recipient whose invoice expiration is more than
     /// [`MAX_EXPIRATION_SECS`] in the future gets the same error.
     ///
+    /// A recipient with an empty `transport_endpoints` list is out-of-band: the wallet does not
+    /// contact a proxy for it. The sender hands over the consignment (see
+    /// [`get_send_consignment`](Wallet::get_send_consignment)) and records its ACK with
+    /// [`provide_out_of_band_ack`](Wallet::provide_out_of_band_ack). The
+    /// `sender_transport_endpoint` is the sender's own proxy, where the proxy recipients post their
+    /// ACK. Only a recipient with transport endpoints needs it. Temporarily, a send that is not a
+    /// donation cannot mix proxy and out-of-band recipients.
+    ///
     /// If `dry_run` is true, the wallet does not save the transfer in
     /// [`TransferStatus::Initiated`]. The returned `batch_transfer_idx` is then None.
-    /// [`send_end`](Wallet::send_end) can still complete the operation and save the transfer.
+    /// [`send_end`](Wallet::send_end) can still complete the operation and save the transfer. The
+    /// wallet keeps the data that [`create_consignments`](Wallet::create_consignments) and
+    /// [`get_send_consignment`](Wallet::get_send_consignment) read.
     pub async fn send_begin(
         &mut self,
         online: Online,
@@ -9008,13 +9389,12 @@ impl Wallet {
                     &mut recipient_vout,
                     false,
                 )?;
-                let invoice_expiration = local_recipient
-                    .invoice_expiration
-                    .expect("set by _parse_recipient");
-                min_invoice_expiration = Some(
-                    min_invoice_expiration
-                        .map_or(invoice_expiration, |m| std::cmp::min(m, invoice_expiration)),
-                );
+                if let Some(invoice_expiration) = local_recipient.invoice_expiration {
+                    min_invoice_expiration = Some(
+                        min_invoice_expiration
+                            .map_or(invoice_expiration, |m| std::cmp::min(m, invoice_expiration)),
+                    );
+                }
                 local_recipients
                     .entry(asset_id.clone())
                     .or_default()
@@ -9122,7 +9502,10 @@ impl Wallet {
             if !invoices_checked {
                 invoices_checked = true;
                 for recipients in local_recipients.values() {
-                    for lr in recipients {
+                    for lr in recipients
+                        .iter()
+                        .filter(|lr| !lr.transport_endpoints.is_empty())
+                    {
                         let (invoice_id, _) = lr.proxy_ids("");
                         let mut full = false;
                         let mut unknown = false;
@@ -9288,11 +9671,14 @@ impl Wallet {
         asset_id: &str,
         sender_sk: &SigningKey,
         sender_pubkey_hex: &str,
-        sender_transport_endpoint: &str,
+        sender_transport_endpoint: Option<&str>,
         consignment_hash: &str,
         batch: bool,
         maybe_delivered: &mut bool,
     ) -> Result<(), Error> {
+        if recipients.iter().all(|r| r.transport_endpoints.is_empty()) {
+            return Ok(());
+        }
         let asset = self.database.check_asset_exists(asset_id.to_string())?;
         let medias = self
             .get_asset_medias(asset.media_idx)?
@@ -9307,6 +9693,14 @@ impl Wallet {
         let media_count = medias.len();
         for recipient in recipients {
             let recipient_id = &recipient.recipient_id;
+            // An out-of-band recipient gets the consignment from the sender directly.
+            if recipient.transport_endpoints.is_empty() {
+                continue;
+            }
+            let sender_transport_endpoint =
+                sender_transport_endpoint.ok_or_else(|| Error::Internal {
+                    details: s!("missing sender transport endpoint"),
+                })?;
             let recipient_vk = verifying_key_from_bytes(&recipient.public_key)?;
             let derived = derive_shared(sender_sk, &recipient_vk)?;
             let encrypt = recipient.encryption != Encryption::Unsupported;
@@ -9582,12 +9976,8 @@ impl Wallet {
             })?;
         let sender_sk = ed25519_from_seed(&seed);
         let sender_pubkey_hex = hex::encode(sender_sk.verifying_key().to_bytes());
-        let sender_transport_endpoint = info_contents
-            .sender_transport_endpoint
-            .clone()
-            .ok_or_else(|| Error::Internal {
-                details: s!("missing sender transport endpoint"),
-            })?;
+        // Only proxy recipients need it.
+        let sender_transport_endpoint = info_contents.sender_transport_endpoint.clone();
 
         let total_recipients: usize = asset_infos.values().map(|t| t.recipients.len()).sum();
         let batch = total_recipients > 1;
@@ -9606,17 +9996,25 @@ impl Wallet {
         // whether the operation was registered earlier and has expired since, so there is nothing
         // left to post
         let mut operation_expired = false;
-        let sender_proxy_url = self.convert_transport_endpoint_url(&sender_transport_endpoint)?;
+        let has_proxy_recipients = asset_infos.values().any(|t| {
+            t.recipients
+                .iter()
+                .any(|r| !r.transport_endpoints.is_empty())
+        });
         // the sender proxy and the transfer IDs, once registered there; from then on, a recipient
         // with its consignment can get the signed TX
         let mut registration = None;
         // ACK preparation on the sender's own proxy (non-donation only), before posting
         // consignments
-        if !info_contents.donation {
+        if !info_contents.donation && has_proxy_recipients {
             let mut transfer_data: HashMap<String, AckTransferData> = HashMap::new();
             for (asset_id, info_asset) in &asset_infos {
                 let consignment_hash = consignment_hashes[asset_id].clone();
                 for recipient in &info_asset.recipients {
+                    // An out-of-band recipient does not contact the sender proxy.
+                    if recipient.transport_endpoints.is_empty() {
+                        continue;
+                    }
                     let vk = verifying_key_from_bytes(&recipient.public_key)?;
                     let derived = derive_shared(&sender_sk, &vk)?;
                     let enc_tx = encrypt_blob(&tx_bytes, &derived.sym_key, &signed_tx_hash_raw)?;
@@ -9637,6 +10035,14 @@ impl Wallet {
                 .ok_or_else(|| Error::Internal {
                     details: s!("missing expiration"),
                 })?;
+            let sender_transport_endpoint =
+                sender_transport_endpoint
+                    .as_deref()
+                    .ok_or_else(|| Error::Internal {
+                        details: s!("missing sender transport endpoint"),
+                    })?;
+            let sender_proxy_url =
+                self.convert_transport_endpoint_url(sender_transport_endpoint)?;
             let retention_grace = sender_proxy_retention_grace(&sender_proxy_url).await?;
             broadcast_deadline = Some(expiration.saturating_add(i64::from(retention_grace)));
             let proxy_client = ProxyClient::new(&sender_proxy_url)?;
@@ -9696,7 +10102,7 @@ impl Wallet {
                         asset_id,
                         &sender_sk,
                         &sender_pubkey_hex,
-                        &sender_transport_endpoint,
+                        sender_transport_endpoint.as_deref(),
                         &consignment_hashes[asset_id],
                         batch,
                         &mut maybe_delivered,
@@ -11452,7 +11858,7 @@ impl Wallet {
                 &asset_id,
                 &operation_sk,
                 &sender_pubkey_hex,
-                &sender_transport_endpoint,
+                Some(&sender_transport_endpoint),
                 &consignment_hash,
                 false,
                 // the TX is not signed yet, so delivery does not let a recipient complete the mint
@@ -12963,7 +13369,6 @@ pub(crate) mod send_end_tests {
                 ),
                 consignment_hash: "00".repeat(32),
                 batch: false,
-                unsafe_txids: BTreeSet::new(),
             },
         );
         batch_idx
@@ -14431,7 +14836,7 @@ pub(crate) mod send_end_tests {
             .transport_endpoints[0]
             .endpoint = ENDPOINT.to_string();
         let witness_id = RgbTxid::from_str(&txid).unwrap();
-        let cached = |w: &Wallet| w.send_consignment_bytes(&txid, &asset_id).unwrap();
+        let cached = |w: &Wallet| w.get_send_consignment(&asset_id, &txid).unwrap();
         let carries_signed_tx = |bytes: Vec<u8>| {
             RgbTransfer::load(&bytes[..])
                 .unwrap()
@@ -16777,7 +17182,7 @@ pub(crate) mod send_end_tests {
                             let vout = s.vout.into_u32();
                             let script = wb.tx.output[vout as usize].script_pubkey.clone();
                             Some((
-                                ReceiveMatcher::Witness(script, s.blinding),
+                                ReceiveMatcher::Witness(script, Some(s.blinding)),
                                 wb.witness_id().to_string(),
                                 vout,
                             ))
@@ -17293,6 +17698,11 @@ pub(crate) mod send_end_tests {
         ));
         mocks.iter().skip(1).for_each(|m| m.assert());
         assert!(wallet.transfer_artifacts.contains_key(&txid));
+
+        // an out-of-band send reads no media
+        let (mut wallet, online, psbt, _) = media_send(&sender, vec![]);
+        wallet.media.get_mut().clear();
+        block_on(wallet.send_end(online, psbt)).unwrap();
     }
 
     #[test]
@@ -19780,9 +20190,11 @@ pub(crate) mod send_end_tests {
                 sender_pubkey: s!("pk"),
                 consignment_hash: "00".repeat(32),
                 batch: false,
-                unsafe_txids: BTreeSet::from(txids),
             },
         );
+        wallet
+            .received_unsafe_txids
+            .insert(s!("recipient"), BTreeSet::from(txids));
         (wallet, online, batch)
     }
 
@@ -19815,6 +20227,54 @@ pub(crate) mod send_end_tests {
         let res = block_on(wallet.fail_transfers(online, Some(batch.idx), false, true));
         assert_eq!(res, Ok(true));
         assert_eq!(status(&wallet, batch.idx), TransferStatus::Failed);
+    }
+
+    // The resume takes the mode from the transport endpoints of the transfer, not of the invoice.
+    #[test]
+    fn wait_safe_height_mode_follows_the_transfer_endpoints() {
+        let (mut wallet, _online, _) = park_on_safe_height([None, None]);
+        let exp = (now().unix_timestamp() + 3600) as u64;
+        let data = block_on(wallet.witness_receive(
+            None,
+            None,
+            Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
+            exp,
+            vec![],
+            1,
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+        let idx = data.batch_transfer_idx;
+        // the invoice has a transport, the transfer has no transport endpoint
+        let transfer = batch_transfer_row(&wallet, idx);
+        let mut invoice = RgbInvoice::from_str(&data.invoice).unwrap();
+        invoice.transports = vec![RgbTransport::from_str("rpc://127.0.0.1:1/json-rpc").unwrap()];
+        let mut updated: DbTransferActMod = transfer.clone().into();
+        updated.invoice_string = ActiveValue::Set(Some(invoice.to_string()));
+        wallet.database.update_transfer(&mut updated).unwrap();
+        let mut batch = DbBatchTransferActMod {
+            idx: ActiveValue::Set(idx),
+            txid: ActiveValue::Set(Some("44".repeat(32))),
+            status: ActiveValue::Set(TransferStatus::WaitingSafeHeight),
+            ..Default::default()
+        };
+        let batch = wallet.database.update_batch_transfer(&mut batch).unwrap();
+        let dir = wallet.get_receive_dir(&transfer);
+        wallet
+            .received_unsafe_txids
+            .insert(dir.clone(), BTreeSet::new());
+        let consignment = include_bytes!("../../tests/fixtures/inspection/send.rgbc");
+        wallet
+            .received_consignments
+            .insert(dir, consignment.to_vec());
+        let db_data = wallet.database.get_db_data(false).unwrap();
+        let res = block_on(wallet._wait_safe_height_async(&batch, &db_data)).unwrap();
+        let status = res.map(|b| b.status);
+        assert_eq!(status, Some(TransferStatus::WaitingBroadcast));
+        assert_eq!(batch_transfer_row(&wallet, idx).ack, Some(true));
     }
 
     // The listing of every scope is the full listing filtered by that scope.
@@ -21319,6 +21779,22 @@ mod bfa_tests {
                 None,
             ))
             .unwrap_err(),
+            block_on(wallet.witness_receive(
+                Some(wrong.clone()),
+                None,
+                Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
+                exp,
+                vec![],
+                1,
+                None,
+                None,
+                None,
+            ))
+            .unwrap_err(),
+            block_on(wallet.provide_out_of_band_ack(wrong.clone(), s!("rid"))).unwrap_err(),
+            block_on(wallet.provide_out_of_band_consignment(wrong.clone(), &[], vec![]))
+                .unwrap_err(),
             block_on(wallet.send_end(wrong.clone(), s!("bad"))).unwrap_err(),
             block_on(wallet.inflate_end(wrong.clone(), s!("bad"))).unwrap_err(),
             block_on(wallet.send_begin(

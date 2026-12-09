@@ -194,6 +194,10 @@ fn method_signatures() {
         Wallet::get_received_mint,
         fn(&Wallet, String) -> Result<Vec<ReceivedMint>, Error>
     );
+    sig!(
+        Wallet::get_send_consignment,
+        fn(&Wallet, &str, &str) -> Option<Vec<u8>>
+    );
     sig!(Wallet::get_wallet_data, fn(&Wallet) -> WalletData);
     sig!(
         Wallet::import_contract,
@@ -511,6 +515,14 @@ fn method_signatures() {
             fn(&'a mut Wallet, Online, String) -> Result<OperationResult, Error>
         );
         async_sig!(
+            Wallet::provide_out_of_band_ack,
+            fn(&'a mut Wallet, Online, String) -> Result<Option<OperationResult>, Error>
+        );
+        async_sig!(
+            Wallet::provide_out_of_band_consignment,
+            fn(&'a mut Wallet, Online, &'a [u8], Vec<Vec<u8>>) -> Result<RefreshResult, Error>
+        );
+        async_sig!(
             Wallet::refresh,
             fn(
                 &'a mut Wallet,
@@ -621,6 +633,8 @@ fn error_variants(e: rgb_lib_wasm::Error) {
         rgb_lib_wasm::Error::CannotFailBatchTransfer => {}
         rgb_lib_wasm::Error::CannotFinalizePsbt => {}
         rgb_lib_wasm::Error::CannotLinkToItself => {}
+        rgb_lib_wasm::Error::CannotProvideOutOfBandAck { details: _ } => {}
+        rgb_lib_wasm::Error::CannotProvideOutOfBandConsignment { details: _ } => {}
         rgb_lib_wasm::Error::CannotReuseAddress { details: _ } => {}
         rgb_lib_wasm::Error::CannotUseSchemaOnMainnet { asset_schema: _ } => {}
         rgb_lib_wasm::Error::ConsignmentRejected { opouts: _ } => {}

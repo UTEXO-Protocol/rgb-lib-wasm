@@ -9,7 +9,7 @@ use super::online::{
 };
 use super::test_bfa::utils::*;
 use super::test_bfa::{funded_wallet, s, send, send_and_settle, settle_both, wallet_data};
-use crate::database::memory_db::{ActiveValue, DbTransferActMod};
+use crate::database::memory_db::{ActiveValue, DbBatchTransferActMod, DbTransferActMod};
 use crate::no_wallet::inspection::tests::{bump_nonce, fascia_with_bumped_nonce};
 use crate::no_wallet::{
     RgbTransitionInfo, SpvProofFill, WitnessWithoutProof, fill_spv_proofs, inspect_fascia,
@@ -20,9 +20,9 @@ use crate::wallet::offline::test_wallet::{assert_no_partial_change, state};
 use crate::wallet::online::assert_abort_restores;
 use crate::wallet::rust_only::{AssetColoringInfo, ColoringInfo};
 use crate::wallet::{
-    AssetFilter, AssignmentsCollection, Balance, Online, Outpoint, ReceiveData, Recipient,
-    RefreshFilter, RefreshTransferStatus, RgbAllocation, SinglesigKeys, Transfer, TransferScope,
-    Unspent, Wallet, WalletData,
+    AssetFilter, AssignmentsCollection, Balance, Online, OperationResult, Outpoint, ReceiveData,
+    Recipient, RefreshFilter, RefreshTransferStatus, RgbAllocation, SinglesigKeys, Transfer,
+    TransferScope, Unspent, Wallet, WalletData,
 };
 use crate::{
     AbortController, AssetSchema, Assignment, Attachment, BitcoinNetwork, Bytes32, Encryption,
@@ -515,7 +515,7 @@ async fn send_enters_the_stock_at_broadcast() {
     let (signed, txid) = begin(&mut a, &a_on, &asset_id, &rid, 100, PROXY_URL, false).await;
     assert_no_rgb_data(&Psbt::from_str(&signed).unwrap());
     assert_eq!(witness_ords(&a), ords);
-    assert!(a.send_consignment_bytes(&txid, &asset_id).is_none());
+    assert!(a.get_send_consignment(&asset_id, &txid).is_none());
     let inputs = tx_inputs(&Psbt::from_str(&signed).unwrap().unsigned_tx);
     assert_eq!(a.get_reserved_outpoints().unwrap(), inputs);
     // a colored send has no abort
@@ -737,7 +737,7 @@ async fn recipient_refuses_consignment_not_paying_it() {
     let rid1 = invoice(&mut r1, &r1_on, Assignment::Fungible(66), &[PROXY_URL]).await;
     let (signed, tx1) = begin(&mut a, &a_on, &asset_id, &rid1, 66, PROXY_URL, false).await;
     end(&mut a, &a_on, signed).await;
-    let bytes_1 = a.send_consignment_bytes(&tx1, &asset_id).unwrap();
+    let bytes_1 = a.get_send_consignment(&asset_id, &tx1).unwrap();
     settle_both(&mut a, &a_on, &mut r1, &r1_on).await;
 
     // the second send posts the consignment of the first one
@@ -962,6 +962,43 @@ async fn receive_media_mismatch_retried() {
         transfer_of(&r, &rid).status,
         TransferStatus::WaitingConfirmations
     );
+
+    // out-of-band, the given bytes must match the attachment of an unknown asset
+    MOCK_ISSUE_MEDIA.set(Some(test_media()));
+    let oob_id = issue(&a, vec![AMOUNT]);
+    let mut receivers = vec![nia_wallet(1).await, nia_wallet(1).await];
+    let mut rids = vec![];
+    for (w, on) in receivers.iter_mut() {
+        let exp = default_rcv_expiration();
+        let data = blind_rcv(w, on, None, Assignment::Fungible(10), exp, vec![]);
+        rids.push(data.await.unwrap().recipient_id);
+    }
+    let recipients = rids
+        .iter()
+        .map(|rid| Recipient {
+            transport_endpoints: vec![],
+            ..recipient(rid, 10, None, PROXY_URL)
+        })
+        .collect();
+    let map = HashMap::from([(oob_id.clone(), recipients)]);
+    let exp = default_send_expiration();
+    let begin = a.send_begin(a_on.clone(), map, false, 1, 1, exp, None, None, false);
+    let psbt = begin.await.unwrap().psbt;
+    let signed = a.sign_psbt(psbt, None).unwrap();
+    let txid = a.send_end(a_on.clone(), signed).await.unwrap().txid;
+    let bytes = a.get_send_consignment(&oob_id, &txid).unwrap();
+    let cases = [
+        (b"other", TransferStatus::Failed),
+        (b"media", TransferStatus::WaitingBroadcast),
+    ];
+    for ((w, on), (media, status)) in receivers.iter_mut().zip(cases) {
+        let res = w.provide_out_of_band_consignment(on.clone(), &bytes, vec![media.to_vec()]);
+        let res = res.await.unwrap();
+        let statuses: Vec<_> = res.values().map(|t| t.updated_status).collect();
+        assert_eq!(statuses, vec![Some(status)]);
+    }
+    let media = receivers[1].0.export_contract(oob_id).unwrap().media;
+    assert_eq!(media, vec![b"media".to_vec()]);
 }
 
 // with no validated copy in memory, settlement validates the stored consignment again
@@ -1899,12 +1936,12 @@ async fn send_end_db_update_only_donation() {
 
     let (begin, signed, txid) = donation_begin(&mut a, &mut r).await;
     a.create_consignments(begin.psbt.clone()).await.unwrap();
-    let bytes = a.send_consignment_bytes(&txid, &asset_id);
+    let bytes = a.get_send_consignment(&asset_id, &txid);
     assert!(bytes.is_some());
     let b = Wallet::new(a.get_wallet_data(), a.get_keys())
         .await
         .unwrap();
-    assert_eq!(b.send_consignment_bytes(&txid, &asset_id), bytes);
+    assert_eq!(b.get_send_consignment(&asset_id, &txid), bytes);
     spy_rpc();
     clear_rpc_hooks();
     let res = a
@@ -1925,7 +1962,7 @@ async fn send_end_db_update_only_donation() {
     assert_eq!(res.batch_transfer_idx, begin.batch_transfer_idx.unwrap());
     assert_eq!(res.entropy, begin.details.entropy);
     assert_eq!(sent(&a, &txid).status, TransferStatus::WaitingConfirmations);
-    assert_eq!(a.send_consignment_bytes(&txid, &asset_id), bytes);
+    assert_eq!(a.get_send_consignment(&asset_id, &txid), bytes);
     assert!(matches!(
         a.send_end_db_update_only(a_on.clone(), signed).await,
         Err(Error::CannotEndTransfer { txid: t }) if t == txid
@@ -2450,7 +2487,7 @@ async fn send_and_refresh_are_atomic() {
         .as_string()
         .unwrap();
     clear_rpc_hooks();
-    let posted = a.send_consignment_bytes(&txid, &asset_id).unwrap();
+    let posted = a.get_send_consignment(&asset_id, &txid).unwrap();
     assert_eq!(hex::encode(sha256_digest(&posted)), hash);
     assert!(!proven(&RgbTransfer::load(&posted[..]).unwrap())[&history]);
 
@@ -2468,7 +2505,7 @@ async fn send_and_refresh_are_atomic() {
     end(&mut a, &a_on, signed).await;
     assert_eq!(rpc_count("ack.prepare"), 1);
     assert_eq!(rpc_count("consignment.post"), 0);
-    assert_eq!(a.send_consignment_bytes(&txid, &asset_id), Some(posted));
+    assert_eq!(a.get_send_consignment(&asset_id, &txid), Some(posted));
     assert_eq!(sent(&a, &txid).status, TransferStatus::WaitingCounterparty);
     settle_both(&mut a, &a_on, &mut b, &b_on).await;
     assert_eq!(transfer_of(&b, &witness).status, TransferStatus::Settled);
@@ -2549,6 +2586,7 @@ const WAITING_SAFE_HEIGHT: RefreshFilter = RefreshFilter {
 /// Receive a send whose history TX has 1 confirmation, with `min_confirmations` 2.
 async fn park_on_safe_height(
     donation: bool,
+    out_of_band: bool,
 ) -> (Wallet, Online, Wallet, Online, String, ReceiveData, String) {
     let (mut a, a_on) = nia_wallet(3).await;
     let (mut r, r_on) = nia_wallet(2).await;
@@ -2565,6 +2603,11 @@ async fn park_on_safe_height(
     assert_eq!(transfer_of(&r, &rid1).status, TransferStatus::Settled);
     assert_eq!(sent(&a, &txid1).status, TransferStatus::Settled);
 
+    let endpoints = if out_of_band {
+        vec![]
+    } else {
+        vec![transport_endpoint(PROXY_URL)]
+    };
     let rcv2 = r
         .blind_receive(
             Some(r_on.clone()),
@@ -2572,7 +2615,7 @@ async fn park_on_safe_height(
             Assignment::Any,
             ReceiveAmountPolicy::Whatever,
             default_rcv_expiration(),
-            vec![transport_endpoint(PROXY_URL)],
+            endpoints.clone(),
             2,
             None,
             None,
@@ -2580,17 +2623,22 @@ async fn park_on_safe_height(
         .await
         .unwrap();
     register_receive(&rcv2, Encryption::Required);
-    let txid2 = send_to(
-        &mut a,
-        &a_on,
-        &asset_id,
-        &rcv2.recipient_id,
-        33,
-        PROXY_URL,
-        donation,
-    )
-    .await;
-    let res = r.refresh(r_on.clone(), None, vec![], false).await.unwrap();
+    let recipient2 = Recipient {
+        transport_endpoints: endpoints,
+        ..recipient(&rcv2.recipient_id, 33, None, PROXY_URL)
+    };
+    let map = HashMap::from([(asset_id.clone(), vec![recipient2])]);
+    let psbt = begin_map(&mut a, &a_on, map, donation).await.unwrap();
+    let signed = a.sign_psbt(psbt, None).unwrap();
+    let txid2 = a.send_end(a_on.clone(), signed).await.unwrap().txid;
+    let res = if out_of_band {
+        let bytes = a.get_send_consignment(&asset_id, &txid2).unwrap();
+        r.provide_out_of_band_consignment(r_on.clone(), &bytes, vec![])
+            .await
+    } else {
+        r.refresh(r_on.clone(), None, vec![], false).await
+    }
+    .unwrap();
     assert_eq!(
         res[&rcv2.batch_transfer_idx].updated_status,
         Some(TransferStatus::WaitingSafeHeight)
@@ -2606,7 +2654,7 @@ async fn park_on_safe_height(
 #[wasm_bindgen_test]
 async fn unsafe_history_waits_for_safe_height() {
     let _reset = ResetMocks;
-    let (mut a, a_on, mut r, r_on, asset_id, rcv2, txid2) = park_on_safe_height(false).await;
+    let (mut a, a_on, mut r, r_on, asset_id, rcv2, txid2) = park_on_safe_height(false, false).await;
     refresh(&mut a, &a_on).await;
     assert_eq!(sent(&a, &txid2).status, TransferStatus::WaitingCounterparty);
 
@@ -2649,7 +2697,7 @@ async fn unsafe_history_waits_for_safe_height() {
 #[wasm_bindgen_test]
 async fn unsafe_history_donation_resumes() {
     let _reset = ResetMocks;
-    let (mut a, a_on, mut r, r_on, asset_id, rcv2, _) = park_on_safe_height(true).await;
+    let (mut a, a_on, mut r, r_on, asset_id, rcv2, _) = park_on_safe_height(true, false).await;
     mine_blocks(1).await;
     wait_for_esplora_sync().await;
     rpc_hook(
@@ -2674,6 +2722,23 @@ async fn unsafe_history_donation_resumes() {
         TransferStatus::Settled
     );
     assert_eq!(balance(&r, &asset_id).settled, 99);
+}
+
+// an out-of-band receive with unsafe history waits too, and a refresh resumes it
+#[wasm_bindgen_test]
+async fn out_of_band_unsafe_history_resumes() {
+    let _reset = ResetMocks;
+    let (_, _, mut r, r_on, _, rcv2, _) = park_on_safe_height(false, true).await;
+    mine_blocks(1).await;
+    wait_for_esplora_sync().await;
+    let res = r
+        .refresh(r_on.clone(), None, vec![WAITING_SAFE_HEIGHT], false)
+        .await
+        .unwrap();
+    assert_eq!(
+        res[&rcv2.batch_transfer_idx].updated_status,
+        Some(TransferStatus::WaitingBroadcast)
+    );
 }
 
 #[wasm_bindgen_test]
@@ -3379,4 +3444,141 @@ async fn min_confirmations() {
     settle_both(&mut r, &r_on, &mut s, &s_on).await;
     assert_eq!(transfer_of(&s, &rid).status, TransferStatus::Settled);
     assert_eq!(sent(&r, &txid).status, TransferStatus::Settled);
+}
+
+/// Send 10 of `asset_id` to `count` out-of-band blind receives of `r`. Return their recipient IDs
+/// and the send result.
+async fn send_out_of_band(
+    a: &mut Wallet,
+    a_on: &Online,
+    r: &mut Wallet,
+    r_on: &Online,
+    asset_id: &str,
+    count: usize,
+) -> (Vec<String>, OperationResult) {
+    let mut rids = vec![];
+    for _ in 0..count {
+        let exp = default_rcv_expiration();
+        let data = blind_rcv(r, r_on, None, Assignment::Fungible(10), exp, vec![]);
+        rids.push(data.await.unwrap().recipient_id);
+    }
+    let recipients = rids
+        .iter()
+        .map(|rid| Recipient {
+            transport_endpoints: vec![],
+            ..recipient(rid, 10, None, PROXY_URL)
+        })
+        .collect();
+    let map = HashMap::from([(asset_id.to_string(), recipients)]);
+    let exp = default_send_expiration();
+    let begin = a.send_begin(a_on.clone(), map, false, 1, 1, exp, None, None, false);
+    let psbt = begin.await.unwrap().psbt;
+    let signed = a.sign_psbt(psbt, None).unwrap();
+    (rids, a.send_end(a_on.clone(), signed).await.unwrap())
+}
+
+fn ack_flags(wallet: &Wallet, rids: &[String]) -> Vec<Option<bool>> {
+    let transfers = wallet.database.iter_transfers().unwrap();
+    rids.iter()
+        .map(|rid| {
+            let t = transfers
+                .iter()
+                .find(|t| t.recipient_id.as_ref() == Some(rid));
+            t.unwrap().ack
+        })
+        .collect()
+}
+
+// The final out-of-band ACK broadcasts once, and a signal fired during the broadcast undoes nothing.
+#[wasm_bindgen_test]
+async fn out_of_band_ack_broadcasts_once() {
+    let _reset = ResetMocks;
+    let (mut a, a_on) = nia_wallet(3).await;
+    let (mut r, r_on) = nia_wallet(3).await;
+    let asset_id = issue(&a, vec![AMOUNT]);
+    let (rids, sent_res) = send_out_of_band(&mut a, &a_on, &mut r, &r_on, &asset_id, 2).await;
+
+    // an out-of-band recipient has no key and no invoice expiration
+    for t in a.database.iter_transfers().unwrap() {
+        if !t.incoming && t.recipient_id.as_ref().is_some_and(|id| rids.contains(id)) {
+            assert_eq!(t.recipient_pubkey, None);
+            assert_eq!(t.invoice_expiration, None);
+        }
+    }
+
+    // a failed save restores the ACK flag
+    let rid = rids[0].clone();
+    let on = a_on.clone();
+    assert_no_partial_change(&mut a, "provide_out_of_band_ack", 0, async |w| {
+        w.provide_out_of_band_ack(on, rid).await
+    })
+    .await;
+    assert_eq!(ack_flags(&a, &rids), vec![None, None]);
+    let ack = a.provide_out_of_band_ack(a_on.clone(), rids[0].clone());
+    assert!(ack.await.unwrap().is_none());
+    assert_eq!(
+        sent(&a, &sent_res.txid).status,
+        TransferStatus::WaitingCounterparty
+    );
+
+    let controller = Rc::new(AbortController::new());
+    ABORT_AT.with_borrow_mut(|at| *at = Some(("broadcast", controller.clone())));
+    let res = a
+        .with_abort(Some(controller.signal()), async |w| {
+            w.provide_out_of_band_ack(a_on.clone(), rids[1].clone())
+                .await
+        })
+        .await;
+    ABORT_AT.with_borrow_mut(|at| *at = None);
+    assert!(controller.signal().aborted());
+    let res = res.unwrap().unwrap();
+    assert_eq!(res.txid, sent_res.txid);
+    assert_eq!(res.batch_transfer_idx, sent_res.batch_transfer_idx);
+    assert_eq!(res.entropy, sent_res.entropy);
+    assert_eq!(a.broadcast_txs.len(), 1);
+    let status = TransferStatus::WaitingConfirmations;
+    assert_eq!(sent(&a, &sent_res.txid).status, status);
+    let copy = Wallet::new(a.get_wallet_data(), a.get_keys())
+        .await
+        .unwrap();
+    assert_eq!(sent(&copy, &sent_res.txid).status, status);
+}
+
+// On an expired batch a first out-of-band ACK is kept and the final one is refused.
+#[wasm_bindgen_test]
+async fn out_of_band_ack_on_expired_batch() {
+    let _reset = ResetMocks;
+    let (mut a, a_on) = nia_wallet(3).await;
+    let (mut r, r_on) = nia_wallet(3).await;
+    let asset_id = issue(&a, vec![AMOUNT]);
+    let (rids, sent_res) = send_out_of_band(&mut a, &a_on, &mut r, &r_on, &asset_id, 2).await;
+    let batch = a.database.iter_batch_transfers().unwrap();
+    let batch = batch
+        .into_iter()
+        .find(|b| b.idx == sent_res.batch_transfer_idx);
+    let mut expired: DbBatchTransferActMod = batch.unwrap().into();
+    expired.expiration = ActiveValue::Set(Some(crate::utils::now().unix_timestamp() - 1));
+    a.database.update_batch_transfer(&mut expired).unwrap();
+
+    let ack = a.provide_out_of_band_ack(a_on.clone(), rids[0].clone());
+    assert!(ack.await.unwrap().is_none());
+    let res = a
+        .provide_out_of_band_ack(a_on.clone(), rids[1].clone())
+        .await;
+    assert!(
+        matches!(&res, Err(Error::CannotProvideOutOfBandAck { details })
+            if details == "transfer could not be completed"),
+        "{res:?}"
+    );
+    let status = TransferStatus::WaitingCounterparty;
+    for wallet in [
+        &a,
+        &Wallet::new(a.get_wallet_data(), a.get_keys())
+            .await
+            .unwrap(),
+    ] {
+        assert_eq!(sent(wallet, &sent_res.txid).status, status);
+        assert_eq!(ack_flags(wallet, &rids), vec![Some(true), None]);
+    }
+    assert!(a.broadcast_txs.is_empty());
 }

@@ -103,6 +103,20 @@ pub enum Error {
     #[error("An asset cannot be linked to itself")]
     CannotLinkToItself,
 
+    /// An out-of-band ACK cannot be provided for this transfer
+    #[error("Cannot provide out-of-band ACK: {details}")]
+    CannotProvideOutOfBandAck {
+        /// Error details
+        details: String,
+    },
+
+    /// An out-of-band consignment cannot be provided
+    #[error("Cannot provide out-of-band consignment: {details}")]
+    CannotProvideOutOfBandConsignment {
+        /// Error details
+        details: String,
+    },
+
     /// The address passed to a witness receive cannot be reused
     #[error("Cannot reuse address: {details}")]
     CannotReuseAddress {
