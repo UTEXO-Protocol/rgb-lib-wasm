@@ -156,6 +156,21 @@ pub async fn mine_blocks(n: u32) -> u64 {
     panic!("esplora mempool did not drain");
 }
 
+/// Mine single blocks until the first one holds `txid`, so the TX has exactly 1 confirmation.
+/// Esplora runs its own node, so a TX it has can reach the miner one block late.
+#[allow(dead_code)]
+pub async fn mine_until_confirmed(txid: &str) {
+    for _ in 0..20 {
+        mine_raw(1).await;
+        wait_for_esplora_sync().await;
+        if tx_confirmed(txid).await == Some(true) {
+            return;
+        }
+        sleep_ms(500).await;
+    }
+    panic!("{txid} not mined");
+}
+
 /// Whether esplora has the TX `txid` in a block, or `None` when esplora does not know it.
 #[allow(dead_code)]
 pub async fn tx_confirmed(txid: &str) -> Option<bool> {
@@ -501,7 +516,7 @@ pub fn spy_rpc() {
                 } catch (e) {
                     method = null;
                 }
-                if (method === null) {
+                if (method == null) {
                     const reason = globalThis.__rgbBroadcastRejection;
                     if (!reason || !url.endsWith('/tx')) return orig();
                     const resp = new Response(reason, { status: 400 });

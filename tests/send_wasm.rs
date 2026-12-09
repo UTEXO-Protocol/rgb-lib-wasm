@@ -1933,11 +1933,13 @@ async fn oob_begin(
 async fn out_of_band_send_ack_and_consignment() {
     let (mut s, s_on) = sender().await;
     let asset_id = issue(&s, "OOB", 1000);
-    let (mut r, r_on) = sender().await;
+    let (mut r, _) = sender().await;
+    let mut r_on;
     let exp = default_rcv_expiration();
     let any = || Assignment::Any;
     let w = ReceiveAmountPolicy::Whatever;
-    let blind = r.blind_receive(None, None, any(), w, exp, vec![], 1, None, None);
+    // the blind receive needs two confirmations
+    let blind = r.blind_receive(None, None, any(), w, exp, vec![], 2, None, None);
     let blind = blind.await.unwrap();
     let witness = r.witness_receive(None, None, any(), w, exp, vec![], 1, None, None, None);
     let witness = witness.await.unwrap();
@@ -2057,6 +2059,20 @@ async fn out_of_band_send_ack_and_consignment() {
         .collect();
     assert!(blindings.contains(&Some(7777)), "{blindings:?}");
 
+    // a reload while waiting for the consignment changes nothing
+    (r, r_on) = saved_wallet(&r).await;
+    clear_rpc_hooks();
+    let res = r.refresh(r_on.clone(), None, vec![], false).await.unwrap();
+    assert!(
+        res.values()
+            .all(|t| t.updated_status.is_none() && t.failure.is_none())
+    );
+    for rcv in [&blind, &witness, &unpaid] {
+        let status = transfer_at(&r, rcv.batch_transfer_idx).status;
+        assert_eq!(status, TransferStatus::WaitingCounterparty);
+    }
+    assert_eq!(rpc_total(), 0);
+
     // the receiver matches the bytes to both paid receives
     r.backup("pw").unwrap();
     assert!(!r.backup_info().unwrap());
@@ -2085,6 +2101,20 @@ async fn out_of_band_send_ack_and_consignment() {
     let res = r.provide_out_of_band_consignment(r_on.clone(), &[1, 2, 3], vec![]);
     assert_eq!(res.await, Err(Error::InvalidConsignment));
 
+    // a reload before the broadcast changes nothing
+    (r, r_on) = saved_wallet(&r).await;
+    clear_rpc_hooks();
+    let res = r.refresh(r_on.clone(), None, vec![], false).await.unwrap();
+    assert!(
+        res.values()
+            .all(|t| t.updated_status.is_none() && t.failure.is_none())
+    );
+    for rcv in [&blind, &witness] {
+        let status = transfer_at(&r, rcv.batch_transfer_idx).status;
+        assert_eq!(status, TransferStatus::WaitingBroadcast);
+    }
+    assert_eq!(rpc_total(), 0);
+
     // the sender records the ACKs and broadcasts at the last one
     let ack_err = |details: &str| {
         Err(Error::CannotProvideOutOfBandAck {
@@ -2112,7 +2142,8 @@ async fn out_of_band_send_ack_and_consignment() {
     let status = sends(&s, &sent.txid)[0].status;
     assert_eq!(status, TransferStatus::WaitingCounterparty);
     let ack = s.provide_out_of_band_ack(s_on.clone(), witness.recipient_id.clone());
-    assert!(ack.await.unwrap().is_some());
+    let acked = ack.await.unwrap().unwrap();
+    assert_eq!(acked.txid, sent.txid);
     assert_eq!(rpc_total(), 0);
     let res = s.provide_out_of_band_ack(s_on.clone(), witness.recipient_id.clone());
     assert_eq!(
@@ -2120,12 +2151,30 @@ async fn out_of_band_send_ack_and_consignment() {
         ack_err("only WaitingCounterparty transfers can be ACKed")
     );
 
-    mine_blocks(1).await;
-    wait_for_esplora_sync().await;
+    // the witness receive settles at one confirmation, the blind receive needs two
+    mine_until_confirmed(&sent.txid).await;
     full_sync(&mut r, &r_on).await;
-    refresh(&mut r, &r_on).await;
+    clear_rpc_hooks();
+    let res = r.refresh(r_on.clone(), None, vec![], false).await.unwrap();
+    assert_eq!(
+        res[&witness.batch_transfer_idx].updated_status,
+        Some(TransferStatus::Settled)
+    );
+    assert_eq!(
+        res[&blind.batch_transfer_idx].updated_status,
+        Some(TransferStatus::WaitingConfirmations)
+    );
+    assert_eq!(rpc_total(), 0);
+    mine_blocks(1).await;
+    clear_rpc_hooks();
+    let res = r.refresh(r_on.clone(), None, vec![], false).await.unwrap();
+    assert_eq!(
+        res[&blind.batch_transfer_idx].updated_status,
+        Some(TransferStatus::Settled)
+    );
     for id in [&blind.recipient_id, &witness.recipient_id] {
         assert_eq!(transfer_of(&r, id).status, TransferStatus::Settled);
     }
     assert_eq!(balance(&r, &asset_id), 300);
+    assert_eq!(rpc_total(), 0);
 }
