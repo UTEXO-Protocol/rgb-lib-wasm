@@ -57,6 +57,8 @@ thread_local! {
     pub(crate) static TRANSITION_BUILDERS_LOADED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     // test probe: count the indexer syncs
     pub(crate) static INDEXER_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // test probe: the TXIDs given to the indexer broadcast
+    pub(crate) static BROADCAST_TXIDS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(feature = "esplora")]

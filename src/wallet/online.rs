@@ -3625,6 +3625,8 @@ impl Wallet {
         crate::abort::check()?;
         fault_point("broadcast")?;
         let txid = tx.compute_txid().to_string();
+        #[cfg(test)]
+        crate::utils::BROADCAST_TXIDS.with_borrow_mut(|b| b.push(txid.clone()));
         let indexer = self.indexer();
         let e = match crate::abort::write(async {
             Ok::<_, IndexerError>(indexer.broadcast(&tx).await)
@@ -8304,16 +8306,20 @@ impl Wallet {
             TransferStatus::WaitingSafeHeight => {
                 self._wait_safe_height_async(transfer, db_data).await
             }
-            // a proxy recipient that ACKed polls the sender proxy for the TX (or expiration), if
-            // the TX is not on-chain already (broadcast by the sender when the batch completed,
-            // or by an earlier poll)
+            // A proxy receive asks the sender proxy when the chain has no TX.
+            // An out-of-band receive has no sender proxy and only watches the chain.
             TransferStatus::WaitingBroadcast => {
+                let (_, incoming_transfer) = self.database.get_incoming_transfer(
+                    &transfer.get_transfers(&db_data.asset_transfers, &db_data.transfers)?,
+                )?;
                 match self
                     ._wait_confirmations_async(transfer, db_data, incoming, skip_sync)
                     .await?
                 {
-                    Some(updated) => Ok(Some(updated)),
-                    None => self._wait_broadcast_async(transfer, db_data).await,
+                    None if !incoming_transfer.uses_out_of_band_exchange() => {
+                        self._wait_broadcast_async(transfer, db_data).await
+                    }
+                    updated => Ok(updated),
                 }
             }
             TransferStatus::WaitingConfirmations => {
@@ -18257,6 +18263,49 @@ pub(crate) mod send_end_tests {
             assert_eq!(res[&idx].updated_status, Some(TransferStatus::Failed));
             assert_eq!(status(&wallet, idx), TransferStatus::Failed);
         }
+    }
+
+    // an out-of-band receive in WaitingBroadcast does not call a sender proxy
+    #[test]
+    fn out_of_band_waiting_broadcast_watches_the_chain_only() {
+        let (mut wallet, online) = setup_at(&fake_esplora(esplora_route(None)));
+        let mut server = mockito::Server::new();
+        let proxy = server.mock("POST", "/").expect(0).create();
+        let exp = (now().unix_timestamp() + 3600) as u64;
+        let data = block_on(wallet.witness_receive(
+            None,
+            None,
+            Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
+            exp,
+            vec![],
+            1,
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+        let idx = data.batch_transfer_idx;
+        let mut batch = DbBatchTransferActMod {
+            idx: ActiveValue::Set(idx),
+            txid: ActiveValue::Set(Some("44".repeat(32))),
+            status: ActiveValue::Set(TransferStatus::WaitingBroadcast),
+            ..Default::default()
+        };
+        wallet.database.update_batch_transfer(&mut batch).unwrap();
+        let transfer = batch_transfer_row(&wallet, idx);
+        let mut updated: DbTransferActMod = transfer.clone().into();
+        updated.proxy_transfer_id = ActiveValue::Set(Some(s!("transfer")));
+        updated.consignment_hash = ActiveValue::Set(Some("00".repeat(32)));
+        wallet.database.update_transfer(&mut updated).unwrap();
+        wallet
+            .save_sender_transport_endpoint(transfer.idx, &server.url())
+            .unwrap();
+        let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+        assert_eq!(res[&idx].updated_status, None);
+        assert_eq!(res[&idx].failure, None);
+        assert_eq!(status(&wallet, idx), TransferStatus::WaitingBroadcast);
+        proxy.assert();
     }
 
     // the ACK refresh takes no broadcast deadline from an expires_at outside the invoice validity
