@@ -210,8 +210,8 @@ save. rgb-lib writes a broadcast TX to disk at once, while the call runs. Here i
 is saved when the call returns, because each save stores one snapshot of the
 whole wallet.
 
-`color_psbt_and_consume`, `consume_fascia` and `upsert_witness` await their
-save. When it fails, they return the `Database` error and put the RGB stock back
+`color_psbt_and_consume`, `consume_fascia`, `upsert_witness` and
+`accept_transfer_consignment` await their save. When it fails, they return the `Database` error and put the RGB stock back
 as it was before the call.
 
 ### Going online
@@ -303,6 +303,8 @@ const again = await wallet.witnessReceive(online, null, { Fungible: 50 }, 'Whate
 ```
 
 A recipient with `transportEndpoints: []` is out-of-band. It needs no `publicKey` or `expirationTimestamp` (both are ignored), and its `witnessData.blinding` is the sender's choice (null gives a random one). The wallet contacts no proxy for it: the sender hands over the consignment (`getConsignment`), and the receiver calls `provideOutOfBandConsignment` with it. For a send that is not a donation, the sender then records the receiver's ACK with `provideOutOfBandAck`, which broadcasts the TX at the last ACK. A donation broadcasts at `sendEnd` and takes no ACK. Temporarily, a send that is not a donation cannot mix proxy and out-of-band recipients.
+
+Rust callers can also give a consignment to `Wallet::accept_transfer_consignment(online, consignment, txid, vout, blinding)`. It takes the bytes in place of a path. It validates the transfer, checks the reject list and puts the transfer in the RGB stock only. It does not record a receive or an ACK. JavaScript does not export it, as the rgb-lib bindings do not.
 
 A receive, and each recipient of a send, takes at most 1 transport endpoint. Each proxy enforces the invoice quota on its own. More endpoints fail with `Invalid transport endpoints: library supports at max 1 transport endpoints`.
 An empty list (`[]`) selects the out-of-band exchange. The receive needs no proxy and no `online` (it can be `null`), and the wallet does not reserve the invoice. The consignment comes through `provideOutOfBandConsignment`.
