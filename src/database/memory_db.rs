@@ -1654,9 +1654,9 @@ impl InMemoryDb {
         let txos_allocations = self.get_rgb_allocations(
             txos,
             Some(colorings),
-            Some(batch_transfers.clone()),
-            Some(asset_transfers.clone()),
-            Some(transfers.clone()),
+            Some(batch_transfers),
+            Some(asset_transfers),
+            Some(transfers),
         )?;
 
         let mut allocations: Vec<LocalRgbAllocation> = vec![];
@@ -1676,40 +1676,11 @@ impl InMemoryDb {
             .map(|a| u128::from(a.assignment.main_amount()))
             .sum();
 
-        let allocations_pending_incoming: u128 = ass_allocations
+        let ass_pending_incoming: u128 = ass_allocations
             .iter()
             .filter(|a| !a.txo_spent && a.incoming && a.status.pending())
             .map(|a| u128::from(a.assignment.main_amount()))
             .sum();
-        let witness_pending: u128 = transfers
-            .iter()
-            .filter(|t| {
-                t.incoming && matches!(t.recipient_type, Some(RecipientTypeFull::Witness { .. }))
-            })
-            .filter_map(
-                |t| match t.related_transfers(&asset_transfers, &batch_transfers) {
-                    Ok((at, bt)) => {
-                        if bt.status.waiting_confirmations() {
-                            if at.asset_id.as_deref() != Some(asset_id.as_str()) {
-                                return None;
-                            }
-                            Some(Ok(u128::from(
-                                t.requested_assignment
-                                    .as_ref()
-                                    .map(|a| a.main_amount())
-                                    .unwrap_or(0),
-                            )))
-                        } else {
-                            None
-                        }
-                    }
-                    Err(e) => Some(Err(e)),
-                },
-            )
-            .collect::<Result<Vec<u128>, InternalError>>()?
-            .iter()
-            .sum();
-        let ass_pending_incoming = allocations_pending_incoming + witness_pending;
         let ass_pending_outgoing: u128 = ass_allocations
             .iter()
             .filter(|a| !a.incoming && a.status.pending())
@@ -3040,64 +3011,6 @@ mod tests {
                 future: u64::MAX,
                 spendable: 0
             }
-        );
-
-        let add_witness = |db: &InMemoryDb| {
-            let bt = db
-                .set_batch_transfer(make_batch_transfer_mod(
-                    TransferStatus::WaitingConfirmations,
-                ))
-                .unwrap();
-            let at = db
-                .set_asset_transfer(make_asset_transfer_mod(bt, Some("a1")))
-                .unwrap();
-            db.set_transfer(DbTransferActMod {
-                requested_assignment: ActiveValue::Set(Some(Assignment::Fungible(u64::MAX - 1))),
-                recipient_type: ActiveValue::Set(Some(RecipientTypeFull::Witness { vout: None })),
-                ..make_transfer_mod(at, true)
-            })
-            .unwrap();
-        };
-        let pending_past_u64 = Balance {
-            settled: 0,
-            future: u64::MAX,
-            spendable: 0,
-        };
-
-        // witness transfers only
-        let db = make_db();
-        add_witness(&db);
-        add_witness(&db);
-        assert_eq!(
-            db.get_asset_balance("a1".to_string(), None, None, None, None, None)
-                .unwrap(),
-            pending_past_u64
-        );
-
-        // one allocation and one witness transfer
-        let db = make_db();
-        let bt = db
-            .set_batch_transfer(make_batch_transfer_mod(
-                TransferStatus::WaitingConfirmations,
-            ))
-            .unwrap();
-        let at = db
-            .set_asset_transfer(make_asset_transfer_mod(bt, Some("a1")))
-            .unwrap();
-        db.set_transfer(make_transfer_mod(at, true)).unwrap();
-        let txo = db.set_txo(make_txo_mod("tx1", 0, "1000")).unwrap();
-        db.set_coloring(make_coloring_mod(
-            txo,
-            at,
-            ColoringType::Receive,
-            u64::MAX - 1,
-        ))
-        .unwrap();
-        add_witness(&db);
-        assert_eq!(
-            db.get_asset_balance("a1".to_string(), None, None, None, None, None)
-                .unwrap(),
-            pending_past_u64
         );
     }
 
