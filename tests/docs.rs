@@ -118,3 +118,48 @@ fn crate_lints_not_allowed() {
         .collect();
     assert_none(errs);
 }
+
+#[test]
+fn donation_warning_in_send_docs() {
+    let warning = "Warning: donation transfers are less safe than standard transfers because the \
+                   Bitcoin transaction is broadcast without confirmation that the recipients \
+                   have successfully received and validated the consignment. This may result in \
+                   irreversible asset loss. Standard transfers (`donation` set to false) are \
+                   recommended for general-purpose payments.";
+    let rust_warning = format!(
+        "<div class=\"warning\">{}</div>",
+        warning.replace("`donation`", "<tt>donation</tt>")
+    );
+    let mut errs = vec![];
+    for (file, end, warning) in [
+        (
+            "src/wallet/online.rs",
+            "[`send_end`](Wallet::send_end)",
+            &*rust_warning,
+        ),
+        ("bindings/wasm/src/lib.rs", "`sendEnd`", warning),
+    ] {
+        let rule = format!(
+            "If `donation` is true, {end} broadcasts the transaction as soon as it is ready, \
+             without an ACK from the recipients. If `donation` is false, all recipients must ACK \
+             the transfer before the broadcast."
+        );
+        let src = read(file);
+        let (before, _) = src.split_once("pub async fn send_begin(").unwrap();
+        let docs = before
+            .rsplit("\n\n")
+            .next()
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("///").map(str::trim))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let paragraphs: Vec<String> = docs.split("\n\n").map(|p| p.replace('\n', " ")).collect();
+        if !paragraphs.windows(2).any(|w| *w == [&*rule, warning]) {
+            errs.push(format!(
+                "{file}: the sendBegin docs lack the donation rule followed by its warning"
+            ));
+        }
+    }
+    assert_none(errs);
+}
