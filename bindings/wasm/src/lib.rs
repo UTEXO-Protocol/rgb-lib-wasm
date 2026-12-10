@@ -534,6 +534,63 @@ impl WasmWallet {
         to_js(&asset)
     }
 
+    /// Issue a new CFA (Collectible Fungible Asset).
+    ///
+    /// `amounts` is a JS array of u64 values. `media` holds the bytes of the asset media.
+    #[wasm_bindgen(js_name = "issueAssetCfa", unchecked_return_type = "AssetCFA")]
+    pub fn issue_asset_cfa(
+        &self,
+        name: &str,
+        details: Option<String>,
+        #[wasm_bindgen(unchecked_param_type = "number")] precision: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "(bigint | number)[]")] amounts: JsValue,
+        media: Option<js_sys::Uint8Array>,
+    ) -> Result<JsValue, JsValue> {
+        let precision: u8 = from_js(precision, "precision")?;
+        let amounts: Vec<u64> = from_js(amounts, "amounts array")?;
+        let asset = self
+            .inner
+            .borrow()
+            .issue_asset_cfa(
+                name.to_string(),
+                details,
+                precision,
+                amounts,
+                media.map(|m| m.to_vec()),
+            )
+            .map_err(js_err)?;
+        to_js(&asset)
+    }
+
+    /// Issue a new UDA (Unique Digital Asset).
+    ///
+    /// `media` holds the bytes of the token media. `attachments` holds at most 20 more media.
+    #[wasm_bindgen(js_name = "issueAssetUda", unchecked_return_type = "AssetUDA")]
+    pub fn issue_asset_uda(
+        &self,
+        ticker: &str,
+        name: &str,
+        details: Option<String>,
+        #[wasm_bindgen(unchecked_param_type = "number")] precision: JsValue,
+        media: Option<js_sys::Uint8Array>,
+        attachments: Vec<js_sys::Uint8Array>,
+    ) -> Result<JsValue, JsValue> {
+        let precision: u8 = from_js(precision, "precision")?;
+        let asset = self
+            .inner
+            .borrow()
+            .issue_asset_uda(
+                ticker.to_string(),
+                name.to_string(),
+                details,
+                precision,
+                media.map(|m| m.to_vec()),
+                attachments.iter().map(|a| a.to_vec()).collect(),
+            )
+            .map_err(js_err)?;
+        to_js(&asset)
+    }
+
     /// Issue a new IFA (Inflatable Fungible Asset).
     ///
     /// `amounts` is a JS array of u64 values.
