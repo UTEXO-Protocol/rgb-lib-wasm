@@ -240,6 +240,80 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
     </div>
   </div>
 
+  <!-- 3a. Issue UDA -->
+  <div class="section">
+    <h2>Issue UDA (Unique Digital Asset)</h2>
+    <div class="field-row">
+      <div>
+        <label for="uda-ticker">Ticker</label>
+        <input id="uda-ticker" type="text" value="UDA" />
+      </div>
+      <div>
+        <label for="uda-name">Name</label>
+        <input id="uda-name" type="text" value="Unique" />
+      </div>
+      <div>
+        <label for="uda-precision">Precision</label>
+        <input id="uda-precision" type="number" value="0" min="0" max="18" />
+      </div>
+    </div>
+    <div>
+      <label for="uda-details">Details (optional)</label>
+      <input id="uda-details" type="text" value="" />
+    </div>
+    <div class="field-row">
+      <div>
+        <label for="uda-media">Media (optional)</label>
+        <input id="uda-media" type="file" />
+      </div>
+      <div>
+        <label for="uda-attachments">Attachments (optional, at most 20)</label>
+        <input id="uda-attachments" type="file" multiple />
+      </div>
+    </div>
+    <div class="btn-group">
+      <button id="btn-issue-uda" disabled>Issue UDA</button>
+    </div>
+    <div class="output" id="uda-output" style="display:none;">
+      <div class="output-label">UDA Result <button class="copy-btn" onclick="copyOutput('uda-result')">Copy</button></div>
+      <pre id="uda-result"></pre>
+    </div>
+  </div>
+
+  <!-- 3b. Issue CFA -->
+  <div class="section">
+    <h2>Issue CFA (Collectible Fungible Asset)</h2>
+    <div class="field-row">
+      <div>
+        <label for="cfa-name">Name</label>
+        <input id="cfa-name" type="text" value="Coll" />
+      </div>
+      <div>
+        <label for="cfa-precision">Precision</label>
+        <input id="cfa-precision" type="number" value="0" min="0" max="18" />
+      </div>
+    </div>
+    <div>
+      <label for="cfa-details">Details (optional)</label>
+      <input id="cfa-details" type="text" value="" />
+    </div>
+    <div>
+      <label for="cfa-amounts">Amounts (comma-separated)</label>
+      <input id="cfa-amounts" type="text" value="666" />
+    </div>
+    <div>
+      <label for="cfa-media">Media (optional)</label>
+      <input id="cfa-media" type="file" />
+    </div>
+    <div class="btn-group">
+      <button id="btn-issue-cfa" disabled>Issue CFA</button>
+    </div>
+    <div class="output" id="cfa-output" style="display:none;">
+      <div class="output-label">CFA Result <button class="copy-btn" onclick="copyOutput('cfa-result')">Copy</button></div>
+      <pre id="cfa-result"></pre>
+    </div>
+  </div>
+
   <!-- 4. Receive -->
   <div class="section">
     <h2>Receive</h2>
@@ -498,7 +572,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
     // =======================================================================
     const wasmBtns = ['btn-auto-setup', 'btn-generate', 'btn-create-wallet', 'btn-decode-invoice'];
     const walletBtns = [
-      'btn-go-online', 'btn-issue-nia', 'btn-issue-ifa',
+      'btn-go-online', 'btn-issue-nia', 'btn-issue-ifa', 'btn-issue-uda', 'btn-issue-cfa',
       'btn-blind-receive', 'btn-witness-receive', 'btn-delete-transfers',
       'btn-get-metadata',
     ];
@@ -743,6 +817,55 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       } catch (e) {
         showError('ifa-output', 'ifa-result', 'Issue IFA failed', e);
         log('Issue IFA failed: ' + e, 'log-err');
+      }
+    });
+
+    // =======================================================================
+    // Issue UDA and CFA
+    // =======================================================================
+    const fileBytes = async (f) => new Uint8Array(await f.arrayBuffer());
+    const optionalFile = async (id) => {
+      const f = document.getElementById(id).files[0];
+      return f ? fileBytes(f) : undefined;
+    };
+    const optionalText = (id) => document.getElementById(id).value.trim() || undefined;
+
+    document.getElementById('btn-issue-uda').addEventListener('click', async () => {
+      if (!requireWallet('uda-output', 'uda-result')) return;
+      const ticker = document.getElementById('uda-ticker').value.trim();
+      const name = document.getElementById('uda-name').value.trim();
+      const details = optionalText('uda-details');
+      const precision = parseInt(document.getElementById('uda-precision').value, 10);
+      try {
+        const media = await optionalFile('uda-media');
+        const attachments = await Promise.all(
+          Array.from(document.getElementById('uda-attachments').files).map(fileBytes)
+        );
+        log('Issuing UDA: ' + ticker + '...', 'log-warn');
+        const asset = state.wallet.issueAssetUda(ticker, name, details, precision, media, attachments);
+        showJson('uda-output', 'uda-result', asset);
+        log('UDA issued: ' + (asset.assetId || ticker), 'log-ok');
+      } catch (e) {
+        showError('uda-output', 'uda-result', 'Issue UDA failed', e);
+        log('Issue UDA failed: ' + e, 'log-err');
+      }
+    });
+
+    document.getElementById('btn-issue-cfa').addEventListener('click', async () => {
+      if (!requireWallet('cfa-output', 'cfa-result')) return;
+      const name = document.getElementById('cfa-name').value.trim();
+      const details = optionalText('cfa-details');
+      const precision = parseInt(document.getElementById('cfa-precision').value, 10);
+      const amounts = parseAmounts(document.getElementById('cfa-amounts').value);
+      try {
+        const media = await optionalFile('cfa-media');
+        log('Issuing CFA: ' + name + '...', 'log-warn');
+        const asset = state.wallet.issueAssetCfa(name, details, precision, amounts, media);
+        showJson('cfa-output', 'cfa-result', asset);
+        log('CFA issued: ' + (asset.assetId || name), 'log-ok');
+      } catch (e) {
+        showError('cfa-output', 'cfa-result', 'Issue CFA failed', e);
+        log('Issue CFA failed: ' + e, 'log-err');
       }
     });
 

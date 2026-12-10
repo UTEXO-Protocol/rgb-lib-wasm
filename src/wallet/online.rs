@@ -5635,9 +5635,8 @@ impl Wallet {
         .await
     }
 
-    /// Check the media of a contract. A proxy receive fetches it and errors on a mismatch. An
-    /// out-of-band receive uses the wallet media, then the given bytes by digest. Return `false`
-    /// if a media is missing.
+    /// Check the media of a contract. Return `false` if a media is missing. A proxy receive
+    /// adds the fetched blobs to the wallet only after all of them verify.
     #[allow(clippy::too_many_arguments)]
     async fn _contract_media_verified(
         &mut self,
@@ -5672,9 +5671,10 @@ impl Wallet {
             .ok_or_else(|| Error::Internal {
                 details: s!("invalid sender pubkey"),
             })?;
+        let mut fetched = HashMap::new();
         for attachment in attachments {
             let digest = hex::encode(attachment.digest);
-            if self.media.borrow().contains_key(&digest) {
+            if self.media.borrow().contains_key(&digest) || fetched.contains_key(&digest) {
                 continue;
             }
             let derived = derive_shared(&ed25519_from_seed(seed), sender_vk)?;
@@ -5704,8 +5704,9 @@ impl Wallet {
                     "Attached file does not match the contract: {e}"
                 )
             })?;
-            self.media.borrow_mut().insert(digest, plaintext);
+            fetched.insert(digest, plaintext);
         }
+        self.media.borrow_mut().extend(fetched);
         Ok(true)
     }
 

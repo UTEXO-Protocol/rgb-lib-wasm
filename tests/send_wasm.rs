@@ -80,7 +80,7 @@ async fn new_wallet() -> (Wallet, Online) {
 }
 
 async fn new_wallet_as(witness_version: WitnessVersion) -> (Wallet, Online) {
-    let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia], witness_version);
+    let (wd, keys) = test_wallet_data(vec![AssetSchema::Nia, AssetSchema::Cfa], witness_version);
     let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let online = wallet.go_online(go_online_options(false)).await.unwrap();
     (wallet, online)
@@ -557,7 +557,10 @@ async fn send_extra_allocations_no_dry_run_impl(donation: bool) {
     fund_and_sync(&mut wallet, &online, "1.0").await;
     create_utxos(&mut wallet, &online, false, Some(1), None).await;
     let asset_a = issue(&wallet, "TSTA", 1000);
-    let asset_b = issue(&wallet, "TSTB", 2000);
+    let asset_b = wallet
+        .issue_asset_cfa("TSTB".to_string(), None, 0, vec![2000], None)
+        .unwrap()
+        .asset_id;
     let colorable = async |w: &mut Wallet| {
         w.list_unspents(None, false, true)
             .await

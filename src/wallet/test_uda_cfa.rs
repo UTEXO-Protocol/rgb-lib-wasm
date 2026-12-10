@@ -6,8 +6,8 @@ use wasm_bindgen_test::*;
 use super::offline::LocalAssetData;
 use super::offline::test_wallet::state;
 use super::test_bfa::utils::{
-    PROXY_URL, blind_rcv, default_rcv_expiration, go_online_options, poll_until, recipient,
-    refresh, transport_endpoint,
+    PROXY_URL, blind_rcv, default_rcv_expiration, default_send_expiration, go_online_options,
+    poll_until, recipient, refresh, transport_endpoint,
 };
 use super::test_bfa::{funded_wallet, s, send, settle_both, wallet_data};
 use super::test_import::{last_operation, media_digests, offline_issuer, online_wallet};
@@ -1596,4 +1596,402 @@ async fn extra_cfa_uda_move_intact() {
     send(&mut a, &a_on, &mut b, &b_on, &uda, Assignment::NonFungible).await;
     settle_both(&mut a, &a_on, &mut b, &b_on).await;
     assert_eq!(b.get_asset_balance(uda).unwrap(), balance(1, 1, 1));
+}
+
+/// Send a UDA from `s` to a fresh receiver that already holds the primary media. Make the second
+/// proxy media call run `hook`, then refresh the receiver once.
+async fn proxy_media_case(
+    s: &mut Wallet,
+    s_on: &crate::wallet::Online,
+    uda: &str,
+    hook: &str,
+) -> (
+    Wallet,
+    crate::wallet::Online,
+    String,
+    crate::wallet::RefreshedTransfer,
+) {
+    use super::test_bfa::utils::{blind_rcv_enc, clear_rpc_hooks, rpc_hook, run_js, spy_rpc};
+    let (mut r, r_on) = funded_wallet(wallet_data(vec![AssetSchema::Uda]), 3).await;
+    r.file_details(b"pc-primary", "media").unwrap();
+    // a cleartext receive lets the wrong bytes reach the digest check
+    let rcv = blind_rcv_enc(
+        &mut r,
+        &r_on,
+        None,
+        Assignment::Any,
+        default_rcv_expiration(),
+        vec![transport_endpoint(PROXY_URL)],
+        Some(crate::Encryption::Unsupported),
+    )
+    .await
+    .unwrap();
+    let rcpt = crate::wallet::Recipient {
+        assignment: Assignment::NonFungible,
+        ..recipient(&rcv.recipient_id, 1, None, PROXY_URL)
+    };
+    super::test_bfa::send_recipients(s, s_on, uda, vec![rcpt]).await;
+    spy_rpc();
+    clear_rpc_hooks();
+    run_js("globalThis.__mediaGets = 0");
+    rpc_hook(
+        PROXY_URL,
+        "media.get",
+        &format!(
+            "globalThis.__mediaGets += 1; if (globalThis.__mediaGets === 2) {{ {hook} }} return res;"
+        ),
+    );
+    let mut res = r.refresh(r_on.clone(), None, vec![], false).await.unwrap();
+    clear_rpc_hooks();
+    let refreshed = res.remove(&rcv.batch_transfer_idx).unwrap();
+    (r, r_on, rcv.recipient_id, refreshed)
+}
+
+// rgb-lib uda_with_media: terms media and token media reach each hop
+#[wasm_bindgen_test]
+async fn uda_with_terms_media() {
+    use crate::database::memory_db::{ActiveValue, DbAssetActMod};
+    let _reset = super::test_send::ResetMocks;
+    let (mut a, a_on) = funded_wallet(uda_cfa_data(), 3).await;
+    let (mut b, b_on) = funded_wallet(uda_cfa_data(), 3).await;
+    let (mut c, c_on) = funded_wallet(uda_cfa_data(), 3).await;
+    let (terms, _) = a.file_details(PNG, "media").unwrap();
+    super::offline::MOCK_ISSUE_MEDIA.set(Some(terms));
+    let uda = a
+        .issue_asset_uda(s(TICKER), s(NAME), None, 0, Some(TEXT.to_vec()), vec![])
+        .unwrap()
+        .asset_id;
+    let media_idx = a
+        .get_or_insert_media(digest(PNG), "image/png".to_string())
+        .unwrap();
+    let mut asset: DbAssetActMod = a.database.check_asset_exists(uda.clone()).unwrap().into();
+    asset.media_idx = ActiveValue::Set(Some(media_idx));
+    a.database.update_asset(&mut asset).unwrap();
+
+    hop_with_medias(&mut a, &a_on, &mut b, &b_on, &uda).await;
+    hop_with_medias(&mut b, &b_on, &mut c, &c_on, &uda).await;
+}
+
+async fn hop_with_medias(
+    sw: &mut Wallet,
+    so: &crate::wallet::Online,
+    rw: &mut Wallet,
+    ro: &crate::wallet::Online,
+    uda: &str,
+) {
+    let txid = send(sw, so, rw, ro, uda, Assignment::NonFungible).await;
+    rw.refresh(ro.clone(), None, vec![], false).await.unwrap();
+    let assets = rw.list_assets(vec![AssetSchema::Uda]).unwrap().uda.unwrap();
+    assert_eq!(assets.len(), 1);
+    let terms = assets[0].media.as_ref().unwrap();
+    assert_eq!(terms.mime, "image/png");
+    assert_eq!(rw.media.borrow().get(&terms.digest).unwrap(), PNG);
+    let token = assets[0].token.as_ref().unwrap().media.as_ref().unwrap();
+    assert_eq!(token.mime, "text/plain");
+    assert_eq!(rw.media.borrow().get(&token.digest).unwrap(), TEXT);
+    settle_both(sw, so, rw, ro).await;
+    assert_eq!(transfer_by(sw, &txid).status, TransferStatus::Settled);
+    assert_eq!(transfer_by(rw, &txid).status, TransferStatus::Settled);
+}
+
+// rgb-lib save_media_files: a failed proxy receive keeps no media it fetched
+#[wasm_bindgen_test]
+async fn proxy_media_cleanup() {
+    use super::test_bfa::utils::transfer_of;
+    let (mut s, s_on) = funded_wallet(wallet_data(vec![AssetSchema::Uda]), 5).await;
+    let issue = |s: &Wallet| {
+        s.issue_asset_uda(
+            "UDA".into(),
+            "Unique".into(),
+            None,
+            0,
+            Some(b"pc-primary".to_vec()),
+            vec![b"pc-att-1".to_vec(), b"pc-att-2".to_vec()],
+        )
+        .unwrap()
+        .asset_id
+    };
+    let (u1, u2) = (issue(&s), issue(&s));
+    let (p, a1, a2) = (
+        digest(b"pc-primary"),
+        digest(b"pc-att-1"),
+        digest(b"pc-att-2"),
+    );
+    let check_clean = |r: &Wallet| {
+        let media = r.media.borrow();
+        assert!(media.contains_key(&p));
+        assert!(!media.contains_key(&a1));
+        assert!(!media.contains_key(&a2));
+        drop(media);
+        assert!(
+            r.list_assets(vec![AssetSchema::Uda])
+                .unwrap()
+                .uda
+                .unwrap()
+                .is_empty()
+        );
+    };
+
+    // the second media is missing
+    let (r, _, rid, refreshed) = proxy_media_case(&mut s, &s_on, &u1, "res.result = null;").await;
+    check_clean(&r);
+    assert!(!stored_media(&r, &a1).await);
+    assert_eq!(refreshed.updated_status, Some(TransferStatus::Failed));
+    assert!(refreshed.failure.is_none());
+    assert_eq!(transfer_of(&r, &rid).status, TransferStatus::Failed);
+
+    // the second media is wrong
+    let (mut r, r_on, rid, refreshed) =
+        proxy_media_case(&mut s, &s_on, &u2, "res.result = btoa('wrong');").await;
+    check_clean(&r);
+    assert!(!stored_media(&r, &a1).await);
+    assert_eq!(refreshed.failure, Some(Error::HashMismatch));
+    assert!(refreshed.updated_status.is_none());
+    assert_eq!(
+        transfer_of(&r, &rid).status,
+        TransferStatus::WaitingCounterparty
+    );
+    // a retry with the right media settles
+    refresh(&mut r, &r_on).await;
+    assert_eq!(
+        transfer_of(&r, &rid).status,
+        TransferStatus::WaitingConfirmations
+    );
+    settle_both(&mut s, &s_on, &mut r, &r_on).await;
+    assert_eq!(transfer_of(&r, &rid).status, TransferStatus::Settled);
+    let uda = r.list_assets(vec![AssetSchema::Uda]).unwrap().uda.unwrap();
+    let token = uda[0].token.as_ref().unwrap();
+    assert_eq!(token.media.as_ref().unwrap().digest, p);
+    assert_eq!(token.attachments.len(), 2);
+    assert_eq!(token.attachments[&0].digest, a1);
+    assert_eq!(token.attachments[&1].digest, a2);
+    let media = r.media.borrow();
+    assert_eq!(media[&p], b"pc-primary");
+    assert_eq!(media[&a1], b"pc-att-1");
+    assert_eq!(media[&a2], b"pc-att-2");
+}
+
+// rgb-lib proxy_max_media: `max_media` counts the distinct digests of the token
+#[wasm_bindgen_test]
+async fn proxy_max_media_counts_digests() {
+    use super::test_bfa::utils::{clear_rpc_hooks, rpc_count, rpc_hook, spy_rpc, transfer_of};
+    let (mut s, s_on) = funded_wallet(wallet_data(vec![AssetSchema::Uda]), 3).await;
+    let (mut r, r_on) = funded_wallet(wallet_data(vec![AssetSchema::Uda]), 3).await;
+    // three references to two digests
+    let uda = s
+        .issue_asset_uda(
+            "UDA".into(),
+            "Unique".into(),
+            None,
+            0,
+            Some(b"mm-p".to_vec()),
+            vec![b"mm-a".to_vec(), b"mm-p".to_vec()],
+        )
+        .unwrap()
+        .asset_id;
+    let (p, a) = (digest(b"mm-p"), digest(b"mm-a"));
+    let rid = invoice(&mut r, &r_on, Assignment::Any, &[PROXY_URL]).await;
+    let rcpt = crate::wallet::Recipient {
+        assignment: Assignment::NonFungible,
+        ..recipient(&rid, 1, None, PROXY_URL)
+    };
+    let map = HashMap::from([(uda, vec![rcpt])]);
+    spy_rpc();
+    // send the same UDA with each limit of the proxy
+    let mut send = async |max_media: u8| {
+        clear_rpc_hooks();
+        let js = format!("res.result.max_media = '{max_media}'; return res;");
+        rpc_hook(PROXY_URL, "server.info", &js);
+        let (on, map, exp) = (s_on.clone(), map.clone(), default_send_expiration());
+        let proxy = Some(transport_endpoint(PROXY_URL));
+        let res = s.send(on, map, false, 1, 1, exp, proxy).await;
+        let posts = rpc_count("media.post");
+        clear_rpc_hooks();
+        (res, posts)
+    };
+    let (res, posts) = send(1).await;
+    assert_eq!(res.unwrap_err(), Error::ProxyTooManyMedia);
+    assert_eq!(posts, 0);
+    // a refused send leaves the UDA spendable
+    let (res, posts) = send(2).await;
+    res.unwrap();
+    assert_eq!(posts, 2);
+    settle_both(&mut s, &s_on, &mut r, &r_on).await;
+    assert_eq!(rpc_count("media.get"), 2);
+    assert_eq!(transfer_of(&r, &rid).status, TransferStatus::Settled);
+    let assets = r.list_assets(vec![AssetSchema::Uda]).unwrap().uda.unwrap();
+    let token = assets[0].token.as_ref().unwrap();
+    assert_eq!(token.media.as_ref().unwrap().digest, p);
+    assert_eq!(token.attachments.len(), 2);
+    assert_eq!(token.attachments[&0].digest, a);
+    assert_eq!(token.attachments[&1].digest, p);
+    let media = r.media.borrow();
+    assert_eq!(media.len(), 2);
+    assert_eq!(media[&p], b"mm-p");
+    assert_eq!(media[&a], b"mm-a");
+}
+
+// rgb-lib out-of-band media tests: the given bytes match by content, in any order
+#[wasm_bindgen_test]
+async fn out_of_band_uda_cfa_media() {
+    let (mut s, s_on) = funded_wallet(uda_cfa_data(), 4).await;
+    let (mut r, r_on) = funded_wallet(uda_cfa_data(), 3).await;
+    let issue_uda = |s: &Wallet| {
+        s.issue_asset_uda(
+            "UDA".into(),
+            "Unique".into(),
+            None,
+            0,
+            Some(b"ob-p".to_vec()),
+            vec![b"ob-a1".to_vec(), b"ob-a2".to_vec()],
+        )
+        .unwrap()
+        .asset_id
+    };
+    let (v1, v2) = (issue_uda(&s), issue_uda(&s));
+    let c = s
+        .issue_asset_cfa("C".into(), None, 0, vec![1000], Some(b"ob-c".to_vec()))
+        .unwrap()
+        .asset_id;
+    let mut sends = vec![];
+    for (asset_id, assignment) in [
+        (&v1, Assignment::NonFungible),
+        (&v2, Assignment::NonFungible),
+        (&c, Assignment::Fungible(10)),
+    ] {
+        let rcv = super::test_bfa::utils::blind_rcv(
+            &mut r,
+            &r_on,
+            None,
+            Assignment::Any,
+            default_rcv_expiration(),
+            vec![],
+        )
+        .await
+        .unwrap();
+        let rcpt = crate::wallet::Recipient {
+            assignment,
+            transport_endpoints: vec![],
+            ..recipient(&rcv.recipient_id, 1, None, PROXY_URL)
+        };
+        let txid = super::test_bfa::send_recipients(&mut s, &s_on, asset_id, vec![rcpt]).await;
+        let bytes = s.get_send_consignment(asset_id, &txid).unwrap();
+        sends.push((rcv.batch_transfer_idx, bytes));
+    }
+    let provide = async |r: &mut Wallet, i: usize, media: Vec<&[u8]>| {
+        let (idx, bytes) = &sends[i];
+        let media = media.into_iter().map(<[u8]>::to_vec).collect();
+        let res = r
+            .provide_out_of_band_consignment(r_on.clone(), bytes, media)
+            .await
+            .unwrap();
+        res[idx].updated_status
+    };
+
+    // a missing attachment fails the receive and keeps no media
+    let status = provide(&mut r, 0, vec![b"ob-p", b"ob-a1"]).await;
+    assert_eq!(status, Some(TransferStatus::Failed));
+    assert!(r.media.borrow().is_empty());
+    assert!(
+        r.list_assets(vec![AssetSchema::Uda])
+            .unwrap()
+            .uda
+            .unwrap()
+            .is_empty()
+    );
+    let status = provide(&mut r, 1, vec![b"ob-a2", b"junk", b"ob-a1", b"ob-p"]).await;
+    assert_eq!(status, Some(TransferStatus::WaitingBroadcast));
+    let status = provide(&mut r, 2, vec![b"junk", b"ob-c"]).await;
+    assert_eq!(status, Some(TransferStatus::WaitingBroadcast));
+    let udas = r.list_assets(vec![AssetSchema::Uda]).unwrap().uda.unwrap();
+    assert_eq!(udas.len(), 1);
+    assert_eq!(udas[0].asset_id, v2);
+    let media = r.media.borrow();
+    assert_eq!(media.len(), 4);
+    for bytes in [&b"ob-p"[..], b"ob-a1", b"ob-a2", b"ob-c"] {
+        assert_eq!(media[&digest(bytes)], bytes);
+    }
+    drop(media);
+    let exported = r.export_contract(c).unwrap();
+    assert_eq!(exported.media, vec![b"ob-c".to_vec()]);
+}
+
+// rgb-lib consistency_check_fail_media, on durable copies of a CFA wallet
+#[wasm_bindgen_test]
+async fn go_online_detects_missing_cfa_media() {
+    use super::idb_store::{load_snapshot, save_snapshot};
+    let (w, _) = funded_wallet(uda_cfa_data(), 2).await;
+    w.issue_asset_cfa("C".into(), None, 0, vec![1000], Some(b"go-c".to_vec()))
+        .unwrap();
+    w.flush().await.unwrap();
+    let fp = w.get_keys().master_fingerprint;
+    let mut snap = load_snapshot(&w.idb_key()).await.unwrap().unwrap();
+    let now = js_sys::Date::now() as u64;
+    let open = async |n: u8, snap: &super::idb_store::WalletSnapshot| {
+        let dir = format!("/tmp/go-media-{n}-{now}");
+        let key = super::offline::idb_key_for(&std::path::PathBuf::from(&dir).join(&fp));
+        save_snapshot(&key, snap, None).await.unwrap();
+        let mut copy = Wallet::load(&dir, &fp, None).await.unwrap();
+        (copy.go_online(go_online_options(false)).await, key)
+    };
+    let (res, _) = open(1, &snap).await;
+    assert!(res.is_ok(), "{res:?}");
+    let err = Error::Inconsistency {
+        details: s("DB media do not match with the ones stored in media directory"),
+    };
+    snap.media.remove(&digest(b"go-c"));
+    let (res, key) = open(2, &snap).await;
+    assert_eq!(res.unwrap_err(), err);
+    let snap = load_snapshot(&key).await.unwrap().unwrap();
+    let (res, _) = open(3, &snap).await;
+    assert_eq!(res.unwrap_err(), err);
+}
+
+// rgb-lib send_success with several recipients: the batch completes on the last ACK
+#[wasm_bindgen_test]
+async fn cfa_batch_completes_on_last_ack() {
+    let (mut s, s_on) = funded_wallet(wallet_data(vec![AssetSchema::Cfa]), 3).await;
+    let (mut r1, r1_on) = funded_wallet(wallet_data(vec![AssetSchema::Cfa]), 1).await;
+    let (mut r2, r2_on) = funded_wallet(wallet_data(vec![AssetSchema::Cfa]), 1).await;
+    let c = s
+        .issue_asset_cfa("C".into(), None, 0, vec![1000], Some(b"bt-c".to_vec()))
+        .unwrap()
+        .asset_id;
+    let mut rcpts = vec![];
+    for (r, r_on) in [(&mut r1, &r1_on), (&mut r2, &r2_on)] {
+        let rcv = blind_rcv(
+            r,
+            r_on,
+            None,
+            Assignment::Any,
+            default_rcv_expiration(),
+            vec![transport_endpoint(PROXY_URL)],
+        )
+        .await
+        .unwrap();
+        rcpts.push(crate::wallet::Recipient {
+            assignment: Assignment::Fungible(10),
+            ..recipient(&rcv.recipient_id, 10, None, PROXY_URL)
+        });
+    }
+    let txid = super::test_bfa::send_recipients(&mut s, &s_on, &c, rcpts).await;
+    refresh(&mut r1, &r1_on).await;
+    refresh(&mut s, &s_on).await;
+    assert_eq!(
+        transfer_by(&s, &txid).status,
+        TransferStatus::WaitingCounterparty
+    );
+    refresh(&mut r2, &r2_on).await;
+    refresh(&mut s, &s_on).await;
+    assert_eq!(
+        transfer_by(&s, &txid).status,
+        TransferStatus::WaitingConfirmations
+    );
+    settle_both(&mut s, &s_on, &mut r1, &r1_on).await;
+    settle_both(&mut s, &s_on, &mut r2, &r2_on).await;
+    assert_eq!(s.get_asset_balance(c.clone()).unwrap().settled, 980);
+    for r in [&r1, &r2] {
+        assert_eq!(r.get_asset_balance(c.clone()).unwrap().settled, 10);
+        assert_eq!(r.media.borrow()[&digest(b"bt-c")], b"bt-c");
+    }
 }
