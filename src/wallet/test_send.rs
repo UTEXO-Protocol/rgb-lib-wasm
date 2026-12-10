@@ -2,6 +2,7 @@ use wasm_bindgen_test::*;
 
 use super::offline::{
     MOCK_ISSUE_MEDIA, MOCK_MAX_TRANSPORT_ENDPOINTS, MOCK_MAX_UTXO_ASSET_ALLOCATIONS,
+    MOCK_TOKEN_DATA,
 };
 use super::online::{
     MOCK_ACCEPT_MULTIPLE_ALLOCATIONS, MOCK_ACK_PENDING, MOCK_BROADCAST_FAIL,
@@ -68,6 +69,7 @@ impl Drop for ResetMocks {
         MOCK_BROADCAST_FAIL.set(false);
         MOCK_ISSUE_MEDIA.set(None);
         MOCK_MAX_TRANSPORT_ENDPOINTS.set(None);
+        MOCK_TOKEN_DATA.set(None);
     }
 }
 
@@ -366,6 +368,118 @@ async fn color_psbt_strips_rgb_data() {
     assert_eq!(state(&b)["stock"], state(&a)["stock"]);
     assert_ne!(state(&a)["stock"], before);
     assert_eq!(witness_ord(&b, &id), Some(WitnessOrd::Tentative));
+}
+
+// as in rgb-lib, a non-Taproot output puts the OP_RETURN last
+#[wasm_bindgen_test]
+async fn color_psbt_uda_cfa() {
+    use crate::{BuilderSeal, TokenData, TokenIndex, TxPtr};
+    use amplify::Wrapper;
+    use bdk_wallet::bitcoin::WPubkeyHash;
+    let _reset = ResetMocks;
+    MOCK_TOKEN_DATA.set(Some(TokenData {
+        index: TokenIndex::from_inner(7),
+        ..Default::default()
+    }));
+    let (mut a, _a_on) = funded_wallet(
+        wallet_data(vec![AssetSchema::Nia, AssetSchema::Uda, AssetSchema::Cfa]),
+        1,
+    )
+    .await;
+    let uda = a
+        .issue_asset_uda(s("UDA"), s("Uda"), None, 0, None, vec![])
+        .unwrap()
+        .asset_id;
+    let cfa = a
+        .issue_asset_cfa(s("Cfa"), None, 0, vec![AMOUNT], None)
+        .unwrap()
+        .asset_id;
+    let colored: Vec<_> = a
+        .list_unspents(None, false, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|u| !u.rgb_allocations.is_empty())
+        .collect();
+    assert_eq!(colored.len(), 1);
+    assert_eq!(colored[0].rgb_allocations.len(), 2);
+    let outpoint: OutPoint = colored[0].utxo.outpoint.clone().into();
+    let uda_cid = ContractId::from_str(&uda).unwrap();
+    let cfa_cid = ContractId::from_str(&cfa).unwrap();
+
+    let script = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([1; 20]));
+    let mut builder = a.bdk_wallet.build_tx();
+    builder
+        .add_utxo(outpoint)
+        .unwrap()
+        .manually_selected_only()
+        .drain_to(script)
+        .fee_rate(FeeRate::from_sat_per_vb_u32(1));
+    let psbt = builder.finish().unwrap();
+    assert_eq!(psbt.unsigned_tx.input.len(), 1);
+    assert_eq!(psbt.unsigned_tx.output.len(), 1);
+    let info = |uda_amount: u64| ColoringInfo {
+        asset_info_map: HashMap::from([
+            (
+                uda_cid,
+                AssetColoringInfo {
+                    output_map: HashMap::from([(0, uda_amount)]),
+                    static_blinding: None,
+                },
+            ),
+            (
+                cfa_cid,
+                AssetColoringInfo {
+                    output_map: HashMap::from([(0, AMOUNT)]),
+                    static_blinding: None,
+                },
+            ),
+        ]),
+        static_blinding: None,
+        nonce: Some(42),
+    };
+    let db = state(&a)["db"].clone();
+    let result = a.color_psbt(&mut psbt.clone(), info(2));
+    assert!(
+        matches!(&result, Err(Error::InvalidColoringInfo { details })
+            if details == "total amount in output_map (2) greater than available (1)"),
+        "{result:?}"
+    );
+    let mut colored_psbt = psbt.clone();
+    let (fascia, beneficiaries) = a.color_psbt(&mut colored_psbt, info(1)).unwrap();
+    assert_no_rgb_data(&colored_psbt);
+    let outputs = &colored_psbt.unsigned_tx.output;
+    assert_eq!(outputs.len(), 2);
+    assert!(outputs.last().unwrap().script_pubkey.is_op_return());
+    assert_eq!(fascia.bundles().len(), 2);
+
+    let bundle = &fascia.bundles()[&uda_cid];
+    assert_eq!(bundle.input_map.keys().len(), 1);
+    assert_eq!(bundle.known_transitions.len(), 1);
+    let assignments = &bundle.known_transitions[0].transition.assignments;
+    assert_eq!(assignments.len(), 1);
+    let structured = assignments.values().next().unwrap().as_structured();
+    assert_eq!(structured.len(), 1);
+    let allocation = rgbstd::Allocation::from(structured[0].as_revealed().unwrap().1.clone());
+    assert_eq!(u32::from(allocation.token_index()), 7);
+    assert_eq!(allocation.fraction().to_inner(), 1);
+    let seal = structured[0].revealed_seal().unwrap();
+    assert_eq!((seal.txid, seal.vout.into_u32()), (TxPtr::WitnessTx, 0));
+    let BuilderSeal::Revealed(seal) = beneficiaries[&uda_cid][0] else {
+        panic!("revealed seal expected");
+    };
+    assert_eq!((seal.txid, seal.vout.into_u32()), (TxPtr::WitnessTx, 0));
+
+    let bundle = &fascia.bundles()[&cfa_cid];
+    let assignments = &bundle.known_transitions[0].transition.assignments;
+    let fungible = assignments.values().next().unwrap().as_fungible();
+    assert_eq!(fungible.len(), 1);
+    assert_eq!(
+        fungible[0].as_revealed().map(|(_, a)| a.as_u64()),
+        Some(AMOUNT)
+    );
+    assert_eq!(fungible[0].revealed_seal().unwrap().vout.into_u32(), 0);
+    assert_eq!(state(&a)["db"], db);
 }
 
 // a call dropped in its save keeps the consumed fascia, and the next save stores it
