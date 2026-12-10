@@ -19451,6 +19451,31 @@ pub(crate) mod send_end_tests {
         confirm(&w, batch, &input_txos);
         let asset_3 = issue_ifa(&w, 3000, vec![]).unwrap().asset_id;
         assert_eq!(txos_of(&w, &asset_3), HashSet::from([vout2]));
+
+        // CFA and UDA, with a NIA input pending
+        let tw = make_test_wallet();
+        let mut wd = tw.get_wallet_data();
+        wd.supported_schemas = vec![AssetSchema::Nia, AssetSchema::Cfa, AssetSchema::Uda];
+        let w = Wallet::build(wd, tw.get_keys()).unwrap();
+        let issue_cfa = |w: &Wallet| w.issue_asset_cfa(s!("Cfa"), None, 0, vec![1000], None);
+        let issue_uda = |w: &Wallet| w.issue_asset_uda(s!("UDA"), s!("Uda"), None, 0, None, vec![]);
+        let vout0 = seed_txo(&w, &txid, 0);
+        issue_nia(&w, 1000).unwrap();
+        let batch = pending_send_on(&w, &[(vout0, Assignment::Fungible(1000))]);
+        assert!(matches!(
+            issue_cfa(&w),
+            Err(Error::InsufficientAllocationSlots)
+        ));
+        assert!(matches!(
+            issue_uda(&w),
+            Err(Error::InsufficientAllocationSlots)
+        ));
+        let vout1 = seed_txo(&w, &txid, 1);
+        let cfa = issue_cfa(&w).unwrap().asset_id;
+        assert_eq!(txos_of(&w, &cfa), HashSet::from([vout1]));
+        confirm(&w, batch, &[vout0]);
+        let uda = issue_uda(&w).unwrap().asset_id;
+        assert_eq!(txos_of(&w, &uda), HashSet::from([vout1]));
     }
 
     // An outgoing batch of two proxy recipients: `transfer` and `second`.
@@ -22259,11 +22284,16 @@ mod bfa_tests {
         use crate::database::memory_db::{ActiveValue, DbAssetActMod};
 
         let mut wallet = crate::wallet::offline::test_wallet::make_test_wallet();
-        wallet.wallet_data.supported_schemas = vec![AssetSchema::Nia, AssetSchema::Ifa];
+        wallet.wallet_data.supported_schemas =
+            vec![AssetSchema::Nia, AssetSchema::Ifa, AssetSchema::Cfa];
         let url = "http://127.0.0.1:1";
         wallet.online_data = Some(OnlineData::for_test(url));
         let online = Online { id: 1 };
-        for (id, schema) in [("rgb:ifa", AssetSchema::Ifa), ("rgb:nia", AssetSchema::Nia)] {
+        for (id, schema) in [
+            ("rgb:ifa", AssetSchema::Ifa),
+            ("rgb:nia", AssetSchema::Nia),
+            ("rgb:cfa", AssetSchema::Cfa),
+        ] {
             wallet
                 .database
                 .set_asset(DbAssetActMod {
@@ -22273,7 +22303,7 @@ mod bfa_tests {
                 })
                 .unwrap();
         }
-        let cases: [(&str, u64, Option<String>, fn(&Error) -> bool); 4] = [
+        let cases: [(&str, u64, Option<String>, fn(&Error) -> bool); 5] = [
             ("rgb:ifa", 0, None, |e| *e == Error::NoBurnAmount),
             ("rgb:ifa", 10, Some(s!("zz")), |e| {
                 matches!(e, Error::InvalidBurnReason { .. })
@@ -22284,6 +22314,11 @@ mod bfa_tests {
             ("rgb:nia", 10, None, |e| {
                 *e == Error::UnsupportedBurn {
                     asset_schema: AssetSchema::Nia,
+                }
+            }),
+            ("rgb:cfa", 10, None, |e| {
+                *e == Error::UnsupportedBurn {
+                    asset_schema: AssetSchema::Cfa,
                 }
             }),
         ];
@@ -22323,10 +22358,12 @@ mod bfa_tests {
         }
 
         let mut wallet = crate::wallet::offline::test_wallet::make_test_wallet();
-        wallet.wallet_data.supported_schemas = vec![AssetSchema::Nia, AssetSchema::Ifa];
+        wallet.wallet_data.supported_schemas =
+            vec![AssetSchema::Nia, AssetSchema::Ifa, AssetSchema::Cfa];
         for (id, schema, supply) in [
             ("rgb:ifa", AssetSchema::Ifa, Some(s!("1000"))),
             ("rgb:nia", AssetSchema::Nia, None),
+            ("rgb:cfa", AssetSchema::Cfa, None),
         ] {
             wallet
                 .database
@@ -22379,7 +22416,7 @@ mod bfa_tests {
                 .unwrap_err(),
             Error::InvalidRecipientMap
         );
-        let cases: [(&str, Vec<u64>, fn(&Error) -> bool); 3] = [
+        let cases: [(&str, Vec<u64>, fn(&Error) -> bool); 4] = [
             ("rgb:ifa", vec![], |e| *e == Error::NoInflationAmounts),
             ("rgb:unknown", vec![1], |e| {
                 matches!(e, Error::AssetNotFound { .. })
@@ -22387,6 +22424,11 @@ mod bfa_tests {
             ("rgb:nia", vec![1], |e| {
                 *e == Error::UnsupportedInflation {
                     asset_schema: AssetSchema::Nia,
+                }
+            }),
+            ("rgb:cfa", vec![1], |e| {
+                *e == Error::UnsupportedInflation {
+                    asset_schema: AssetSchema::Cfa,
                 }
             }),
         ];
@@ -22402,13 +22444,21 @@ mod bfa_tests {
     fn mint_begin_refuses_invalid_input() {
         use crate::api::evm::tests::block_on;
 
-        let (mut wallet, online) =
-            order_wallet(&[("rgb:bfa", AssetSchema::Bfa), ("rgb:nia", AssetSchema::Nia)]);
+        let (mut wallet, online) = order_wallet(&[
+            ("rgb:bfa", AssetSchema::Bfa),
+            ("rgb:nia", AssetSchema::Nia),
+            ("rgb:cfa", AssetSchema::Cfa),
+        ]);
         let endpoint = "rpc://127.0.0.1:3000/json-rpc";
-        let cases: [(&str, Assignment, &str, u64, fn(&Error) -> bool); 4] = [
+        let cases: [(&str, Assignment, &str, u64, fn(&Error) -> bool); 5] = [
             ("rgb:nia", Assignment::Fungible(10), endpoint, 1, |e| {
                 *e == Error::UnsupportedMint {
                     asset_schema: AssetSchema::Nia,
+                }
+            }),
+            ("rgb:cfa", Assignment::Fungible(10), endpoint, 1, |e| {
+                *e == Error::UnsupportedMint {
+                    asset_schema: AssetSchema::Cfa,
                 }
             }),
             ("rgb:bfa", Assignment::Fungible(0), endpoint, 0, |e| {
@@ -22463,8 +22513,12 @@ mod bfa_tests {
         use crate::database::memory_db::{ActiveValue, DbAssetActMod};
 
         let mut wallet = crate::wallet::offline::test_wallet::make_test_wallet();
-        wallet.wallet_data.supported_schemas =
-            vec![AssetSchema::Nia, AssetSchema::Ifa, AssetSchema::Bfa];
+        wallet.wallet_data.supported_schemas = vec![
+            AssetSchema::Nia,
+            AssetSchema::Ifa,
+            AssetSchema::Bfa,
+            AssetSchema::Cfa,
+        ];
         let url = "http://127.0.0.1:1";
         wallet.online_data = Some(OnlineData::for_test(url));
         for (id, schema) in assets {
@@ -23118,6 +23172,36 @@ mod recipient_checks_tests {
             parse(&wallet, &r, now_ts),
             Err(Error::InvalidExpiration)
         ));
+    }
+
+    #[test]
+    fn uda_recipient_refuses_other_assignments() {
+        let now_ts = now().unix_timestamp();
+        let mut wallet = make_test_wallet();
+        let mut r = valid_recipient(&mut wallet, s!("rpc://127.0.0.1:1/json-rpc"), now_ts);
+        for assignment in [
+            Assignment::Fungible(0),
+            Assignment::Fungible(1),
+            Assignment::InflationRight(1),
+            Assignment::LinkRight,
+            Assignment::MintRight,
+        ] {
+            r.assignment = assignment;
+            let result = wallet._parse_recipient(
+                &r,
+                AssetSchema::Uda,
+                wallet.bitcoin_network().into(),
+                &crate::encryption::gen_ed25519(),
+                now_ts,
+                &mut vec![],
+                &mut 1,
+                false,
+            );
+            assert!(
+                matches!(result, Err(Error::InvalidAssignment)),
+                "{result:?}"
+            );
+        }
     }
 
     #[test]

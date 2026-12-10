@@ -1315,6 +1315,88 @@ async fn funded_wallet(supported_schemas: Vec<AssetSchema>) -> (WasmWallet, JsVa
     (wallet, online)
 }
 
+const PNG: &[u8] = include_bytes!("../../../tests/fixtures/media/qrcode.png");
+const TXT: &[u8] = include_bytes!("../../../tests/fixtures/uda_cfa/att.txt");
+
+fn bytes(b: &[u8]) -> js_sys::Uint8Array {
+    js_sys::Uint8Array::from(b)
+}
+
+#[wasm_bindgen_test]
+async fn uda_cfa_issue_and_list() {
+    let (wallet, _online) =
+        funded_wallet(vec![AssetSchema::Nia, AssetSchema::Uda, AssetSchema::Cfa]).await;
+    let uda = wallet
+        .issue_asset_uda(
+            "UDA",
+            "Unique",
+            None,
+            JsValue::from(0),
+            Some(bytes(PNG)),
+            vec![bytes(TXT)],
+        )
+        .unwrap();
+    let cfa = wallet
+        .issue_asset_cfa(
+            "Coll",
+            None,
+            JsValue::from(0),
+            js("[666]"),
+            Some(bytes(PNG)),
+        )
+        .unwrap();
+    let token = prop(&uda, "token");
+    let png_digest = prop(&prop(&cfa, "media"), "digest");
+    assert_eq!(prop(&prop(&token, "media"), "digest"), png_digest);
+    let att = prop(&prop(&token, "attachments"), "0");
+    assert_eq!(
+        prop(&att, "mime").as_string().as_deref(),
+        Some("text/plain")
+    );
+    assert_ne!(prop(&att, "digest"), png_digest);
+    assert!(prop(&cfa, "issuedSupply").loose_eq(&n(666)));
+
+    for (schema, key, asset) in [("Uda", "uda", &uda), ("Cfa", "cfa", &cfa)] {
+        let assets = wallet.list_assets(js(&format!(r#"["{schema}"]"#))).unwrap();
+        let listed: js_sys::Array = prop(&assets, key).dyn_into().unwrap();
+        assert_eq!(listed.length(), 1);
+        assert_eq!(prop(&listed.get(0), "assetId"), prop(asset, "assetId"));
+        for other in ["nia", "uda", "cfa", "ifa", "bfa"] {
+            if other != key {
+                assert!(prop(&assets, other).is_null(), "{schema}: {other}");
+            }
+        }
+    }
+}
+
+#[wasm_bindgen_test]
+async fn uda_cfa_issue_errors_js() {
+    let wallet =
+        wallet_with_schemas(vec![AssetSchema::Nia, AssetSchema::Uda, AssetSchema::Cfa]).await;
+    let e = wallet
+        .issue_asset_cfa(
+            "Coll",
+            None,
+            JsValue::from(0),
+            js("[666]"),
+            Some(bytes(&[])),
+        )
+        .unwrap_err();
+    assert_eq!(code(&e), "EmptyFile");
+    assert_eq!(prop(&e, "filePath").as_string().as_deref(), Some("media"));
+    let e = wallet
+        .issue_asset_uda(
+            "UDA",
+            "Unique",
+            None,
+            JsValue::from(0),
+            None,
+            vec![bytes(TXT); 21],
+        )
+        .unwrap_err();
+    assert_eq!(code(&e), "InvalidAttachments");
+}
+
 #[wasm_bindgen_test]
 async fn issue_bfa_reports_supply_and_locations() {
     let (wallet, _online) = funded_wallet(vec![AssetSchema::Nia, AssetSchema::Bfa]).await;
@@ -3243,6 +3325,12 @@ async fn integer_arguments_out_of_range_are_refused() {
     // 4294967297 is 2**32 + 1
     let rows = [
         ("issueAssetNia", r#"["T","N",256,[1]]"#, "precision"),
+        ("issueAssetCfa", r#"["N",null,256,[1],null]"#, "precision"),
+        (
+            "issueAssetUda",
+            r#"["T","N",null,256,null,[]]"#,
+            "precision",
+        ),
         (
             "issueAssetIfa",
             r#"["T","N",256,[1],[],null,false,null,false]"#,

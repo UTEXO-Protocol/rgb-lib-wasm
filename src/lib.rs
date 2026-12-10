@@ -7,7 +7,7 @@
 //! The main component of the library is the [`Wallet`](wallet::Wallet).
 //!
 //! It allows to create and operate an RGB wallet that can issue, send and receive NIA, IFA and
-//! BFA assets. It also accepts the UDA and CFA schemas, but it cannot yet operate on their assets.
+//! BFA assets. It can also issue UDA and CFA assets, but it cannot yet send or receive them.
 //! The library also manages UTXOs and asset allocations.
 //!
 //! ## Backend
@@ -179,9 +179,10 @@ use rgbinvoice::{
 #[cfg(test)]
 use rgbstd::Assign;
 use rgbstd::{
-    Amount, Assignments, ExposedSeal, ExposedState as _, GlobalStateType, Identity,
-    KnownTransition, Layer1, Operation, Opout as RgbOpout, OutputSeal, Precision, RevealedState,
-    Schema, SecretSeal, Transition, TransitionBundle, TransitionType, TypedAssigns,
+    Allocation, Amount, Assignments, ExposedSeal, ExposedState as _, GlobalStateType, Identity,
+    KnownTransition, Layer1, Operation, Opout as RgbOpout, OutputSeal, OwnedFraction, Precision,
+    RevealedState, Schema, SecretSeal, TokenIndex, Transition, TransitionBundle, TransitionType,
+    TypedAssigns,
     containers::{
         Consignment, Contract, UniversalFile, ValidConsignment, ValidContract, ValidTransfer,
     },
@@ -200,8 +201,9 @@ use rgbstd::{
         dbc::Proof as _,
     },
     stl::{
-        AssetSpec, Attachment, BlockNumber, BurnReason, ContractTerms, Details, MediaType, Name,
-        RejectListLocation, RejectListUrl, RicardianContract, Ticker, UnicodeTicker,
+        AssetSpec, Attachment, BlockNumber, BurnReason, ContractTerms, Details,
+        EmbeddedMedia as RgbEmbeddedMedia, MediaType, Name, ProofOfReserves as RgbProofOfReserves,
+        RejectListLocation, RejectListUrl, RicardianContract, Ticker, TokenData, UnicodeTicker,
     },
     txout::{BlindSeal, ExplicitSeal, SealTxid, TxPtr, TxoSeal},
     validation::{

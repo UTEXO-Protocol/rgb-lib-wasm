@@ -382,14 +382,14 @@ async fn import_contract_reject_list() {
 }
 
 /// A wallet that issues with no indexer.
-async fn offline_issuer(schemas: Vec<AssetSchema>) -> Wallet {
+pub(super) async fn offline_issuer(schemas: Vec<AssetSchema>) -> Wallet {
     let (wd, keys) = wallet_data(schemas);
     let wallet = Wallet::new(wd, keys).await.unwrap();
     add_fake_txos(&wallet);
     wallet
 }
 
-fn media_digests(wallet: &Wallet, asset_id: &str) -> HashSet<String> {
+pub(super) fn media_digests(wallet: &Wallet, asset_id: &str) -> HashSet<String> {
     wallet
         .list_asset_media(asset_id.to_string())
         .unwrap()
@@ -398,7 +398,7 @@ fn media_digests(wallet: &Wallet, asset_id: &str) -> HashSet<String> {
         .collect()
 }
 
-fn last_operation(wallet: &Wallet) -> i128 {
+pub(super) fn last_operation(wallet: &Wallet) -> i128 {
     wallet
         .database
         .get_backup_info()

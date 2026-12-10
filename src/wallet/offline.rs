@@ -70,6 +70,10 @@ pub(crate) const MAX_POW_DIFFICULTY: u32 = 28;
 
 pub(crate) const NUM_KNOWN_SCHEMAS: usize = 5;
 
+pub(crate) const UDA_FIXED_INDEX: u32 = 0;
+
+pub(crate) const MAX_ATTACHMENTS: usize = 20;
+
 /// Maximum number of transport endpoints of an invoice or recipient: each proxy enforces the quota
 /// of an invoice on its own, so with more than one the invoice could receive more transfers than
 /// its quota, and the recipient would miss the extra donations, broadcast without waiting for an
@@ -170,6 +174,15 @@ pub struct EmbeddedMedia {
     pub data: Vec<u8>,
 }
 
+impl From<RgbEmbeddedMedia> for EmbeddedMedia {
+    fn from(value: RgbEmbeddedMedia) -> Self {
+        Self {
+            mime: value.ty.to_string(),
+            data: value.data.to_unconfined(),
+        }
+    }
+}
+
 /// A proof of reserves.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
@@ -179,6 +192,15 @@ pub struct ProofOfReserves {
     /// Proof bytes
     #[serde(serialize_with = "serialize_bytes")]
     pub proof: Vec<u8>,
+}
+
+impl From<RgbProofOfReserves> for ProofOfReserves {
+    fn from(value: RgbProofOfReserves) -> Self {
+        Self {
+            utxo: value.utxo.into(),
+            proof: value.proof.to_unconfined(),
+        }
+    }
 }
 
 /// An RGB21 token.
@@ -202,6 +224,29 @@ pub struct Token {
     pub attachments: HashMap<u8, Media>,
     /// Proof of reserves of the token
     pub reserves: Option<ProofOfReserves>,
+}
+
+impl Token {
+    pub(crate) fn from_token_data<P: AsRef<Path>>(token_data: &TokenData, media_dir: P) -> Self {
+        Self {
+            index: token_data.index.into(),
+            ticker: token_data.ticker.clone().map(Into::into),
+            name: token_data.name.clone().map(Into::into),
+            details: token_data.details.clone().map(|d| d.to_string()),
+            embedded_media: token_data.preview.clone().map(Into::into),
+            media: token_data
+                .media
+                .clone()
+                .map(|a| Media::from_attachment(&a, &media_dir)),
+            attachments: token_data
+                .attachments
+                .to_unconfined()
+                .into_iter()
+                .map(|(i, a)| (i, Media::from_attachment(&a, &media_dir)))
+                .collect(),
+            reserves: token_data.reserves.clone().map(Into::into),
+        }
+    }
 }
 
 /// Light version of an RGB21 [`Token`], with embedded_media and reserves as booleans.
@@ -268,6 +313,57 @@ pub struct AssetUDA {
     pub token: Option<TokenLight>,
 }
 
+fn asset_media(
+    wallet: &Wallet,
+    asset: &DbAsset,
+    medias: Option<Vec<DbMedia>>,
+) -> Result<Option<Media>, Error> {
+    let medias = match medias {
+        Some(m) => m,
+        None => wallet.database.iter_media()?,
+    };
+    Ok(medias
+        .iter()
+        .find(|m| Some(m.idx) == asset.media_idx)
+        .map(|m| Media::from_db_media(m, wallet.get_media_dir())))
+}
+
+impl AssetUDA {
+    pub(crate) fn get_asset_details(
+        wallet: &Wallet,
+        asset: &DbAsset,
+        token: Option<TokenLight>,
+        transfers: Option<Vec<DbTransfer>>,
+        asset_transfers: Option<Vec<DbAssetTransfer>>,
+        batch_transfers: Option<Vec<DbBatchTransfer>>,
+        colorings: Option<Vec<DbColoring>>,
+        txos: Option<Vec<DbTxo>>,
+        medias: Option<Vec<DbMedia>>,
+    ) -> Result<AssetUDA, Error> {
+        let media = asset_media(wallet, asset, medias)?;
+        let balance = wallet.database.get_asset_balance(
+            asset.id.clone(),
+            transfers,
+            asset_transfers,
+            batch_transfers,
+            colorings,
+            txos,
+        )?;
+        Ok(AssetUDA {
+            asset_id: asset.id.clone(),
+            details: asset.details.clone(),
+            ticker: asset.ticker.clone().unwrap(),
+            name: asset.name.clone(),
+            precision: asset.precision,
+            timestamp: asset.timestamp,
+            added_at: asset.added_at,
+            balance,
+            media,
+            token,
+        })
+    }
+}
+
 /// A Collectible Fungible Asset.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
@@ -292,6 +388,41 @@ pub struct AssetCFA {
     pub media: Option<Media>,
 }
 
+impl AssetCFA {
+    pub(crate) fn get_asset_details(
+        wallet: &Wallet,
+        asset: &DbAsset,
+        transfers: Option<Vec<DbTransfer>>,
+        asset_transfers: Option<Vec<DbAssetTransfer>>,
+        batch_transfers: Option<Vec<DbBatchTransfer>>,
+        colorings: Option<Vec<DbColoring>>,
+        txos: Option<Vec<DbTxo>>,
+        medias: Option<Vec<DbMedia>>,
+    ) -> Result<AssetCFA, Error> {
+        let media = asset_media(wallet, asset, medias)?;
+        let balance = wallet.database.get_asset_balance(
+            asset.id.clone(),
+            transfers,
+            asset_transfers,
+            batch_transfers,
+            colorings,
+            txos,
+        )?;
+        let initial_supply = asset.initial_supply.parse::<u64>().unwrap();
+        Ok(AssetCFA {
+            asset_id: asset.id.clone(),
+            name: asset.name.clone(),
+            details: asset.details.clone(),
+            precision: asset.precision,
+            issued_supply: initial_supply,
+            timestamp: asset.timestamp,
+            added_at: asset.added_at,
+            balance,
+            media,
+        })
+    }
+}
+
 /// An asset media file.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
@@ -305,6 +436,20 @@ pub struct Media {
 }
 
 impl Media {
+    pub(crate) fn from_attachment<P: AsRef<Path>>(attachment: &Attachment, media_dir: P) -> Self {
+        let digest = hex::encode(attachment.digest);
+        let file_path = media_dir
+            .as_ref()
+            .join(&digest)
+            .to_string_lossy()
+            .to_string();
+        Self {
+            digest,
+            mime: attachment.ty.to_string(),
+            file_path,
+        }
+    }
+
     pub(crate) fn from_db_media<P: AsRef<Path>>(db_media: &DbMedia, media_dir: P) -> Self {
         let digest = db_media.digest.clone();
         let file_path = media_dir
@@ -2160,10 +2305,6 @@ impl Wallet {
         BuilderSeal::from(self.get_blind_seal(outpoint))
     }
 
-    #[cfg_attr(
-        not(all(test, target_arch = "wasm32")),
-        expect(dead_code, reason = "UDA and CFA issuance use it")
-    )]
     pub(crate) fn check_details(&self, details: String) -> Result<Details, Error> {
         if details.is_empty() {
             return Err(Error::InvalidDetails {
@@ -2177,10 +2318,6 @@ impl Wallet {
 
     /// The attachment and the media of the given bytes, which the wallet stores at once.
     /// Nothing removes them on a later failure. `input` names them in an error.
-    #[cfg_attr(
-        not(all(test, target_arch = "wasm32")),
-        expect(dead_code, reason = "UDA and CFA issuance use it")
-    )]
     pub(crate) fn file_details(
         &self,
         bytes: &[u8],
@@ -2416,6 +2553,102 @@ impl Wallet {
         })
     }
 
+    // Unspents without an outgoing allocation waiting for the counterparty.
+    fn issuable_unspents(&self) -> Result<Vec<LocalUnspent>, Error> {
+        let db_data = self.database.get_db_data(false)?;
+        let mut unspents = self.database.get_rgb_allocations(
+            self.database.get_unspent_txos(db_data.txos)?,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        unspents.retain(|u| {
+            !(u.rgb_allocations
+                .iter()
+                .any(|a| !a.incoming && a.status.waiting_counterparty()))
+        });
+        Ok(unspents)
+    }
+
+    // Add one fungible allocation per amount, each on its own UTXO.
+    fn add_fungible_issuance(
+        &self,
+        mut builder: ContractBuilder,
+        amounts: &[u64],
+        unspents: &[LocalUnspent],
+    ) -> Result<(ContractBuilder, Vec<(DbTxo, Assignment)>), Error> {
+        let mut issue_utxos = vec![];
+        let mut exclude_outpoints = vec![];
+        for amount in amounts {
+            let utxo = self.get_utxo(&exclude_outpoints, Some(unspents), false, None)?;
+            exclude_outpoints.push(utxo.outpoint());
+            issue_utxos.push((utxo.clone(), Assignment::Fungible(*amount)));
+
+            builder = builder
+                .add_fungible_state(RGB_STATE_ASSET_OWNER, self.get_builder_seal(utxo), *amount)
+                .expect("invalid global state data");
+        }
+        Ok((builder, issue_utxos))
+    }
+
+    // Import the issued contract into the stock and write its asset, transfer and coloring rows.
+    fn save_issuance(
+        &self,
+        asset_schema: &AssetSchema,
+        created_at: i64,
+        validated_contract: &ValidContract,
+        asset_data: LocalAssetData,
+        issue_utxos: Vec<(DbTxo, Assignment)>,
+    ) -> Result<DbAsset, Error> {
+        let asset_id = validated_contract.contract_id().to_string();
+        let mut runtime = self.rgb_runtime()?;
+        runtime
+            .import_contract(validated_contract.clone(), &DumbResolver)
+            .expect("failure importing issued contract");
+        // Drop runtime so Stock returns to RefCell before auto-save
+        drop(runtime);
+
+        let asset = self.add_asset_to_db(
+            asset_id.clone(),
+            asset_schema,
+            Some(created_at),
+            validated_contract.genesis.timestamp,
+            asset_data,
+        )?;
+        let batch_transfer = DbBatchTransferActMod {
+            status: ActiveValue::Set(TransferStatus::Settled),
+            expiration: ActiveValue::Set(None),
+            created_at: ActiveValue::Set(created_at),
+            min_confirmations: ActiveValue::Set(0),
+            ..Default::default()
+        };
+        let batch_transfer_idx = self.database.set_batch_transfer(batch_transfer)?;
+        let asset_transfer = DbAssetTransferActMod {
+            user_driven: ActiveValue::Set(true),
+            batch_transfer_idx: ActiveValue::Set(batch_transfer_idx),
+            asset_id: ActiveValue::Set(Some(asset_id)),
+            ..Default::default()
+        };
+        let asset_transfer_idx = self.database.set_asset_transfer(asset_transfer)?;
+        let transfer = DbTransferActMod {
+            asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
+            incoming: ActiveValue::Set(true),
+            ..Default::default()
+        };
+        self.database.set_transfer(transfer)?;
+        for (utxo, assignment) in issue_utxos {
+            let db_coloring = DbColoringActMod {
+                txo_idx: ActiveValue::Set(utxo.idx),
+                asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
+                r#type: ActiveValue::Set(ColoringType::Issue),
+                assignment: ActiveValue::Set(assignment),
+            };
+            self.database.set_coloring(db_coloring)?;
+        }
+        Ok(asset)
+    }
+
     /// Issue a new RGB NIA asset with the provided `ticker`, `name`, `precision` and `amounts`,
     /// then return it.
     ///
@@ -2458,20 +2691,7 @@ impl Wallet {
 
         let settled = self._get_total_issue_amount(&amounts, false)?;
 
-        let db_data = self.database.get_db_data(false)?;
-
-        let mut unspents: Vec<LocalUnspent> = self.database.get_rgb_allocations(
-            self.database.get_unspent_txos(db_data.txos.clone())?,
-            None,
-            None,
-            None,
-            None,
-        )?;
-        unspents.retain(|u| {
-            !(u.rgb_allocations
-                .iter()
-                .any(|a| !a.incoming && a.status.waiting_counterparty()))
-        });
+        let unspents = self.issuable_unspents()?;
 
         let created_at = now().unix_timestamp();
         let text = RicardianContract::default();
@@ -2484,8 +2704,7 @@ impl Wallet {
             precision: self._check_precision(precision)?,
         };
 
-        let mut runtime = self.rgb_runtime()?;
-        let mut builder = ContractBuilder::with(
+        let builder = ContractBuilder::with(
             Identity::default(),
             NonInflatableAsset::schema_rules(),
             self.chain_net(),
@@ -2497,26 +2716,10 @@ impl Wallet {
         .add_global_state(RGB_GLOBAL_ISSUED_SUPPLY, Amount::from(settled))
         .expect("invalid issuedSupply");
 
-        let mut issue_utxos: HashMap<DbTxo, u64> = HashMap::new();
-        let mut exclude_outpoints = vec![];
-        for amount in &amounts {
-            let utxo = self.get_utxo(&exclude_outpoints, Some(&unspents), false, None)?;
-            exclude_outpoints.push(utxo.outpoint());
-            issue_utxos.insert(utxo.clone(), *amount);
-
-            builder = builder
-                .add_fungible_state(RGB_STATE_ASSET_OWNER, self.get_builder_seal(utxo), *amount)
-                .expect("invalid global state data");
-        }
+        let (builder, issue_utxos) = self.add_fungible_issuance(builder, &amounts, &unspents)?;
         debug!(self.logger, "Issuing on UTXOs: {issue_utxos:?}");
 
         let validated_contract = builder.issue_contract().expect("failure issuing contract");
-        let asset_id = validated_contract.contract_id().to_string();
-        runtime
-            .import_contract(validated_contract.clone(), &DumbResolver)
-            .expect("failure importing issued contract");
-        // Drop runtime so Stock returns to RefCell before auto-save
-        drop(runtime);
 
         let asset_data = LocalAssetData {
             name,
@@ -2532,49 +2735,268 @@ impl Wallet {
             linked_from_contract: None,
             token: None,
         };
-        let asset = self.add_asset_to_db(
-            asset_id.clone(),
+        let asset = self.save_issuance(
             asset_schema,
-            Some(created_at),
-            validated_contract.genesis.timestamp,
+            created_at,
+            &validated_contract,
             asset_data,
+            issue_utxos,
         )?;
-        let batch_transfer = DbBatchTransferActMod {
-            status: ActiveValue::Set(TransferStatus::Settled),
-            expiration: ActiveValue::Set(None),
-            created_at: ActiveValue::Set(created_at),
-            min_confirmations: ActiveValue::Set(0),
-            ..Default::default()
-        };
-        let batch_transfer_idx = self.database.set_batch_transfer(batch_transfer)?;
-        let asset_transfer = DbAssetTransferActMod {
-            user_driven: ActiveValue::Set(true),
-            batch_transfer_idx: ActiveValue::Set(batch_transfer_idx),
-            asset_id: ActiveValue::Set(Some(asset_id)),
-            ..Default::default()
-        };
-        let asset_transfer_idx = self.database.set_asset_transfer(asset_transfer)?;
-        let transfer = DbTransferActMod {
-            asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
-            incoming: ActiveValue::Set(true),
-            ..Default::default()
-        };
-        self.database.set_transfer(transfer)?;
-        for (utxo, amount) in issue_utxos {
-            let db_coloring = DbColoringActMod {
-                txo_idx: ActiveValue::Set(utxo.idx),
-                asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
-                r#type: ActiveValue::Set(ColoringType::Issue),
-                assignment: ActiveValue::Set(Assignment::Fungible(amount)),
-            };
-            self.database.set_coloring(db_coloring)?;
-        }
 
         let asset = AssetNIA::get_asset_details(self, &asset, None, None, None, None, None, None)?;
 
         self.update_backup_info(false)?;
 
         info!(self.logger, "Issue asset NIA completed");
+        Ok(asset)
+    }
+
+    /// Issue a new RGB CFA asset, with optional `media` bytes, then return it.
+    ///
+    /// Each amount is a separate allocation on its own UTXO. The wallet keeps the `media` bytes,
+    /// also when the issuance fails.
+    pub fn issue_asset_cfa(
+        &self,
+        name: String,
+        details: Option<String>,
+        precision: u8,
+        amounts: Vec<u64>,
+        media: Option<Vec<u8>>,
+    ) -> Result<AssetCFA, Error> {
+        let cp = self.shared_checkpoint("issue_asset_cfa");
+        let res = self._issue_asset_cfa(name, details, precision, amounts, media);
+        self.commit_shared(cp, res)
+    }
+
+    fn _issue_asset_cfa(
+        &self,
+        name: String,
+        details: Option<String>,
+        precision: u8,
+        amounts: Vec<u64>,
+        media: Option<Vec<u8>>,
+    ) -> Result<AssetCFA, Error> {
+        info!(
+            self.logger,
+            "Issuing CFA asset with name '{}' precision '{}' amounts '{:?}'...",
+            name,
+            precision,
+            amounts
+        );
+
+        let asset_schema = &AssetSchema::Cfa;
+
+        self.check_schema_support(asset_schema)?;
+
+        let settled = self._get_total_issue_amount(&amounts, false)?;
+
+        let unspents = self.issuable_unspents()?;
+
+        let created_at = now().unix_timestamp();
+        let text = RicardianContract::default();
+        let media = media.map(|b| self.file_details(&b, "media")).transpose()?;
+        let terms = self.new_asset_terms(text, media.as_ref().map(|(a, _)| a.clone()));
+        let precision_state = self._check_precision(precision)?;
+        let name_state = self._check_name(name.clone())?;
+
+        let mut builder = ContractBuilder::with(
+            Identity::default(),
+            CollectibleFungibleAsset::schema_rules(),
+            self.chain_net(),
+        )
+        .add_global_state("name", name_state)
+        .expect("invalid name")
+        .add_global_state("precision", precision_state)
+        .expect("invalid precision")
+        .add_global_state("terms", terms)
+        .expect("invalid terms")
+        .add_global_state(RGB_GLOBAL_ISSUED_SUPPLY, Amount::from(settled))
+        .expect("invalid issuedSupply");
+
+        if let Some(details) = &details {
+            builder = builder
+                .add_global_state("details", self.check_details(details.clone())?)
+                .expect("invalid details");
+        };
+
+        let (builder, issue_utxos) = self.add_fungible_issuance(builder, &amounts, &unspents)?;
+        debug!(self.logger, "Issuing on UTXOs: {issue_utxos:?}");
+
+        let validated_contract = builder.issue_contract().expect("failure issuing contract");
+
+        let media_idx = media
+            .map(|(_, m)| self.get_or_insert_media(m.digest, m.mime))
+            .transpose()?;
+        let asset_data = LocalAssetData {
+            name,
+            precision,
+            ticker: None,
+            details,
+            media_idx,
+            initial_supply: settled,
+            max_supply: None,
+            known_circulating_supply: None,
+            bridge_location: None,
+            reject_list: None,
+            linked_from_contract: None,
+            token: None,
+        };
+        let asset = self.save_issuance(
+            asset_schema,
+            created_at,
+            &validated_contract,
+            asset_data,
+            issue_utxos,
+        )?;
+
+        let asset = AssetCFA::get_asset_details(self, &asset, None, None, None, None, None, None)?;
+
+        self.update_backup_info(false)?;
+
+        info!(self.logger, "Issue asset CFA completed");
+        Ok(asset)
+    }
+
+    /// Issue a new RGB UDA asset, with optional `media` and up to 20 `attachments` as bytes, then
+    /// return it. Attachment IDs follow the input order, from 0. The wallet keeps the media bytes
+    /// it reads, also when the issuance fails.
+    pub fn issue_asset_uda(
+        &self,
+        ticker: String,
+        name: String,
+        details: Option<String>,
+        precision: u8,
+        media: Option<Vec<u8>>,
+        attachments: Vec<Vec<u8>>,
+    ) -> Result<AssetUDA, Error> {
+        let cp = self.shared_checkpoint("issue_asset_uda");
+        let res = self._issue_asset_uda(ticker, name, details, precision, media, attachments);
+        self.commit_shared(cp, res)
+    }
+
+    fn _issue_asset_uda(
+        &self,
+        ticker: String,
+        name: String,
+        details: Option<String>,
+        precision: u8,
+        media: Option<Vec<u8>>,
+        attachments: Vec<Vec<u8>>,
+    ) -> Result<AssetUDA, Error> {
+        info!(
+            self.logger,
+            "Issuing UDA asset with ticker '{}' name '{}' precision '{}'...",
+            ticker,
+            name,
+            precision
+        );
+
+        let asset_schema = &AssetSchema::Uda;
+
+        self.check_schema_support(asset_schema)?;
+
+        if attachments.len() > MAX_ATTACHMENTS {
+            return Err(Error::InvalidAttachments {
+                details: format!("no more than {MAX_ATTACHMENTS} attachments are supported"),
+            });
+        }
+
+        let unspents = self.issuable_unspents()?;
+
+        let created_at = now().unix_timestamp();
+        let text = RicardianContract::default();
+        let terms = self.new_asset_terms(text, None);
+
+        let details_obj = if let Some(details) = &details {
+            Some(self.check_details(details.clone())?)
+        } else {
+            None
+        };
+        let spec = AssetSpec {
+            ticker: self._check_ticker(ticker.clone())?,
+            name: self._check_name(name.clone())?,
+            details: details_obj,
+            precision: self._check_precision(precision)?,
+        };
+
+        let issue_utxo = self.get_utxo(&[], Some(&unspents), false, None)?;
+
+        let token_attachment = media
+            .map(|b| self.file_details(&b, "media").map(|(a, _)| a))
+            .transpose()?;
+        let mut token_attachments = BTreeMap::new();
+        for (i, bytes) in attachments.iter().enumerate() {
+            let (attachment, _) = self.file_details(bytes, &format!("attachments[{i}]"))?;
+            token_attachments.insert(i as u8, attachment);
+        }
+        let token_data = TokenData {
+            index: TokenIndex::from_inner(UDA_FIXED_INDEX),
+            media: token_attachment,
+            attachments: Confined::try_from(token_attachments).expect("checked above"),
+            ..Default::default()
+        };
+        let allocation = Allocation::with(token_data.index, OwnedFraction::from_inner(1));
+
+        let builder = ContractBuilder::with(
+            Identity::default(),
+            UniqueDigitalAsset::schema_rules(),
+            self.chain_net(),
+        )
+        .add_global_state("spec", spec)
+        .expect("invalid spec")
+        .add_global_state("terms", terms)
+        .expect("invalid terms")
+        .add_data(
+            RGB_STATE_ASSET_OWNER,
+            self.get_builder_seal(issue_utxo.clone()),
+            allocation,
+        )
+        .expect("invalid global state data")
+        .add_global_state("tokens", token_data.clone())
+        .expect("invalid tokens");
+        debug!(self.logger, "Issuing on UTXO: {issue_utxo:?}");
+
+        let validated_contract = builder.issue_contract().expect("failure issuing contract");
+
+        let token = Token::from_token_data(&token_data, self.get_media_dir());
+        let token_light = TokenLight::from(token.clone());
+        let asset_data = LocalAssetData {
+            name,
+            precision,
+            ticker: Some(ticker),
+            details,
+            media_idx: None,
+            initial_supply: 1,
+            max_supply: None,
+            known_circulating_supply: None,
+            bridge_location: None,
+            reject_list: None,
+            linked_from_contract: None,
+            token: Some(token),
+        };
+        let asset = self.save_issuance(
+            asset_schema,
+            created_at,
+            &validated_contract,
+            asset_data,
+            vec![(issue_utxo, Assignment::NonFungible)],
+        )?;
+
+        let asset = AssetUDA::get_asset_details(
+            self,
+            &asset,
+            Some(token_light),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+
+        self.update_backup_info(false)?;
+
+        info!(self.logger, "Issue asset UDA completed");
         Ok(asset)
     }
 
@@ -2673,20 +3095,7 @@ impl Wallet {
         }
         let max_supply = settled + inflation_amt;
 
-        let db_data = self.database.get_db_data(false)?;
-
-        let mut unspents: Vec<LocalUnspent> = self.database.get_rgb_allocations(
-            self.database.get_unspent_txos(db_data.txos.clone())?,
-            None,
-            None,
-            None,
-            None,
-        )?;
-        unspents.retain(|u| {
-            !(u.rgb_allocations
-                .iter()
-                .any(|a| !a.incoming && a.status.waiting_counterparty()))
-        });
+        let unspents = self.issuable_unspents()?;
 
         let created_at = now().unix_timestamp();
         let text = RicardianContract::default();
@@ -2951,20 +3360,7 @@ impl Wallet {
             return Err(Error::NoMintRights);
         }
 
-        let db_data = self.database.get_db_data(false)?;
-
-        let mut unspents: Vec<LocalUnspent> = self.database.get_rgb_allocations(
-            self.database.get_unspent_txos(db_data.txos.clone())?,
-            None,
-            None,
-            None,
-            None,
-        )?;
-        unspents.retain(|u| {
-            !(u.rgb_allocations
-                .iter()
-                .any(|a| !a.incoming && a.status.waiting_counterparty()))
-        });
+        let unspents = self.issuable_unspents()?;
 
         let created_at = now().unix_timestamp();
         let text = RicardianContract::default();
@@ -3687,6 +4083,42 @@ impl Wallet {
             } else {
                 initial_supply
             };
+        let token = match asset.schema {
+            AssetSchema::Uda => {
+                let medias = self.database.iter_media()?;
+                let tokens = self.database.iter_tokens()?;
+                let token_medias = self.database.iter_token_medias()?;
+                if let Some(token_light) =
+                    self.get_asset_token(asset.idx, &medias, &tokens, &token_medias)
+                {
+                    let mut token = Token {
+                        index: token_light.index,
+                        ticker: token_light.ticker,
+                        name: token_light.name,
+                        details: token_light.details,
+                        embedded_media: None,
+                        media: token_light.media,
+                        attachments: token_light.attachments,
+                        reserves: None,
+                    };
+                    if token_light.embedded_media || token_light.reserves {
+                        let contract_id =
+                            ContractId::from_str(&asset.id).expect("invalid contract ID");
+                        let contract = self
+                            .rgb_runtime()?
+                            .contract_wrapper::<UniqueDigitalAsset>(contract_id)?;
+                        let uda_token =
+                            Token::from_token_data(&contract.token_data(), self.get_media_dir());
+                        token.embedded_media = uda_token.embedded_media;
+                        token.reserves = uda_token.reserves;
+                    }
+                    Some(token)
+                } else {
+                    None
+                }
+            }
+            AssetSchema::Nia | AssetSchema::Cfa | AssetSchema::Ifa | AssetSchema::Bfa => None,
+        };
 
         info!(self.logger, "Get asset metadata completed");
         Ok(Metadata {
@@ -3699,7 +4131,7 @@ impl Wallet {
             precision: asset.precision,
             ticker: asset.ticker,
             details: asset.details,
-            token: None,
+            token,
             bridge_location: asset.bridge_location,
             reject_list: asset.reject_list,
             linked_from_contract: asset.linked_from_contract,
@@ -3961,8 +4393,54 @@ impl Wallet {
                             .collect::<Result<Vec<AssetBFA>, Error>>()?,
                     );
                 }
-                AssetSchema::Uda => uda = Some(vec![]),
-                AssetSchema::Cfa => cfa = Some(vec![]),
+                AssetSchema::Uda => {
+                    let tokens = self.database.iter_tokens()?;
+                    let token_medias = self.database.iter_token_medias()?;
+                    uda = Some(
+                        assets
+                            .iter()
+                            .filter(|a| a.schema == schema)
+                            .map(|a| {
+                                AssetUDA::get_asset_details(
+                                    self,
+                                    a,
+                                    self.get_asset_token(
+                                        a.idx,
+                                        medias.as_ref().unwrap(),
+                                        &tokens,
+                                        &token_medias,
+                                    ),
+                                    transfers.clone(),
+                                    asset_transfers.clone(),
+                                    batch_transfers.clone(),
+                                    colorings.clone(),
+                                    txos.clone(),
+                                    medias.clone(),
+                                )
+                            })
+                            .collect::<Result<Vec<AssetUDA>, Error>>()?,
+                    );
+                }
+                AssetSchema::Cfa => {
+                    cfa = Some(
+                        assets
+                            .iter()
+                            .filter(|a| a.schema == schema)
+                            .map(|a| {
+                                AssetCFA::get_asset_details(
+                                    self,
+                                    a,
+                                    transfers.clone(),
+                                    asset_transfers.clone(),
+                                    batch_transfers.clone(),
+                                    colorings.clone(),
+                                    txos.clone(),
+                                    medias.clone(),
+                                )
+                            })
+                            .collect::<Result<Vec<AssetCFA>, Error>>()?,
+                    );
+                }
             }
         }
 
@@ -5233,6 +5711,8 @@ pub(crate) struct SharedCheckpoint {
     op: &'static str,
     database: RgbLibDb,
     stock: Option<MemRgbStore>,
+    /// Number of media at the start. A failed operation keeps the media it added.
+    media_len: usize,
 }
 
 /// The wallet state an operation can change, restored when the operation fails.
@@ -5496,6 +5976,7 @@ impl Wallet {
                 .borrow()
                 .as_ref()
                 .map(|s| s.as_store().clone()),
+            media_len: self.media.borrow().len(),
         }
     }
 
@@ -5615,9 +6096,15 @@ impl Wallet {
         res: Result<T, Error>,
     ) -> Result<T, Error> {
         let res = res.and_then(|v| fault_point(cp.op).map(|()| v));
-        if res.is_err() {
+        if let Err(e) = res {
+            let media_grew = self.media.borrow().len() != cp.media_len;
             self.rollback_shared(cp);
-            return res;
+            if media_grew && let Err(f) = self.queue_save() {
+                return Err(Error::Database {
+                    details: format!("{f}; {e}"),
+                });
+            }
+            return Err(e);
         }
         self.queue_save()?;
         res
