@@ -108,19 +108,11 @@ impl Wallet {
                         asset_id: contract_id.to_string(),
                     }
                 })?;
-            match schema {
-                AssetSchema::Nia | AssetSchema::Ifa | AssetSchema::Bfa => {}
-                AssetSchema::Uda | AssetSchema::Cfa => {
-                    return Err(Error::UnknownRgbSchema {
-                        schema_id: SchemaId::from(schema).to_string(),
-                    });
-                }
-            }
-
             let mut asset_transition_builder =
                 runtime.transition_builder(contract_id, "transfer")?;
 
             let mut asset_available_amt: u64 = 0;
+            let mut uda_state = None;
             for (_, opout_state_map) in
                 runtime.contract_assignments_for(contract_id, prev_outputs.iter().copied())?
             {
@@ -131,6 +123,10 @@ impl Wallet {
                             .ok_or_else(|| Error::InvalidColoringInfo {
                                 details: s!("total asset amount in inputs exceeds u64::MAX"),
                             })?;
+                    } else if let AllocatedState::Data(data) = &state {
+                        asset_available_amt = 1;
+                        // there can be only a single state when contract is UDA
+                        uda_state = Some(data.clone());
                     }
                     asset_transition_builder = asset_transition_builder.add_input(opout, state)?;
                 }
@@ -168,11 +164,22 @@ impl Wallet {
                 let seal = BuilderSeal::Revealed(graph_seal);
                 beneficiaries.push(seal);
 
-                asset_transition_builder = asset_transition_builder.add_fungible_state(
-                    assignment_name.clone(),
-                    seal,
-                    amount,
-                )?;
+                match schema {
+                    AssetSchema::Nia | AssetSchema::Cfa | AssetSchema::Ifa | AssetSchema::Bfa => {
+                        asset_transition_builder = asset_transition_builder.add_fungible_state(
+                            assignment_name.clone(),
+                            seal,
+                            amount,
+                        )?;
+                    }
+                    AssetSchema::Uda => {
+                        asset_transition_builder = asset_transition_builder.add_data(
+                            assignment_name.clone(),
+                            seal,
+                            Allocation::from(uda_state.clone().unwrap()),
+                        )?;
+                    }
+                }
             }
             if sending_amt > asset_available_amt {
                 return Err(Error::InvalidColoringInfo {
