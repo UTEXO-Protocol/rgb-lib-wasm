@@ -313,6 +313,46 @@ pub struct AssetUDA {
     pub token: Option<TokenLight>,
 }
 
+/// The media a contract references, in order: terms, then (UDA) token media and attachments.
+fn contract_attachments<S: ContractStateRead>(
+    data: ContractData<S>,
+    schema: AssetSchema,
+) -> Vec<Attachment> {
+    match schema {
+        AssetSchema::Nia => NiaWrapper::with(data)
+            .contract_terms()
+            .media
+            .into_iter()
+            .collect(),
+        AssetSchema::Ifa => IfaWrapper::with(data)
+            .contract_terms()
+            .media
+            .into_iter()
+            .collect(),
+        AssetSchema::Bfa => BfaWrapper::with(data)
+            .contract_terms()
+            .media
+            .into_iter()
+            .collect(),
+        AssetSchema::Cfa => CfaWrapper::with(data)
+            .contract_terms()
+            .media
+            .into_iter()
+            .collect(),
+        AssetSchema::Uda => {
+            let contract = UdaWrapper::with(data);
+            let token_data = contract.token_data();
+            contract
+                .contract_terms()
+                .media
+                .into_iter()
+                .chain(token_data.media)
+                .chain(token_data.attachments.to_unconfined().into_values())
+                .collect()
+        }
+    }
+}
+
 fn asset_media(
     wallet: &Wallet,
     asset: &DbAsset,
@@ -2390,18 +2430,10 @@ impl Wallet {
         valid_contract: &ValidContract,
         asset_schema: AssetSchema,
     ) -> Result<Vec<Attachment>, Error> {
-        let contract_data = runtime.consignment_data(valid_contract)?;
-        let media = match asset_schema {
-            AssetSchema::Nia => NiaWrapper::with(contract_data).contract_terms().media,
-            AssetSchema::Ifa => IfaWrapper::with(contract_data).contract_terms().media,
-            AssetSchema::Bfa => BfaWrapper::with(contract_data).contract_terms().media,
-            schema @ (AssetSchema::Uda | AssetSchema::Cfa) => {
-                return Err(Error::UnknownRgbSchema {
-                    schema_id: SchemaId::from(schema).to_string(),
-                });
-            }
-        };
-        Ok(media.into_iter().collect())
+        Ok(contract_attachments(
+            runtime.consignment_data(valid_contract)?,
+            asset_schema,
+        ))
     }
 
     pub(crate) fn get_asset_token(
@@ -4002,7 +4034,7 @@ impl Wallet {
     ///   gives it while pending and after settlement, also for a mint that waits for its lock.
     /// - A receive gives `None` before its consignment arrives and when it failed. A failed
     ///   out-of-band receive gives the bytes it was given.
-    /// - An issuance gives the contract.
+    /// - An issuance gives the contract, without its media.
     /// - An inflation gives `None`.
     ///
     /// Fails with [`Error::BatchTransferNotFound`] if no transfer has this idx.
@@ -4028,7 +4060,7 @@ impl Wallet {
         let asset_id = asset_transfer.asset_id.unwrap_or_default();
         let bytes = match kind {
             TransferKind::Inflation => None,
-            TransferKind::Issuance => Some(self.export_contract(asset_id)?.contract),
+            TransferKind::Issuance => Some(self.export_contract_bytes(asset_id)?),
             TransferKind::Send | TransferKind::Burn | TransferKind::Link | TransferKind::Mint => {
                 batch_transfer
                     .txid
@@ -4140,40 +4172,24 @@ impl Wallet {
     }
 
     /// Return the contract (no bundles) of the RGB asset with the given ID, with the media it
-    /// references. It changes no wallet state.
+    /// references, one per digest. It changes no wallet state.
     pub fn export_contract(&self, asset_id: String) -> Result<ExportedContract, Error> {
         info!(self.logger, "Exporting contract '{}'...", asset_id);
         let asset = self.database.check_asset_exists(asset_id.clone())?;
         let contract_id = ContractId::from_str(&asset_id).expect("asset ID in DB should be valid");
         let runtime = self.rgb_runtime()?;
         let contract = runtime.export_contract(contract_id)?;
-        let attachment = match asset.schema {
-            AssetSchema::Nia => {
-                runtime
-                    .contract_wrapper::<NonInflatableAsset>(contract_id)?
-                    .contract_terms()
-                    .media
-            }
-            AssetSchema::Ifa => {
-                runtime
-                    .contract_wrapper::<InflatableFungibleAsset>(contract_id)?
-                    .contract_terms()
-                    .media
-            }
-            AssetSchema::Bfa => {
-                runtime
-                    .contract_wrapper::<BridgedFungibleAsset>(contract_id)?
-                    .contract_terms()
-                    .media
-            }
-            schema @ (AssetSchema::Uda | AssetSchema::Cfa) => {
-                return Err(Error::UnknownRgbSchema {
-                    schema_id: SchemaId::from(schema).to_string(),
-                });
-            }
-        };
+        let mut attachments = contract_attachments(
+            runtime
+                .stock
+                .contract_data(contract_id)
+                .map_err(Error::from)?,
+            asset.schema,
+        );
         drop(runtime);
-        let media = attachment
+        let mut seen = HashSet::new();
+        attachments.retain(|a| seen.insert(a.digest));
+        let media = attachments
             .into_iter()
             .map(|a| {
                 let digest = hex::encode(a.digest);
@@ -4189,6 +4205,19 @@ impl Wallet {
             contract: bytes,
             media,
         })
+    }
+
+    /// Return the contract (no bundles) of the RGB asset with the given ID. It reads no media and
+    /// changes no wallet state.
+    pub fn export_contract_bytes(&self, asset_id: String) -> Result<Vec<u8>, Error> {
+        info!(self.logger, "Exporting contract bytes '{}'...", asset_id);
+        self.database.check_asset_exists(asset_id.clone())?;
+        let contract_id = ContractId::from_str(&asset_id).expect("asset ID in DB should be valid");
+        let contract = self.rgb_runtime()?.export_contract(contract_id)?;
+        let mut bytes = vec![];
+        contract.save(&mut bytes)?;
+        info!(self.logger, "Export contract bytes completed");
+        Ok(bytes)
     }
 
     /// Import the contract of an RGB asset (as `export_contract` gives it), with no allocations.
@@ -8288,12 +8317,25 @@ pub(crate) mod export_contract_tests {
         let nia = wallet
             .issue_asset_nia(s!("NIA"), s!("Nia"), 0, vec![100])
             .unwrap();
-        let res = wallet.export_contract(nia.asset_id);
+        let res = wallet.export_contract(nia.asset_id.clone());
         let expected = format!("media {} not found", hex::encode(sha256_digest(b"media")));
         assert!(
             matches!(&res, Err(Error::IO { details }) if *details == expected),
             "{res:?}"
         );
+
+        // the standalone export reads no media
+        let res = wallet.export_contract_bytes(s!("rgb:unknown"));
+        assert!(
+            matches!(&res, Err(Error::AssetNotFound { asset_id }) if asset_id == "rgb:unknown"),
+            "{res:?}"
+        );
+        let before = state(&wallet);
+        let bytes = wallet.export_contract_bytes(nia.asset_id.clone()).unwrap();
+        assert_eq!(state(&wallet), before);
+        let contract = Contract::load(&bytes[..]).unwrap();
+        assert_eq!(contract.contract_id().to_string(), nia.asset_id);
+        assert!(contract.bundles.is_empty());
     }
 
     #[cfg(feature = "esplora")]

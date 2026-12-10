@@ -861,12 +861,7 @@ pub(crate) fn genesis_reject_list_source_validated(
             .map(RejectListUrl::from_strict_serialized)
             .transpose()
             .map(|url| url.map(|url| RejectListSource::Url(url.to_string()))),
-        AssetSchema::Nia => Ok(None),
-        schema @ (AssetSchema::Uda | AssetSchema::Cfa) => {
-            return Err(Error::UnknownRgbSchema {
-                schema_id: SchemaId::from(schema).to_string(),
-            });
-        }
+        AssetSchema::Nia | AssetSchema::Uda | AssetSchema::Cfa => Ok(None),
     };
     source.map_err(|e| Error::Internal {
         details: format!("invalid reject list in a validated genesis: {e}"),
@@ -2330,6 +2325,60 @@ pub(crate) mod tests {
             Err(Error::InvalidRejectList {
                 details: s!("1 finalized entries reported out of 0")
             })
+        );
+    }
+
+    #[test]
+    fn validate_uda_cfa() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/inspection/");
+        let read = |name: &str| std::fs::read(format!("{dir}{name}")).unwrap();
+        for (name, schema) in [("uda", AssetSchema::Uda), ("cfa", AssetSchema::Cfa)] {
+            let bytes = read(&format!("transfer_{name}.rgbc"));
+            let expected: serde_json::Value =
+                serde_json::from_slice(&read(&format!("transfer_{name}.all.json"))).unwrap();
+            let txid = expected["witnesses"][0]["txid"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let transfer = RgbTransfer::load(&bytes[..]).unwrap();
+            let valid = validate_consignment_with_resolver(
+                &bytes,
+                &chain(&transfer, &[], true),
+                None,
+                None,
+                None,
+                &regtest(Some(txid.clone())),
+            )
+            .unwrap();
+            assert_eq!(valid.asset_schema, schema);
+            assert!(valid.is_transfer);
+            assert_eq!(valid.witnesses.len(), 1);
+            assert_eq!(valid.witnesses[0].txid, txid);
+
+            let bytes = read(&format!("issuance_{name}.rgbc"));
+            let valid = validate_consignment_with_resolver(
+                &bytes,
+                &DumbResolver,
+                None,
+                None,
+                None,
+                &regtest(None),
+            )
+            .unwrap();
+            assert_eq!(valid.asset_schema, schema);
+            assert!(!valid.is_transfer);
+        }
+        // the validated contract that rgb-lib saves at UDA issuance
+        assert_eq!(
+            validate_consignment_with_resolver(
+                &read("uda_issue.vco"),
+                &DumbResolver,
+                None,
+                None,
+                None,
+                &regtest(None),
+            ),
+            Err(Error::InvalidConsignment)
         );
     }
 }
