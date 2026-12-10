@@ -324,17 +324,24 @@ impl Invoice {
                     });
                 }
             },
-            Some(schema @ (AssetSchema::Uda | AssetSchema::Cfa)) => {
-                return Err(Error::UnknownRgbSchema {
-                    schema_id: SchemaId::from(schema).to_string(),
-                });
-            }
-            Some(AssetSchema::Nia) => {
+            Some(AssetSchema::Nia) | Some(AssetSchema::Cfa) => {
                 match (decoded.assignment_state, assignment_name.as_deref()) {
                     (Some(InvoiceState::Amount(v)), Some(RGB_STATE_ASSET_OWNER) | None) => {
                         Assignment::Fungible(v.value())
                     }
                     (None, Some(RGB_STATE_ASSET_OWNER) | None) => Assignment::Fungible(0),
+                    (_, _) => {
+                        return Err(Error::InvalidInvoice {
+                            details: s!("invalid assignment"),
+                        });
+                    }
+                }
+            }
+            Some(AssetSchema::Uda) => {
+                match (decoded.assignment_state, assignment_name.as_deref()) {
+                    (Some(InvoiceState::Data(_)) | None, Some(RGB_STATE_ASSET_OWNER) | None) => {
+                        Assignment::NonFungible
+                    }
                     (_, _) => {
                         return Err(Error::InvalidInvoice {
                             details: s!("invalid assignment"),
@@ -538,18 +545,41 @@ mod tests {
             Some(RGB_STATE_MINT_RIGHT)
         );
 
-        for schema in [AssetSchema::Uda, AssetSchema::Cfa] {
-            let invoice = RgbInvoiceBuilder::new(
-                XChainNet::<Beneficiary>::from_str(BLINDED_RECIPIENT_ID).unwrap(),
-            )
-            .set_schema(schema.into())
-            .set_contract(ContractId::from([1u8; 32]))
-            .finish()
-            .to_string();
-            assert!(matches!(
-                Invoice::new(invoice),
-                Err(Error::UnknownRgbSchema { schema_id }) if schema_id == SchemaId::from(schema).to_string()
-            ));
+        let b = BLINDED_RECIPIENT_ID;
+        let cfa = SchemaId::from_str(SCHEMA_ID_CFA).unwrap();
+        let uda = SchemaId::from_str(SCHEMA_ID_UDA).unwrap();
+        let (f1, f0, nf) = (
+            Some(Assignment::Fungible(1)),
+            Some(Assignment::Fungible(0)),
+            Some(Assignment::NonFungible),
+        );
+        for (schema, state, query, expected) in [
+            (cfa, "ae", "?assignment_name=assetOwner", f1.clone()),
+            (cfa, "ae", "", f1),
+            (cfa, "~", "", f0),
+            (cfa, "~", "?assignment_name=inflationAllowance", None),
+            (uda, "1@0", "?assignment_name=assetOwner", nf.clone()),
+            (uda, "1@0", "", nf.clone()),
+            (uda, "~", "?assignment_name=assetOwner", nf.clone()),
+            (uda, "~", "", nf),
+            (uda, "~", "?assignment_name=inflationAllowance", None),
+            (uda, "ae", "", None),
+        ] {
+            let invoice = format!("rgb:~/{schema:-#}/{state}/{b}{query}");
+            let result = Invoice::new(invoice.clone());
+            match expected {
+                Some(assignment) => {
+                    assert_eq!(
+                        result.unwrap().invoice_data().assignment,
+                        assignment,
+                        "{invoice}"
+                    )
+                }
+                None => assert!(
+                    matches!(result, Err(Error::InvalidInvoice { ref details }) if details == "invalid assignment"),
+                    "{invoice}: {result:?}"
+                ),
+            }
         }
 
         let result = Invoice::new(s!("invalid"));

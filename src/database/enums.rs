@@ -126,7 +126,6 @@ impl AssetSchema {
 
     /// What a request for [`Assignment::Any`] of the schema refers to: the only kind of state it
     /// can be requested for, or [`Assignment::Any`] itself if there is more than one.
-    #[cfg_attr(not(test), expect(dead_code, reason = "invoice building uses it"))]
     pub(crate) fn any_assignment(&self) -> Assignment {
         match self {
             Self::Nia | Self::Cfa => Assignment::Fungible(0),
@@ -395,6 +394,17 @@ impl Assignment {
         }
     }
 
+    /// The name of the contract state the assignment refers to, if it is a concrete one.
+    pub(crate) fn state_name(&self) -> Option<&'static str> {
+        match self {
+            Self::Fungible(_) | Self::NonFungible => Some(RGB_STATE_ASSET_OWNER),
+            Self::InflationRight(_) => Some(RGB_STATE_INFLATION_ALLOWANCE),
+            Self::LinkRight => Some(RGB_STATE_LINK_RIGHT),
+            Self::MintRight => Some(RGB_STATE_MINT_RIGHT),
+            Self::Any => None,
+        }
+    }
+
     // the amount requested by an invoice, if any (a zero amount means any amount)
     pub(crate) fn requested_amount(&self) -> Option<u64> {
         self.amount().filter(|a| *a > 0)
@@ -628,6 +638,27 @@ mod tests {
         assert_eq!(Assignment::NonFungible.amount(), None);
         assert_eq!(Assignment::LinkRight.amount(), None);
         assert_eq!(Assignment::MintRight.amount(), None);
+        assert_eq!(
+            Assignment::Fungible(1).state_name(),
+            Some(RGB_STATE_ASSET_OWNER)
+        );
+        assert_eq!(
+            Assignment::NonFungible.state_name(),
+            Some(RGB_STATE_ASSET_OWNER)
+        );
+        assert_eq!(
+            Assignment::InflationRight(1).state_name(),
+            Some(RGB_STATE_INFLATION_ALLOWANCE)
+        );
+        assert_eq!(
+            Assignment::LinkRight.state_name(),
+            Some(RGB_STATE_LINK_RIGHT)
+        );
+        assert_eq!(
+            Assignment::MintRight.state_name(),
+            Some(RGB_STATE_MINT_RIGHT)
+        );
+        assert_eq!(Assignment::Any.state_name(), None);
         assert_eq!(Assignment::Any.amount(), None);
 
         assert_eq!(Assignment::Fungible(100).requested_amount(), Some(100));

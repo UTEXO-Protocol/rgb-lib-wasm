@@ -134,6 +134,9 @@ thread_local! {
     /// Media of the next asset issued, if set.
     pub(crate) static MOCK_ISSUE_MEDIA: std::cell::RefCell<Option<Attachment>> =
         const { std::cell::RefCell::new(None) };
+    /// Token data of the next UDA issued, if set.
+    pub(crate) static MOCK_TOKEN_DATA: std::cell::RefCell<Option<TokenData>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The ID of the contract a contract `link` (e.g. [`LinkableSchemaWrapper::link_from`]) points
@@ -2967,6 +2970,8 @@ impl Wallet {
             attachments: Confined::try_from(token_attachments).expect("checked above"),
             ..Default::default()
         };
+        #[cfg(test)]
+        let token_data = MOCK_TOKEN_DATA.take().unwrap_or(token_data);
         let allocation = Allocation::with(token_data.index, OwnedFraction::from_inner(1));
 
         let builder = ContractBuilder::with(
@@ -5119,37 +5124,28 @@ impl Wallet {
             invoice_builder = invoice_builder.add_transports(transports).unwrap();
         }
         let detected_assignment = match (&assignment, schema) {
-            (
-                Assignment::Fungible(amt),
-                Some(AssetSchema::Nia) | Some(AssetSchema::Ifa) | Some(AssetSchema::Bfa) | None,
-            ) => {
-                invoice_builder = invoice_builder.set_amount_raw(*amt);
-                invoice_builder = invoice_builder.set_assignment_name(RGB_STATE_ASSET_OWNER);
-                assignment
+            (Assignment::Any, Some(schema)) => schema.any_assignment(),
+            (Assignment::Any, None) => Assignment::Any,
+            (_, Some(schema)) if !schema.supports_assignment(&assignment) => {
+                return Err(Error::InvalidAssignment);
             }
-            (Assignment::Any, Some(AssetSchema::Nia)) => {
-                invoice_builder = invoice_builder.set_assignment_name(RGB_STATE_ASSET_OWNER);
-                Assignment::Fungible(0)
-            }
-            (Assignment::InflationRight(amt), Some(AssetSchema::Ifa)) => {
-                invoice_builder = invoice_builder.set_amount_raw(*amt);
-                invoice_builder =
-                    invoice_builder.set_assignment_name(RGB_STATE_INFLATION_ALLOWANCE);
-                assignment
-            }
-            (Assignment::LinkRight, Some(AssetSchema::Ifa) | Some(AssetSchema::Bfa)) => {
-                invoice_builder = invoice_builder.set_void();
-                invoice_builder = invoice_builder.set_assignment_name(RGB_STATE_LINK_RIGHT);
-                assignment
-            }
-            (Assignment::MintRight, Some(AssetSchema::Bfa)) => {
-                invoice_builder = invoice_builder.set_void();
-                invoice_builder = invoice_builder.set_assignment_name(RGB_STATE_MINT_RIGHT);
-                assignment
-            }
-            (Assignment::Any, _) => Assignment::Any,
-            _ => return Err(Error::InvalidAssignment),
+            (_, Some(_)) | (Assignment::Fungible(_), None) => assignment.clone(),
+            // without a schema only an amount can be requested
+            (_, None) => return Err(Error::InvalidAssignment),
         };
+        // the amount comes from the request, so it is left open when "any" is narrowed down
+        match &assignment {
+            Assignment::Fungible(amt) | Assignment::InflationRight(amt) => {
+                invoice_builder = invoice_builder.set_amount_raw(*amt);
+            }
+            Assignment::LinkRight | Assignment::MintRight => {
+                invoice_builder = invoice_builder.set_void()
+            }
+            Assignment::NonFungible | Assignment::Any => {}
+        }
+        if let Some(state_name) = detected_assignment.state_name() {
+            invoice_builder = invoice_builder.set_assignment_name(state_name);
+        }
         let created_at = now().unix_timestamp();
         if expiration_timestamp < created_at
             || expiration_timestamp > created_at + i64::from(MAX_EXPIRATION_SECS)
@@ -7752,7 +7748,7 @@ mod receive_expiration_tests {
         let mut wallet = super::export_contract_tests::exporting_wallet();
         let online = online(&mut wallet);
         let (server, _mocks) = proxy_with_quota(1, 100);
-        for vout in 0..12 {
+        for vout in 0..16 {
             seed_txo(&wallet, &"22".repeat(32), vout);
         }
         let nia = wallet
@@ -7788,25 +7784,78 @@ mod receive_expiration_tests {
             )
             .unwrap()
             .asset_id;
-        let assets = [None, Some(nia), Some(ifa), Some(bfa)];
+        let uda = wallet
+            .issue_asset_uda(s!("UDA"), s!("Uda"), None, 0, None, vec![])
+            .unwrap()
+            .asset_id;
+        let cfa = wallet
+            .issue_asset_cfa(s!("Cfa"), None, 0, vec![100], None)
+            .unwrap()
+            .asset_id;
+        let assets = [
+            None,
+            Some(nia),
+            Some(ifa),
+            Some(bfa),
+            Some(uda.clone()),
+            Some(cfa),
+        ];
         use Assignment::*;
         let fungible = Fungible(66);
         let ok = |a: &Assignment| Some(a.clone());
-        // the expected assignment for no asset, NIA, IFA and BFA; `None` is refused
+        // the expected assignment for no asset, NIA, IFA, BFA, UDA and CFA; `None` is refused
         let table = [
             (
                 fungible.clone(),
-                [ok(&fungible), ok(&fungible), ok(&fungible), ok(&fungible)],
+                [
+                    ok(&fungible),
+                    ok(&fungible),
+                    ok(&fungible),
+                    ok(&fungible),
+                    None,
+                    ok(&fungible),
+                ],
             ),
-            (Any, [ok(&Any), ok(&Fungible(0)), ok(&Any), ok(&Any)]),
+            (
+                Any,
+                [
+                    ok(&Any),
+                    ok(&Fungible(0)),
+                    ok(&Any),
+                    ok(&Any),
+                    ok(&NonFungible),
+                    ok(&Fungible(0)),
+                ],
+            ),
             (
                 InflationRight(66),
-                [None, None, ok(&InflationRight(66)), None],
+                [None, None, ok(&InflationRight(66)), None, None, None],
             ),
-            (LinkRight, [None, None, ok(&LinkRight), ok(&LinkRight)]),
-            (MintRight, [None, None, None, ok(&MintRight)]),
-            (NonFungible, [None, None, None, None]),
+            (
+                LinkRight,
+                [None, None, ok(&LinkRight), ok(&LinkRight), None, None],
+            ),
+            (MintRight, [None, None, None, ok(&MintRight), None, None]),
+            (
+                NonFungible,
+                [None, None, None, None, ok(&NonFungible), None],
+            ),
         ];
+        // a UDA request has no amount
+        for policy in [ReceiveAmountPolicy::Exact, ReceiveAmountPolicy::AtLeast] {
+            for blind in [true, false] {
+                let res = receive(
+                    &mut wallet,
+                    online,
+                    &server,
+                    blind,
+                    Some(uda.clone()),
+                    NonFungible,
+                    policy,
+                );
+                assert!(matches!(res, Err(Error::NoReceiveAmount)), "{res:?}");
+            }
+        }
         for (request, expected) in table {
             for (asset_id, expected) in assets.iter().zip(expected) {
                 for blind in [true, false] {
@@ -7832,6 +7881,11 @@ mod receive_expiration_tests {
                     let data = res.unwrap_or_else(|e| panic!("{case}: {e:?}"));
                     let invoice = Invoice::new(data.invoice).unwrap();
                     assert_eq!(invoice.invoice_data().assignment, expected, "{case}");
+                    assert_eq!(
+                        invoice.invoice_data().assignment_name.as_deref(),
+                        expected.state_name(),
+                        "{case}"
+                    );
                     let transfer = wallet
                         .database
                         .iter_transfers()
@@ -8048,7 +8102,7 @@ pub(crate) mod export_contract_tests {
             bitcoin_network: BitcoinNetwork::Regtest,
             database_type: DatabaseType::Sqlite,
             max_allocations_per_utxo: 5,
-            supported_schemas: vec![AssetSchema::Nia, AssetSchema::Ifa, AssetSchema::Bfa],
+            supported_schemas: AssetSchema::VALUES.to_vec(),
             allow_reckless_schemas: false,
             address_reuse_vanilla: false,
             address_reuse_colored_auto: false,

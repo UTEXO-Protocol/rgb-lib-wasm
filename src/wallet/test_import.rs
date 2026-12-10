@@ -793,8 +793,16 @@ async fn color_and_consign(a: &mut Wallet, asset_id: &str, amount: u64) -> (Vec<
     (bytes, psbt.unsigned_tx.compute_txid().to_string(), vout)
 }
 
-/// Check that the stock has the seal with blinding 777 and the `amount` that `opid` pays to it.
-fn assert_received(w: &Wallet, asset_id: &str, txid: &str, vout: u32, opid: OpId, amount: u64) {
+/// Check that the stock has the seal with blinding 777 and the `assignment` that `opid` pays to
+/// it. An issued UDA token has index 0 and fraction 1.
+fn assert_received(
+    w: &Wallet,
+    asset_id: &str,
+    txid: &str,
+    vout: u32,
+    opid: OpId,
+    assignment: Assignment,
+) {
     let runtime = w.rgb_runtime().unwrap();
     let seal = GraphSeal::with_blinded_vout(vout, 777);
     assert_eq!(
@@ -814,7 +822,17 @@ fn assert_received(w: &Wallet, asset_id: &str, txid: &str, vout: u32, opid: OpId
         .collect();
     assert_eq!(assigned.len(), 1);
     assert_eq!(assigned[0].0.op, opid);
-    assert!(matches!(&assigned[0].1, AllocatedState::Amount(a) if a.as_u64() == amount));
+    let stored = match &assigned[0].1 {
+        AllocatedState::Amount(a) => Assignment::Fungible(a.as_u64()),
+        AllocatedState::Data(d) => {
+            let allocation = rgbstd::Allocation::from(d.clone());
+            assert_eq!(u32::from(allocation.token_index()), 0);
+            assert_eq!(amplify::Wrapper::to_inner(&allocation.fraction()), 1);
+            Assignment::NonFungible
+        }
+        AllocatedState::Void => Assignment::Any,
+    };
+    assert_eq!(stored, assignment);
 }
 
 #[wasm_bindgen_test]
@@ -825,7 +843,8 @@ async fn accept_transfer_consignment_success() {
         .issue_asset_nia(s("NIA"), s("Fixed"), 0, vec![1000])
         .unwrap()
         .asset_id;
-    let (mut c, c_on) = online_wallet(vec![AssetSchema::Nia]).await;
+    let (mut c, c_on) =
+        online_wallet(vec![AssetSchema::Nia, AssetSchema::Uda, AssetSchema::Cfa]).await;
     let (bytes, txid, vout) = color_and_consign(&mut a, &asset_id, 1000).await;
     let opid = known_transitions(&RgbTransfer::load(&bytes[..]).unwrap(), &txid)[0].opid;
 
@@ -851,7 +870,45 @@ async fn accept_transfer_consignment_success() {
     let after = state(&c);
     assert_eq!(after["db"], before["db"]);
     assert_eq!(after["media"], before["media"]);
-    assert_received(&c, &asset_id, &txid, vout, opid, 1000);
+    assert_received(&c, &asset_id, &txid, vout, opid, Assignment::Fungible(1000));
+
+    // UDA and CFA
+    let (mut u, _u_on) = funded_wallet(wallet_data(vec![AssetSchema::Uda]), 1).await;
+    let uda = u
+        .issue_asset_uda(
+            s("UDA"),
+            s("Uda"),
+            None,
+            0,
+            Some(b"uda media".to_vec()),
+            vec![b"uda att".to_vec()],
+        )
+        .unwrap()
+        .asset_id;
+    let (mut f, _f_on) = funded_wallet(wallet_data(vec![AssetSchema::Cfa]), 1).await;
+    let cfa = f
+        .issue_asset_cfa(s("Cfa"), None, 0, vec![1000], Some(b"cfa media".to_vec()))
+        .unwrap()
+        .asset_id;
+    let before = state(&c);
+    for (w, asset_id, amount, assignment, n_media) in [
+        (&mut u, &uda, 1, Assignment::NonFungible, 2),
+        (&mut f, &cfa, 1000, Assignment::Fungible(1000), 1),
+    ] {
+        let (bytes, txid, vout) = color_and_consign(w, asset_id, amount).await;
+        let opid = known_transitions(&RgbTransfer::load(&bytes[..]).unwrap(), &txid)[0].opid;
+        let (_, assignments, media) = c
+            .accept_transfer_consignment(c_on.clone(), &bytes, txid.clone(), vout, 777)
+            .await
+            .unwrap();
+        assert_eq!(assignments, vec![assignment.clone()]);
+        assert_eq!(media, media_digests(w, asset_id));
+        assert_eq!(media.len(), n_media);
+        assert_received(&c, asset_id, &txid, vout, opid, assignment);
+    }
+    let after = state(&c);
+    assert_eq!(after["db"], before["db"]);
+    assert_eq!(after["media"], before["media"]);
 
     let mut c2 = Wallet::new(c.get_wallet_data(), c.get_keys())
         .await
@@ -935,5 +992,5 @@ async fn accept_transfer_consignment_reject_list() {
     serve_reject_list(&url, &format!("{issuance}\n!{received}"));
     let (_, assignments, _) = accept(&mut c, &bytes, &txid).await.unwrap();
     assert_eq!(assignments, vec![Assignment::Fungible(1000)]);
-    assert_received(&c, &asset_id, &txid, vout, opid, 1000);
+    assert_received(&c, &asset_id, &txid, vout, opid, Assignment::Fungible(1000));
 }

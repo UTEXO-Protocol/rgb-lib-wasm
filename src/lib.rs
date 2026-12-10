@@ -6,8 +6,8 @@
 //! ## Wallet
 //! The main component of the library is the [`Wallet`](wallet::Wallet).
 //!
-//! It allows to create and operate an RGB wallet that can issue, send and receive NIA, IFA and
-//! BFA assets. It can also issue UDA and CFA assets, but it cannot yet send or receive them.
+//! It allows to create and operate an RGB wallet that can issue, send and receive NIA, UDA, CFA,
+//! IFA and BFA assets.
 //! The library also manages UTXOs and asset allocations.
 //!
 //! ## Backend

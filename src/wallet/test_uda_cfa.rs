@@ -9,9 +9,10 @@ use super::test_bfa::utils::{
     PROXY_URL, blind_rcv, default_rcv_expiration, go_online_options, poll_until, recipient,
     refresh, transport_endpoint,
 };
-use super::test_bfa::{funded_wallet, send, wallet_data};
+use super::test_bfa::{funded_wallet, s, send, settle_both, wallet_data};
 use super::test_import::{last_operation, media_digests, offline_issuer, online_wallet};
 use super::test_send::{begin_map, invoice, issue};
+use crate::ColoringType;
 use crate::ConsignmentExt;
 use crate::encryption::sha256_digest;
 use crate::keys::restore_keys;
@@ -254,6 +255,7 @@ async fn nia_with_other_schema_wallets() {
 
 const AMOUNT: u64 = 666;
 const PNG: &[u8] = include_bytes!("../../tests/fixtures/media/qrcode.png");
+const TEXT: &[u8] = b"rgb-lib-wasm media\n";
 
 fn digest(bytes: &[u8]) -> String {
     hex::encode(sha256_digest(bytes))
@@ -1045,4 +1047,553 @@ async fn save_new_asset_uda_cfa() {
         assert!(!r.media.borrow().contains_key(&digest(ATT_TXT)));
         assert!(!r.media.borrow().contains_key(&digest(PNG)));
     }
+}
+
+const TICKER: &str = "TICKER";
+const NAME: &str = "asset name";
+const DETAILS: &str = "details with ℧nicode characters";
+const FAKE_OUTPOINT: &str = "e5a3e577309df31bd606f48049049d2e1e02b048206ba232944fcc053a176ccb:0";
+
+fn uda_cfa_data() -> (crate::wallet::WalletData, SinglesigKeys) {
+    wallet_data(vec![AssetSchema::Nia, AssetSchema::Uda, AssetSchema::Cfa])
+}
+
+/// The transfer of the wallet that `txid` pays.
+fn transfer_by(w: &Wallet, txid: &str) -> crate::wallet::Transfer {
+    w.list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.txid.as_deref() == Some(txid))
+        .unwrap()
+}
+
+fn balance(settled: u64, future: u64, spendable: u64) -> crate::wallet::Balance {
+    crate::wallet::Balance {
+        settled,
+        future,
+        spendable,
+    }
+}
+
+#[wasm_bindgen_test]
+async fn invoice_uda_cfa() {
+    use crate::ReceiveAmountPolicy::{self, *};
+    let mut w = offline_issuer(vec![AssetSchema::Nia, AssetSchema::Uda, AssetSchema::Cfa]).await;
+    let uda = w
+        .issue_asset_uda(s("UDA"), s("Uda"), None, 0, None, vec![])
+        .unwrap()
+        .asset_id;
+    let cfa = w
+        .issue_asset_cfa(s("Cfa"), None, 0, vec![100], None)
+        .unwrap()
+        .asset_id;
+    let exp = default_rcv_expiration();
+    // out of band, so no wallet goes online
+    let rcv = async |w: &mut Wallet,
+                     asset_id: &str,
+                     assignment: Assignment,
+                     policy: ReceiveAmountPolicy,
+                     quota: Option<u32>| {
+        w.blind_receive(
+            None,
+            Some(asset_id.to_string()),
+            assignment,
+            policy,
+            exp,
+            vec![],
+            1,
+            None,
+            quota,
+        )
+        .await
+    };
+
+    let mut uda_recipient_id = None;
+    for (asset_id, expected) in [
+        (&uda, Assignment::NonFungible),
+        (&cfa, Assignment::Fungible(0)),
+    ] {
+        let data = rcv(&mut w, asset_id, Assignment::Any, Whatever, None)
+            .await
+            .unwrap();
+        let invoice = crate::wallet::Invoice::new(data.invoice.clone())
+            .unwrap()
+            .invoice_data();
+        assert_eq!(invoice.assignment, expected);
+        assert_eq!(invoice.assignment_name.as_deref(), Some("assetOwner"));
+        let decoded = crate::RgbInvoice::from_str(&data.invoice).unwrap();
+        assert!(decoded.assignment_state.is_none());
+        uda_recipient_id.get_or_insert(data.recipient_id);
+    }
+    let res = rcv(&mut w, &cfa, Assignment::NonFungible, Whatever, None).await;
+    assert!(matches!(res, Err(Error::InvalidAssignment)), "{res:?}");
+    for policy in [Exact, AtLeast] {
+        let res = rcv(&mut w, &uda, Assignment::NonFungible, policy, None).await;
+        assert!(matches!(res, Err(Error::NoReceiveAmount)), "{res:?}");
+    }
+
+    // an invoice with a data state
+    let sid = SchemaId::from(AssetSchema::Uda);
+    let invoice =
+        crate::wallet::Invoice::new(format!("rgb:~/{sid:-#}/1@0/{}", uda_recipient_id.unwrap()))
+            .unwrap();
+    assert_eq!(invoice.invoice_data().assignment, Assignment::NonFungible);
+
+    for asset_id in [&uda, &cfa] {
+        let res = rcv(&mut w, asset_id, Assignment::Any, Whatever, Some(2)).await;
+        assert!(matches!(res, Err(Error::InvalidQuota { .. })), "{res:?}");
+        let address = w.get_address().unwrap();
+        let res = w
+            .witness_receive(
+                None,
+                Some(asset_id.clone()),
+                Assignment::Any,
+                Whatever,
+                exp,
+                vec![],
+                1,
+                None,
+                Some(1),
+                Some(address),
+            )
+            .await;
+        assert!(
+            matches!(res, Err(Error::UnsupportedAddressReuse { .. })),
+            "{res:?}"
+        );
+    }
+}
+
+// rgb-lib send_received_uda_success and receive_uda_with_preview_and_reserves
+#[wasm_bindgen_test]
+async fn send_received_uda_success() {
+    use crate::{
+        Details, MediaType, Name, RgbEmbeddedMedia, RgbProofOfReserves, Ticker, TokenData,
+        TokenIndex,
+    };
+    use amplify::confinement::Confined;
+    let _reset = super::test_send::ResetMocks;
+    let (mut a, a_on) = funded_wallet(uda_cfa_data(), 3).await;
+    let (mut b, b_on) = funded_wallet(uda_cfa_data(), 3).await;
+    let (mut c, c_on) = funded_wallet(uda_cfa_data(), 3).await;
+    // the primary media and the attachments go through the issuer's media store
+    let (media_att, _) = a.file_details(TEXT, "media").unwrap();
+    let (png_att, _) = a.file_details(PNG, "attachments[0]").unwrap();
+    let (text_att, _) = a.file_details(TEXT, "attachments[1]").unwrap();
+    super::offline::MOCK_TOKEN_DATA.set(Some(TokenData {
+        index: TokenIndex::from_inner(7),
+        ticker: Some(Ticker::from(TICKER)),
+        name: Some(Name::from(NAME)),
+        details: Some(Details::from(DETAILS)),
+        preview: Some(RgbEmbeddedMedia {
+            ty: MediaType::with("text/plain"),
+            data: Confined::try_from(vec![1, 3, 9]).unwrap(),
+        }),
+        media: Some(media_att),
+        attachments: Confined::try_from(std::collections::BTreeMap::from([
+            (0, png_att),
+            (1, text_att),
+        ]))
+        .unwrap(),
+        reserves: Some(RgbProofOfReserves {
+            utxo: rgbstd::Outpoint::from_str(FAKE_OUTPOINT).unwrap(),
+            proof: Confined::try_from(vec![2, 4, 6, 10]).unwrap(),
+        }),
+    }));
+    let uda = a
+        .issue_asset_uda(s(TICKER), s(NAME), Some(s(DETAILS)), 0, None, vec![])
+        .unwrap()
+        .asset_id;
+    assert!(
+        a.database
+            .get_asset(uda.clone())
+            .unwrap()
+            .unwrap()
+            .media_idx
+            .is_none()
+    );
+
+    let txid = send(&mut a, &a_on, &mut b, &b_on, &uda, Assignment::NonFungible).await;
+    settle_both(&mut a, &a_on, &mut b, &b_on).await;
+    let (sent, received) = (transfer_by(&a, &txid), transfer_by(&b, &txid));
+    assert_eq!(sent.assignments, vec![]);
+    assert_eq!(received.assignments, vec![Assignment::NonFungible]);
+    assert_eq!(sent.status, TransferStatus::Settled);
+    assert_eq!(received.status, TransferStatus::Settled);
+
+    // a witness receive with no asset
+    let rcv = super::test_bfa::utils::witness_rcv(
+        &mut c,
+        &c_on,
+        None,
+        Assignment::Any,
+        default_rcv_expiration(),
+        vec![transport_endpoint(PROXY_URL)],
+    )
+    .await
+    .unwrap();
+    let r = crate::wallet::Recipient {
+        assignment: Assignment::NonFungible,
+        ..recipient(&rcv.recipient_id, 1, Some(1000), PROXY_URL)
+    };
+    let txid = super::test_bfa::send_recipients(&mut b, &b_on, &uda, vec![r]).await;
+    settle_both(&mut b, &b_on, &mut c, &c_on).await;
+    let (sent, received) = (transfer_by(&b, &txid), transfer_by(&c, &txid));
+    assert_eq!(sent.assignments, vec![]);
+    assert_eq!(received.assignments, vec![Assignment::NonFungible]);
+    assert_eq!(sent.status, TransferStatus::Settled);
+    assert_eq!(received.status, TransferStatus::Settled);
+
+    let assets = c.list_assets(vec![AssetSchema::Uda]).unwrap().uda.unwrap();
+    assert_eq!(assets.len(), 1);
+    let asset = &assets[0];
+    assert_eq!(asset.asset_id, uda);
+    assert_eq!(asset.name, NAME);
+    assert_eq!(asset.details.as_deref(), Some(DETAILS));
+    assert_eq!(asset.precision, 0);
+    assert_eq!(asset.balance, balance(1, 1, 1));
+    let token = asset.token.as_ref().unwrap();
+    assert_eq!(token.index, 7);
+    assert_eq!(token.ticker.as_deref(), Some(TICKER));
+    assert_eq!(token.name.as_deref(), Some(NAME));
+    assert_eq!(token.details.as_deref(), Some(DETAILS));
+    assert!(token.embedded_media);
+    assert!(token.reserves);
+    assert!(
+        c.database
+            .get_asset(uda.clone())
+            .unwrap()
+            .unwrap()
+            .media_idx
+            .is_none()
+    );
+    let received = |media: &Media, mime: &str, bytes: &[u8]| {
+        assert_eq!(media.mime, mime);
+        assert_eq!(media.digest, digest(bytes));
+        assert_eq!(c.media.borrow().get(&media.digest).unwrap(), bytes);
+    };
+    received(token.media.as_ref().unwrap(), "text/plain", TEXT);
+    assert_eq!(token.attachments.len(), 2);
+    received(&token.attachments[&0], "image/png", PNG);
+    received(&token.attachments[&1], "text/plain", TEXT);
+
+    let meta = c.get_asset_metadata(uda.clone()).unwrap();
+    assert_eq!(meta.asset_schema, AssetSchema::Uda);
+    assert_eq!(meta.initial_supply, 1);
+    assert_eq!(meta.ticker.as_deref(), Some(TICKER));
+    let token = meta.token.unwrap();
+    let preview = token.embedded_media.unwrap();
+    assert_eq!(preview.mime, "text/plain");
+    assert_eq!(preview.data, vec![1, 3, 9]);
+    let reserves = token.reserves.unwrap();
+    assert_eq!(reserves.utxo.to_string(), FAKE_OUTPOINT);
+    assert_eq!(reserves.proof, vec![2, 4, 6, 10]);
+    let cid = rgbstd::ContractId::from_str(&uda).unwrap();
+    let allocations: Vec<rgbstd::Allocation> = c
+        .rgb_runtime()
+        .unwrap()
+        .contract_wrapper::<schemata::UniqueDigitalAsset>(cid)
+        .unwrap()
+        .allocations(rgbstd::contract::FilterIncludeAll)
+        .map(|a| rgbstd::Allocation::from(a.unwrap().state))
+        .collect();
+    assert!(!allocations.is_empty());
+    for allocation in allocations {
+        assert_eq!(u32::from(allocation.token_index()), 7);
+        assert_eq!(allocation.fraction().to_inner(), 1);
+    }
+
+    // the send back
+    send(&mut c, &c_on, &mut a, &a_on, &uda, Assignment::NonFungible).await;
+    settle_both(&mut c, &c_on, &mut a, &a_on).await;
+    assert_eq!(a.get_asset_balance(uda.clone()).unwrap(), balance(1, 1, 1));
+    assert_eq!(c.get_asset_balance(uda).unwrap(), balance(0, 0, 0));
+}
+
+/// The only CFA allocation on the change UTXOs of a send.
+async fn cfa_change(w: &mut Wallet, asset_id: &str, change_utxos: &[Outpoint]) -> Assignment {
+    let allocations: Vec<_> = w
+        .list_unspents(None, true, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|u| change_utxos.contains(&u.utxo.outpoint))
+        .flat_map(|u| u.rgb_allocations)
+        .filter(|a| a.asset_id.as_deref() == Some(asset_id))
+        .collect();
+    assert_eq!(allocations.len(), 1);
+    allocations[0].assignment.clone()
+}
+
+// rgb-lib send_received_cfa_success
+#[wasm_bindgen_test]
+async fn send_received_cfa_success() {
+    let (mut a, a_on) = funded_wallet(uda_cfa_data(), 3).await;
+    let (mut b, b_on) = funded_wallet(uda_cfa_data(), 3).await;
+    let (mut c, c_on) = funded_wallet(uda_cfa_data(), 3).await;
+    let cfa = a
+        .issue_asset_cfa(s(NAME), Some(s(DETAILS)), 0, vec![600], Some(TEXT.to_vec()))
+        .unwrap()
+        .asset_id;
+
+    let txid = send(&mut a, &a_on, &mut b, &b_on, &cfa, Assignment::Fungible(66)).await;
+    settle_both(&mut a, &a_on, &mut b, &b_on).await;
+    let (sent, received) = (transfer_by(&a, &txid), transfer_by(&b, &txid));
+    assert_eq!(sent.assignments, vec![Assignment::Fungible(534)]);
+    assert_eq!(received.assignments, vec![Assignment::Fungible(66)]);
+    assert_eq!(sent.status, TransferStatus::Settled);
+    assert_eq!(received.status, TransferStatus::Settled);
+    assert!(!sent.change_utxos.is_empty());
+    assert_eq!(
+        cfa_change(&mut a, &cfa, &sent.change_utxos).await,
+        Assignment::Fungible(534)
+    );
+
+    let txid = send(&mut b, &b_on, &mut c, &c_on, &cfa, Assignment::Fungible(7)).await;
+    settle_both(&mut b, &b_on, &mut c, &c_on).await;
+    let sent = transfer_by(&b, &txid);
+    assert_eq!(sent.assignments, vec![Assignment::Fungible(59)]);
+    assert_eq!(
+        transfer_by(&c, &txid).assignments,
+        vec![Assignment::Fungible(7)]
+    );
+    assert!(!sent.change_utxos.is_empty());
+    assert_eq!(
+        cfa_change(&mut b, &cfa, &sent.change_utxos).await,
+        Assignment::Fungible(59)
+    );
+    let assets = c.list_assets(vec![AssetSchema::Cfa]).unwrap().cfa.unwrap();
+    assert_eq!(assets.len(), 1);
+    assert_eq!(assets[0].asset_id, cfa);
+    assert_eq!(assets[0].name, NAME);
+    assert_eq!(assets[0].details.as_deref(), Some(DETAILS));
+    assert_eq!(assets[0].precision, 0);
+    assert_eq!(assets[0].balance, balance(7, 7, 7));
+    let media = assets[0].media.as_ref().unwrap();
+    assert_eq!(media.mime, "text/plain");
+    assert_eq!(media.digest, digest(TEXT));
+    assert_eq!(c.media.borrow().get(&media.digest).unwrap(), TEXT);
+}
+
+// rgb-lib receive_multiple_different_assets_success
+#[wasm_bindgen_test]
+async fn send_nia_cfa_one_batch() {
+    let (mut a, a_on) = funded_wallet(uda_cfa_data(), 3).await;
+    let (mut b, b_on) = funded_wallet(uda_cfa_data(), 3).await;
+    let nia = a
+        .issue_asset_nia(s(TICKER), s(NAME), 0, vec![AMOUNT])
+        .unwrap()
+        .asset_id;
+    let cfa = a
+        .issue_asset_cfa(s("NAME2"), Some(s(DETAILS)), 0, vec![AMOUNT * 2], None)
+        .unwrap()
+        .asset_id;
+    let mut rcv = vec![];
+    for _ in 0..2 {
+        rcv.push(invoice(&mut b, &b_on, Assignment::Any, &[PROXY_URL]).await);
+    }
+    let sent = [(&nia, &rcv[0], 66), (&cfa, &rcv[1], 33)];
+    let recipient_map = sent
+        .iter()
+        .map(|(asset_id, id, amount)| {
+            (
+                asset_id.to_string(),
+                vec![recipient(id, *amount, None, PROXY_URL)],
+            )
+        })
+        .collect();
+    let psbt = begin_map(&mut a, &a_on, recipient_map, false)
+        .await
+        .unwrap();
+    let signed = a.sign_psbt(psbt, None).unwrap();
+    let txid = a.send_end(a_on.clone(), signed).await.unwrap().txid;
+
+    let sender_transfers = |a: &Wallet| -> Vec<crate::wallet::Transfer> {
+        a.list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.txid.as_deref() == Some(&txid) && t.kind == TransferKind::Send)
+            .collect()
+    };
+    let sends = sender_transfers(&a);
+    assert_eq!(sends.len(), 2);
+    assert_eq!(sends[0].change_utxos, sends[1].change_utxos);
+    assert!(!sends[0].change_utxos.is_empty());
+    // the sender's batch and the receiver's two receives are user-driven
+    let batch = sends[0].batch_transfer_idx;
+    let sent_ats: Vec<_> = a
+        .database
+        .iter_asset_transfers()
+        .unwrap()
+        .into_iter()
+        .filter(|at| at.batch_transfer_idx == batch)
+        .collect();
+    let rcv_ats = b.database.iter_asset_transfers().unwrap();
+    assert_eq!((sent_ats.len(), rcv_ats.len()), (2, 2));
+    assert!(sent_ats.iter().chain(&rcv_ats).all(|at| at.user_driven));
+    assert!(rcv_ats.iter().all(|at| at.asset_id.is_none()));
+
+    // no ACK before refresh
+    let ack = |w: &Wallet, id: &str, incoming: bool| {
+        w.database
+            .iter_transfers()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.incoming == incoming && t.recipient_id.as_deref() == Some(id))
+            .unwrap()
+            .ack
+    };
+    for (_, id, _) in sent {
+        let r = super::test_bfa::utils::transfer_of(&b, id);
+        assert_eq!(r.status, TransferStatus::WaitingCounterparty);
+        assert_eq!(ack(&b, id, true), None);
+        assert_eq!(ack(&a, id, false), None);
+    }
+    assert!(
+        sends
+            .iter()
+            .all(|t| t.status == TransferStatus::WaitingCounterparty)
+    );
+
+    // refresh with no mining: the receiver sees the broadcast on its second refresh
+    for receiver in [true, false, true] {
+        let (w, on) = if receiver {
+            (&mut b, &b_on)
+        } else {
+            (&mut a, &a_on)
+        };
+        w.full_sync(on.clone()).await.unwrap();
+        w.refresh(on.clone(), None, vec![], false).await.unwrap();
+    }
+    for (asset_id, id, amount) in sent {
+        let r = super::test_bfa::utils::transfer_of(&b, id);
+        assert_eq!(r.status, TransferStatus::WaitingConfirmations);
+        assert_eq!(r.kind, TransferKind::ReceiveBlind);
+        assert_eq!(r.requested_assignment, Some(Assignment::Any));
+        assert_eq!(r.assignments, vec![Assignment::Fungible(amount)]);
+        assert!(r.change_utxos.is_empty());
+        let s = sender_transfers(&a)
+            .into_iter()
+            .find(|t| t.recipient_id.as_deref() == Some(id.as_str()))
+            .unwrap();
+        assert_eq!(s.status, TransferStatus::WaitingConfirmations);
+        assert_eq!(s.requested_assignment, Some(Assignment::Fungible(amount)));
+        assert_eq!(ack(&a, id, false), Some(true));
+        assert_eq!(
+            b.get_asset_balance(asset_id.to_string()).unwrap(),
+            balance(0, amount, 0)
+        );
+    }
+    let assets = b.list_assets(vec![]).unwrap();
+    let (nias, cfas) = (assets.nia.unwrap(), assets.cfa.unwrap());
+    assert_eq!((nias.len(), cfas.len()), (1, 1));
+    assert_eq!(nias[0].asset_id, nia);
+    assert_eq!(nias[0].ticker, TICKER);
+    assert_eq!(nias[0].name, NAME);
+    assert_eq!(cfas[0].asset_id, cfa);
+    assert_eq!(cfas[0].name, "NAME2");
+    assert_eq!(cfas[0].details.as_deref(), Some(DETAILS));
+    assert_eq!(cfas[0].precision, 0);
+    assert_eq!(cfas[0].media, None);
+
+    settle_both(&mut a, &a_on, &mut b, &b_on).await;
+    for (asset_id, id, amount) in sent {
+        assert_eq!(
+            super::test_bfa::utils::transfer_of(&b, id).status,
+            TransferStatus::Settled
+        );
+        assert_eq!(
+            b.get_asset_balance(asset_id.to_string()).unwrap(),
+            balance(amount, amount, amount)
+        );
+    }
+    let sends = sender_transfers(&a);
+    assert!(sends.iter().all(|t| t.status == TransferStatus::Settled));
+    let unspents = a.list_unspents(None, true, true).await.unwrap();
+    assert!(
+        unspents
+            .iter()
+            .any(|u| sends[0].change_utxos.contains(&u.utxo.outpoint))
+    );
+    assert_eq!(
+        a.get_asset_balance(nia).unwrap(),
+        balance(AMOUNT - 66, AMOUNT - 66, AMOUNT - 66)
+    );
+    assert_eq!(
+        a.get_asset_balance(cfa).unwrap(),
+        balance(AMOUNT * 2 - 33, AMOUNT * 2 - 33, AMOUNT * 2 - 33)
+    );
+}
+
+// a send of one asset moves the UDA and the CFA on the same UTXO intact
+#[wasm_bindgen_test]
+async fn extra_cfa_uda_move_intact() {
+    let (mut a, a_on) = funded_wallet(uda_cfa_data(), 1).await;
+    let (mut b, b_on) = funded_wallet(uda_cfa_data(), 3).await;
+    let nia = a
+        .issue_asset_nia(s("NIA"), s(NAME), 0, vec![1000])
+        .unwrap()
+        .asset_id;
+    let cfa = a
+        .issue_asset_cfa(s(NAME), None, 0, vec![1000], None)
+        .unwrap()
+        .asset_id;
+    let uda = a
+        .issue_asset_uda(s(TICKER), s(NAME), None, 0, None, vec![])
+        .unwrap()
+        .asset_id;
+    let start = outpoints_of(&mut a, &nia).await;
+    assert_eq!(start.len(), 1);
+    assert_eq!(outpoints_of(&mut a, &cfa).await, start);
+    assert_eq!(outpoints_of(&mut a, &uda).await, start);
+    super::test_bfa::add_utxos(&mut a, &a_on, 2, None).await;
+
+    let txid = send(&mut a, &a_on, &mut b, &b_on, &nia, Assignment::Fungible(1)).await;
+    // only the NIA is user-driven, the extra assets go from input to change
+    let batch = transfer_by(&a, &txid).batch_transfer_idx;
+    let ats: Vec<_> = a
+        .database
+        .iter_asset_transfers()
+        .unwrap()
+        .into_iter()
+        .filter(|at| at.batch_transfer_idx == batch)
+        .collect();
+    assert_eq!(ats.len(), 3);
+    let colorings = a.database.iter_colorings().unwrap();
+    for (asset_id, user_driven, extra) in [
+        (&nia, true, None),
+        (&cfa, false, Some(Assignment::Fungible(1000))),
+        (&uda, false, Some(Assignment::NonFungible)),
+    ] {
+        let at = ats
+            .iter()
+            .find(|at| at.asset_id.as_deref() == Some(asset_id.as_str()))
+            .unwrap();
+        assert_eq!(at.user_driven, user_driven);
+        let Some(assignment) = extra else { continue };
+        let found: Vec<_> = colorings
+            .iter()
+            .filter(|c| c.asset_transfer_idx == at.idx)
+            .map(|c| (c.r#type, c.assignment.clone()))
+            .collect();
+        assert_eq!(found.len(), 2);
+        for ty in [ColoringType::Input, ColoringType::Change] {
+            assert!(found.contains(&(ty, assignment.clone())), "{found:?}");
+        }
+    }
+    settle_both(&mut a, &a_on, &mut b, &b_on).await;
+    let moved = outpoints_of(&mut a, &uda).await;
+    assert_eq!(moved.len(), 1);
+    assert_ne!(moved, start);
+    assert_eq!(outpoints_of(&mut a, &cfa).await, moved);
+    assert_eq!(
+        cfa_change(&mut a, &cfa, &moved).await,
+        Assignment::Fungible(1000)
+    );
+    assert_eq!(a.get_asset_balance(cfa).unwrap(), balance(1000, 1000, 1000));
+    assert_eq!(a.get_asset_balance(uda.clone()).unwrap(), balance(1, 1, 1));
+
+    send(&mut a, &a_on, &mut b, &b_on, &uda, Assignment::NonFungible).await;
+    settle_both(&mut a, &a_on, &mut b, &b_on).await;
+    assert_eq!(b.get_asset_balance(uda).unwrap(), balance(1, 1, 1));
 }

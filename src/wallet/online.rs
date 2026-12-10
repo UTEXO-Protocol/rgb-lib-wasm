@@ -4241,7 +4241,8 @@ impl Wallet {
                     Assignment::InflationRight(amt) => (OS_INFLATION, Amount::from(*amt).into()),
                     Assignment::LinkRight => (OS_LINK, AllocatedState::Void),
                     Assignment::MintRight => (OS_MINT, AllocatedState::Void),
-                    _ => unreachable!(),
+                    Assignment::NonFungible => (OS_ASSET, main_inputs[0].1.clone()),
+                    Assignment::Any => unreachable!(),
                 };
                 asset_transition_builder = add_or_side_output(
                     asset_transition_builder,
@@ -9179,22 +9180,11 @@ impl Wallet {
         recipient_vout: &mut u32,
         mint: bool,
     ) -> Result<LocalRecipient, Error> {
-        match (&recipient.assignment, schema) {
-            (Assignment::Fungible(amt), AssetSchema::Nia | AssetSchema::Ifa | AssetSchema::Bfa) => {
-                if *amt == 0 {
-                    return Err(Error::InvalidAmountZero);
-                }
-            }
-            (Assignment::InflationRight(amt), AssetSchema::Ifa) => {
-                if *amt == 0 {
-                    return Err(Error::InvalidAmountZero);
-                }
-            }
-            (Assignment::LinkRight, AssetSchema::Ifa | AssetSchema::Bfa) => {}
-            (Assignment::MintRight, AssetSchema::Bfa) => {}
-            _ => {
-                return Err(Error::InvalidAssignment);
-            }
+        if !schema.supports_assignment(&recipient.assignment) {
+            return Err(Error::InvalidAssignment);
+        }
+        if recipient.assignment.amount() == Some(0) {
+            return Err(Error::InvalidAmountZero);
         }
         let xchainnet_beneficiary = XChainNet::<Beneficiary>::from_str(&recipient.recipient_id)
             .map_err(|_| Error::InvalidRecipientID)?;
@@ -23175,21 +23165,66 @@ mod recipient_checks_tests {
     }
 
     #[test]
-    fn uda_recipient_refuses_other_assignments() {
+    fn parse_recipient_checks_schema_first() {
+        use Assignment::*;
         let now_ts = now().unix_timestamp();
         let mut wallet = make_test_wallet();
         let mut r = valid_recipient(&mut wallet, s!("rpc://127.0.0.1:1/json-rpc"), now_ts);
-        for assignment in [
-            Assignment::Fungible(0),
-            Assignment::Fungible(1),
-            Assignment::InflationRight(1),
-            Assignment::LinkRight,
-            Assignment::MintRight,
+        for (schema, assignment, expected) in [
+            (
+                AssetSchema::Uda,
+                Fungible(0),
+                Some(Error::InvalidAssignment),
+            ),
+            (
+                AssetSchema::Uda,
+                Fungible(1),
+                Some(Error::InvalidAssignment),
+            ),
+            (
+                AssetSchema::Uda,
+                InflationRight(1),
+                Some(Error::InvalidAssignment),
+            ),
+            (AssetSchema::Uda, LinkRight, Some(Error::InvalidAssignment)),
+            (AssetSchema::Uda, MintRight, Some(Error::InvalidAssignment)),
+            (AssetSchema::Uda, NonFungible, None),
+            (
+                AssetSchema::Cfa,
+                Fungible(0),
+                Some(Error::InvalidAmountZero),
+            ),
+            (AssetSchema::Cfa, Fungible(1), None),
+            (
+                AssetSchema::Cfa,
+                NonFungible,
+                Some(Error::InvalidAssignment),
+            ),
+            (
+                AssetSchema::Cfa,
+                InflationRight(1),
+                Some(Error::InvalidAssignment),
+            ),
+            (
+                AssetSchema::Cfa,
+                InflationRight(0),
+                Some(Error::InvalidAssignment),
+            ),
+            (
+                AssetSchema::Ifa,
+                InflationRight(0),
+                Some(Error::InvalidAmountZero),
+            ),
+            (
+                AssetSchema::Nia,
+                NonFungible,
+                Some(Error::InvalidAssignment),
+            ),
         ] {
             r.assignment = assignment;
             let result = wallet._parse_recipient(
                 &r,
-                AssetSchema::Uda,
+                schema,
                 wallet.bitcoin_network().into(),
                 &crate::encryption::gen_ed25519(),
                 now_ts,
@@ -23197,10 +23232,7 @@ mod recipient_checks_tests {
                 &mut 1,
                 false,
             );
-            assert!(
-                matches!(result, Err(Error::InvalidAssignment)),
-                "{result:?}"
-            );
+            assert_eq!(result.err(), expected, "{schema:?} {:?}", r.assignment);
         }
     }
 
