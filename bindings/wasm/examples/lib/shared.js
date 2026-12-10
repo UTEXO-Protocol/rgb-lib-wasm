@@ -291,7 +291,7 @@ export function fillWalletData(network) {
     bitcoinNetwork: netCapitalized,
     databaseType: 'Sqlite',
     maxAllocationsPerUtxo: 5,
-    supportedSchemas: ['Nia', 'Ifa'],
+    supportedSchemas: ['Nia', 'Ifa', 'Uda', 'Cfa'],
     allowRecklessSchemas: false,
   };
   const el = document.getElementById('wallet-data');
