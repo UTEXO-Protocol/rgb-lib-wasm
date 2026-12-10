@@ -363,7 +363,7 @@ extern "C" {
 
 #[wasm_bindgen(start)]
 pub fn init() {
-    let _ = instant::Instant::now();
+    let _ = web_time::Instant::now();
     static PANIC_HOOK: std::sync::Once = std::sync::Once::new();
     PANIC_HOOK.call_once(|| {
         panic::set_hook(Box::new(move |info| {
