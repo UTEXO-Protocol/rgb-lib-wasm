@@ -1329,25 +1329,33 @@ fn bytes(b: &[u8]) -> js_sys::Uint8Array {
 async fn uda_cfa_issue_and_list() {
     let (wallet, _online) =
         funded_wallet(vec![AssetSchema::Nia, AssetSchema::Uda, AssetSchema::Cfa]).await;
-    let uda = wallet
-        .issue_asset_uda(
-            "UDA",
-            "Unique",
-            None,
-            JsValue::from(0),
-            Some(bytes(PNG)),
-            vec![bytes(TXT)],
-        )
-        .unwrap();
-    let cfa = wallet
-        .issue_asset_cfa(
-            "Coll",
-            None,
-            JsValue::from(0),
+    let wallet = JsValue::from(wallet);
+    // the calls of rgb.html with its default values and a file in each file input
+    let uda = method(
+        &wallet,
+        "issueAssetUda",
+        &[
+            "UDA".into(),
+            "Unique".into(),
+            JsValue::UNDEFINED,
+            0.into(),
+            bytes(PNG).into(),
+            js_sys::Array::of1(&bytes(TXT)).into(),
+        ],
+    )
+    .unwrap();
+    let cfa = method(
+        &wallet,
+        "issueAssetCfa",
+        &[
+            "Coll".into(),
+            JsValue::UNDEFINED,
+            0.into(),
             js("[666]"),
-            Some(bytes(PNG)),
-        )
-        .unwrap();
+            bytes(PNG).into(),
+        ],
+    )
+    .unwrap();
     let token = prop(&uda, "token");
     let png_digest = prop(&prop(&cfa, "media"), "digest");
     assert_eq!(prop(&prop(&token, "media"), "digest"), png_digest);
@@ -1360,7 +1368,7 @@ async fn uda_cfa_issue_and_list() {
     assert!(prop(&cfa, "issuedSupply").loose_eq(&n(666)));
 
     for (schema, key, asset) in [("Uda", "uda", &uda), ("Cfa", "cfa", &cfa)] {
-        let assets = wallet.list_assets(js(&format!(r#"["{schema}"]"#))).unwrap();
+        let assets = method(&wallet, "listAssets", &[js(&format!(r#"["{schema}"]"#))]).unwrap();
         let listed: js_sys::Array = prop(&assets, key).dyn_into().unwrap();
         assert_eq!(listed.length(), 1);
         assert_eq!(prop(&listed.get(0), "assetId"), prop(asset, "assetId"));

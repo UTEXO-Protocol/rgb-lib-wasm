@@ -9,6 +9,7 @@ use super::offline::{
     MOCK_ISSUE_MEDIA, MOCK_MAX_TRANSPORT_ENDPOINTS, PROXY_CLOCK_SKEW_MARGIN_SECS,
 };
 use super::online::assert_abort_restores;
+use super::test_bfa::funded_wallet;
 use super::test_bfa::utils::*;
 use super::test_invoice_reuse::reusable_receive;
 use super::test_send::{ResetMocks, park_on_safe_height, send_out_of_band, test_media};
@@ -1212,11 +1213,12 @@ async fn provide_broadcasting(
     online: &Online,
     bytes: &[u8],
     broadcasts: Vec<String>,
+    media: Vec<Vec<u8>>,
 ) -> RefreshResult {
     spy_rpc();
     clear_rpc_hooks();
     BROADCAST_TXIDS.with_borrow_mut(Vec::clear);
-    let res = rcv.provide_out_of_band_consignment(*online, bytes, vec![]);
+    let res = rcv.provide_out_of_band_consignment(*online, bytes, media);
     let res = res.await.unwrap();
     assert_eq!(BROADCAST_TXIDS.with_borrow(Clone::clone), broadcasts);
     assert_eq!(rpc_total(), 0);
@@ -1226,10 +1228,26 @@ async fn provide_broadcasting(
 // A donation that mixes proxy and out-of-band recipients settles on both sides.
 #[wasm_bindgen_test]
 async fn out_of_band_mixed_batch() {
-    let (mut wallet, online) = sender().await;
-    let asset_id = issue(&wallet);
-    let (mut rcv_proxy, p_on) = sender().await;
-    let (mut rcv_oob, o_on) = sender().await;
+    mixed_batch(false).await;
+}
+
+#[wasm_bindgen_test]
+async fn out_of_band_mixed_batch_cfa() {
+    mixed_batch(true).await;
+}
+
+async fn mixed_batch(cfa: bool) {
+    let schemas = || vec![AssetSchema::Nia, AssetSchema::Cfa];
+    let (mut wallet, online) = funded_wallet(test_wallet_data(schemas()), 10).await;
+    let (asset_id, media) = if cfa {
+        let issued =
+            wallet.issue_asset_cfa("C".into(), None, 0, vec![1000], Some(b"mx-c".to_vec()));
+        (issued.unwrap().asset_id, vec![b"mx-c".to_vec()])
+    } else {
+        (issue(&wallet), vec![])
+    };
+    let (mut rcv_proxy, p_on) = funded_wallet(test_wallet_data(schemas()), 10).await;
+    let (mut rcv_oob, o_on) = funded_wallet(test_wallet_data(schemas()), 10).await;
     let proxy = blind_receive_result(&mut rcv_proxy, &p_on).await.unwrap();
     let exp = default_rcv_expiration();
     let oob = blind_rcv(&mut rcv_oob, &o_on, None, Assignment::Any, exp, vec![]);
@@ -1271,7 +1289,7 @@ async fn out_of_band_mixed_batch() {
 
     // the out-of-band receiver broadcasts the embedded TX again
     let bytes = wallet.get_send_consignment(&asset_id, &txid).unwrap();
-    let res = provide_broadcasting(&mut rcv_oob, &o_on, &bytes, vec![txid.clone()]).await;
+    let res = provide_broadcasting(&mut rcv_oob, &o_on, &bytes, vec![txid.clone()], media).await;
     assert_eq!(res.len(), 1);
     let refreshed = &res[&oob.batch_transfer_idx];
     let status = TransferStatus::WaitingConfirmations;
@@ -1288,6 +1306,11 @@ async fn out_of_band_mixed_batch() {
     assert_eq!(settled(&rcv_proxy), 66);
     assert_eq!(settled(&rcv_oob), 77);
     assert_eq!(settled(&wallet), 857);
+    if cfa {
+        let d = hex::encode(crate::encryption::sha256_digest(b"mx-c"));
+        assert_eq!(rcv_proxy.media.borrow()[&d], b"mx-c");
+        assert_eq!(rcv_oob.media.borrow()[&d], b"mx-c");
+    }
 }
 
 // A fast sync sees an out-of-band witness donation as a pending-witness TXO, then it settles.
@@ -1319,7 +1342,7 @@ async fn out_of_band_donation_to_witness_settles() {
     );
 
     let bytes = wallet.get_send_consignment(&asset_id, &txid).unwrap();
-    let res = provide_broadcasting(&mut rcv, &r_on, &bytes, vec![txid.clone()]).await;
+    let res = provide_broadcasting(&mut rcv, &r_on, &bytes, vec![txid.clone()], vec![]).await;
     let refreshed = &res[&data.batch_transfer_idx];
     let status = TransferStatus::WaitingConfirmations;
     assert_eq!(refreshed.updated_status, Some(status));
@@ -1361,7 +1384,7 @@ async fn out_of_band_donation_skips_amount_policy() {
         let (_, txid) = begin_end(&mut wallet, &online, map, donation).await;
         let bytes = wallet.get_send_consignment(&asset_id, &txid).unwrap();
         let broadcasts = if donation { vec![txid] } else { vec![] };
-        let res = provide_broadcasting(&mut rcv, &r_on, &bytes, broadcasts).await;
+        let res = provide_broadcasting(&mut rcv, &r_on, &bytes, broadcasts, vec![]).await;
         let status = res[&data.batch_transfer_idx].updated_status.clone();
         let transfer = transfer_of(&rcv, &rid);
         assert_eq!(

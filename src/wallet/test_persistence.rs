@@ -461,4 +461,92 @@ mod backup_store {
             "{err:?}"
         );
     }
+
+    /// The assets, the token and the media of a wallet, with its media directory masked.
+    fn view(w: &Wallet, uda: &str) -> (String, std::collections::HashMap<String, Vec<u8>>) {
+        let token = w.get_asset_metadata(uda.to_string()).unwrap().token;
+        let json = serde_json::to_string(&(w.list_assets(vec![]).unwrap(), token)).unwrap();
+        let dir = w.get_media_dir().to_string_lossy().to_string();
+        (json.replace(&dir, "<media>"), w.media.borrow().clone())
+    }
+
+    // rgb-lib backup and restore, with a UDA and a CFA
+    #[wasm_bindgen_test]
+    async fn uda_cfa_recovery() {
+        use crate::wallet::test_bfa::{funded_wallet, send, settle_both, wallet_data};
+        use rgb_lib_wasm::AssetSchema::{Cfa, Nia, Uda};
+        use rgb_lib_wasm::wallet::WalletData;
+        let wd = WalletData {
+            supported_schemas: vec![Nia, Uda, Cfa],
+            ..config_data("udarec", Regtest)
+        };
+        let keys = generate_keys(Regtest, WitnessVersion::Taproot);
+        let sk = SinglesigKeys::from_keys(&keys, None);
+        let (mut w, _) = funded_wallet((wd.clone(), sk.clone()), 5).await;
+        let uda = w
+            .issue_asset_uda(
+                "UDA".into(),
+                "Unique".into(),
+                Some("d".into()),
+                0,
+                Some(b"rc-p".to_vec()),
+                vec![b"rc-a".to_vec()],
+            )
+            .unwrap()
+            .asset_id;
+        let cfa = w
+            .issue_asset_cfa("C".into(), None, 0, vec![1000], Some(b"rc-c".to_vec()))
+            .unwrap()
+            .asset_id;
+        let expected = view(&w, &uda);
+        let token = w.get_asset_metadata(uda.clone()).unwrap().token.unwrap();
+        assert_eq!(token.attachments.len(), 1);
+        assert_eq!(expected.1[&token.attachments[&0].digest], b"rc-a");
+        assert_eq!(expected.1.len(), 3);
+
+        let bytes = w.backup("pw").unwrap();
+        let store = VssFixture::new();
+        w.configure_vss_backup(&store.config);
+        w.backup_to_store().await.unwrap();
+        w.flush().await.unwrap();
+
+        let (c, _) = utils::saved_wallet(&w).await;
+        assert_eq!(view(&c, &uda), expected);
+        drop(c);
+        let mut d =
+            utils::restore_and_load(&bytes, "pw", &format!("{}-restored", wd.data_dir), &sk).await;
+        assert_eq!(view(&d, &uda), expected);
+        let mut e = Wallet::new(
+            WalletData {
+                data_dir: format!("{}-store", wd.data_dir),
+                ..wd
+            },
+            sk,
+        )
+        .await
+        .unwrap();
+        e.configure_vss_backup(&store.config);
+        e.restore_from_store().await.unwrap();
+        assert_eq!(view(&e, &uda), expected);
+
+        let d_on = d.go_online(go_online_options(false)).await.unwrap();
+        let e_on = e.go_online(go_online_options(false)).await.unwrap();
+        let (mut r, r_on) = funded_wallet(wallet_data(vec![Uda, Cfa]), 3).await;
+        send(&mut d, &d_on, &mut r, &r_on, &uda, Assignment::NonFungible).await;
+        settle_both(&mut d, &d_on, &mut r, &r_on).await;
+        utils::full_sync(&mut e, &e_on).await;
+        send(
+            &mut e,
+            &e_on,
+            &mut r,
+            &r_on,
+            &cfa,
+            Assignment::Fungible(400),
+        )
+        .await;
+        settle_both(&mut e, &e_on, &mut r, &r_on).await;
+        assert_eq!(r.get_asset_balance(uda).unwrap().settled, 1);
+        assert_eq!(r.get_asset_balance(cfa.clone()).unwrap().settled, 400);
+        assert_eq!(e.get_asset_balance(cfa).unwrap().settled, 600);
+    }
 }
