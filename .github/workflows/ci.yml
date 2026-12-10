@@ -290,6 +290,10 @@ jobs:
           WASM_BINDGEN_TEST_TIMEOUT: 1800
         run: 'wasm-pack test --headless --firefox --release --lib -- test_burn::'
 
+      - name: Run UDA and CFA tests
+        if: matrix.group == 'lib'
+        run: 'wasm-pack test --headless --firefox --release --lib -- test_uda_cfa::'
+
       - name: Run BFA mint tests
         if: matrix.group == 'mint'
         env:
