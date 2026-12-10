@@ -15,8 +15,8 @@ rgb-lib-wasm lets you issue, send, and receive RGB assets from a web browser. It
 
 Supported asset types:
 - **NIA** (Non-Inflatable Asset)
-- **UDA** (Unique Digital Asset): a wallet can enable the schema, but it cannot yet issue, send or receive UDA assets.
-- **CFA** (Collectible Fungible Asset): a wallet can enable the schema, but it cannot yet issue, send or receive CFA assets.
+- **UDA** (Unique Digital Asset): a wallet can issue UDA assets, but it cannot yet send or receive them.
+- **CFA** (Collectible Fungible Asset): a wallet can issue CFA assets, but it cannot yet send or receive them.
 - **IFA** (Inflatable Fungible Asset)
 - **BFA** (Bridged Fungible Asset): issue, send, receive, burn and mint.
 
@@ -596,6 +596,8 @@ Network and witness version arguments take the exact names: `'Mainnet'`, `'Testn
 | `createUtxosBegin(online, upTo, exact, num?, size?, feeRate, skipSync, dryRun, signal?)` | yes | Prepare PSBT to create colored UTXOs, reserve its inputs unless dryRun |
 | `createUtxosEnd(online, psbt)` | yes | Broadcast UTXO creation PSBT |
 | `issueAssetNia(ticker, name, precision, amounts)` | no | Issue a Non-Inflatable Asset |
+| `issueAssetCfa(name, details?, precision, amounts, media?)` | no | Issue a Collectible Fungible Asset; `media` is a Uint8Array |
+| `issueAssetUda(ticker, name, details?, precision, media?, attachments)` | no | Issue a Unique Digital Asset; `attachments` is Uint8Array[], at most 20 |
 | `issueAssetIfa(ticker, name, precision, amounts, inflationAmounts, rejectListUrl?, linkRight, linkedFromContract?, skipContractChecks)` | no | Issue an Inflatable Fungible Asset, with its link right if `linkRight`; `skipContractChecks` skips the checks on `linkedFromContract` |
 | `issueAssetBfa(ticker, name, precision, mintRights, chainId, contractAddress, rejectListAddress?, linkRight, linkedFromContract?, skipContractChecks)` | no | Issue a Bridged Fungible Asset with mint rights and no units, with its link right if `linkRight`; `skipContractChecks` skips the checks on `linkedFromContract` |
 | `blindReceive(..., quota?, signal?)` | yes | Create a blind receive invoice and reserve it on the proxies. With `[]` transport endpoints it is out-of-band: no reservation, and `online` can be `null`. `receiveAmountPolicy` checks the received amount (`'Exact'` and `'AtLeast'` need a non-zero amount). `quota` is the number of transfers it can receive (default 1) |
