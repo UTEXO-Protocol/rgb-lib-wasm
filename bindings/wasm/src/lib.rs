@@ -1288,6 +1288,15 @@ impl WasmWallet {
     /// `provideOutOfBandAck`. Temporarily, a send that is not a donation cannot mix proxy and
     /// out-of-band recipients.
     /// If `dryRun` is true, the wallet does not save the transfer as Initiated.
+    ///
+    /// If `donation` is true, `sendEnd` broadcasts the transaction as soon as it is ready, without
+    /// an ACK from the recipients. If `donation` is false, all recipients must ACK the transfer
+    /// before the broadcast.
+    ///
+    /// Warning: donation transfers are less safe than standard transfers because the Bitcoin
+    /// transaction is broadcast without confirmation that the recipients have successfully received
+    /// and validated the consignment. This may result in irreversible asset loss. Standard
+    /// transfers (`donation` set to false) are recommended for general-purpose payments.
     #[wasm_bindgen(js_name = "sendBegin", unchecked_return_type = "SendBeginResult")]
     #[allow(clippy::too_many_arguments)]
     pub async fn send_begin(
