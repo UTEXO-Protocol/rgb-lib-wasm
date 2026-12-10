@@ -252,6 +252,44 @@ pub struct DbMediaActMod {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbToken {
+    pub idx: i32,
+    pub asset_idx: i32,
+    pub index: u32,
+    pub ticker: Option<String>,
+    pub name: Option<String>,
+    pub details: Option<String>,
+    pub embedded_media: bool,
+    pub reserves: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DbTokenActMod {
+    pub asset_idx: ActiveValue<i32>,
+    pub index: ActiveValue<u32>,
+    pub ticker: ActiveValue<Option<String>>,
+    pub name: ActiveValue<Option<String>>,
+    pub details: ActiveValue<Option<String>>,
+    pub embedded_media: ActiveValue<bool>,
+    pub reserves: ActiveValue<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbTokenMedia {
+    pub idx: i32,
+    pub token_idx: i32,
+    pub media_idx: i32,
+    pub attachment_id: Option<u8>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DbTokenMediaActMod {
+    pub token_idx: ActiveValue<i32>,
+    pub media_idx: ActiveValue<i32>,
+    pub attachment_id: ActiveValue<Option<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DbPendingWitnessScript {
     pub idx: i32,
     pub script: String,
@@ -590,6 +628,10 @@ pub struct InMemoryDb {
     next_txo_idx: RefCell<i32>,
     media: RefCell<Vec<DbMedia>>,
     next_media_idx: RefCell<i32>,
+    tokens: RefCell<Vec<DbToken>>,
+    next_token_idx: RefCell<i32>,
+    token_medias: RefCell<Vec<DbTokenMedia>>,
+    next_token_media_idx: RefCell<i32>,
     assets: RefCell<Vec<DbAsset>>,
     next_asset_idx: RefCell<i32>,
     batch_transfers: RefCell<Vec<DbBatchTransfer>>,
@@ -625,6 +667,10 @@ impl InMemoryDb {
             next_txo_idx,
             media,
             next_media_idx,
+            tokens,
+            next_token_idx,
+            token_medias,
+            next_token_media_idx,
             assets,
             next_asset_idx,
             batch_transfers,
@@ -653,6 +699,11 @@ impl InMemoryDb {
         self.next_txo_idx.replace(next_txo_idx.into_inner());
         self.media.replace(media.into_inner());
         self.next_media_idx.replace(next_media_idx.into_inner());
+        self.tokens.replace(tokens.into_inner());
+        self.next_token_idx.replace(next_token_idx.into_inner());
+        self.token_medias.replace(token_medias.into_inner());
+        self.next_token_media_idx
+            .replace(next_token_media_idx.into_inner());
         self.assets.replace(assets.into_inner());
         self.next_asset_idx.replace(next_asset_idx.into_inner());
         self.batch_transfers.replace(batch_transfers.into_inner());
@@ -697,6 +748,10 @@ impl InMemoryDb {
             next_txo_idx: RefCell::new(1),
             media: RefCell::new(Vec::new()),
             next_media_idx: RefCell::new(1),
+            tokens: RefCell::new(Vec::new()),
+            next_token_idx: RefCell::new(1),
+            token_medias: RefCell::new(Vec::new()),
+            next_token_media_idx: RefCell::new(1),
             assets: RefCell::new(Vec::new()),
             next_asset_idx: RefCell::new(1),
             batch_transfers: RefCell::new(Vec::new()),
@@ -830,6 +885,36 @@ impl InMemoryDb {
             mime: av(m.mime),
         };
         self.media.borrow_mut().push(row);
+        Ok(idx)
+    }
+
+    pub(crate) fn set_token(&self, t: DbTokenActMod) -> Result<i32, InternalError> {
+        let idx = *self.next_token_idx.borrow();
+        *self.next_token_idx.borrow_mut() += 1;
+        let row = DbToken {
+            idx,
+            asset_idx: av(t.asset_idx),
+            index: av(t.index),
+            ticker: av(t.ticker),
+            name: av(t.name),
+            details: av(t.details),
+            embedded_media: av(t.embedded_media),
+            reserves: av(t.reserves),
+        };
+        self.tokens.borrow_mut().push(row);
+        Ok(idx)
+    }
+
+    pub(crate) fn set_token_media(&self, t: DbTokenMediaActMod) -> Result<i32, InternalError> {
+        let idx = *self.next_token_media_idx.borrow();
+        *self.next_token_media_idx.borrow_mut() += 1;
+        let row = DbTokenMedia {
+            idx,
+            token_idx: av(t.token_idx),
+            media_idx: av(t.media_idx),
+            attachment_id: av(t.attachment_id),
+        };
+        self.token_medias.borrow_mut().push(row);
         Ok(idx)
     }
 
@@ -1503,6 +1588,14 @@ impl InMemoryDb {
 
     pub(crate) fn iter_media(&self) -> Result<Vec<DbMedia>, InternalError> {
         Ok(self.media.borrow().clone())
+    }
+
+    pub(crate) fn iter_tokens(&self) -> Result<Vec<DbToken>, InternalError> {
+        Ok(self.tokens.borrow().clone())
+    }
+
+    pub(crate) fn iter_token_medias(&self) -> Result<Vec<DbTokenMedia>, InternalError> {
+        Ok(self.token_medias.borrow().clone())
     }
 
     pub(crate) fn iter_pending_witness_scripts(
@@ -2550,6 +2643,40 @@ mod tests {
     }
 
     #[test]
+    fn test_token_set_iter() {
+        let db = InMemoryDb::new();
+        let token = DbTokenActMod {
+            asset_idx: ActiveValue::Set(3),
+            index: ActiveValue::Set(7),
+            ticker: ActiveValue::Set(Some("TKN".to_string())),
+            embedded_media: ActiveValue::Set(true),
+            ..Default::default()
+        };
+        assert_eq!(db.set_token(token.clone()).unwrap(), 1);
+        assert_eq!(db.set_token(token).unwrap(), 2);
+        assert_eq!(db.iter_tokens().unwrap().len(), 2);
+        let token_media = DbTokenMediaActMod {
+            token_idx: ActiveValue::Set(1),
+            media_idx: ActiveValue::Set(2),
+            attachment_id: ActiveValue::Set(Some(4)),
+        };
+        assert_eq!(db.set_token_media(token_media.clone()).unwrap(), 1);
+        assert_eq!(db.iter_token_medias().unwrap().len(), 1);
+
+        let saved = db.clone();
+        db.set_token(DbTokenActMod::default()).unwrap();
+        db.set_token_media(token_media.clone()).unwrap();
+        db.restore(saved);
+        let tokens = db.iter_tokens().unwrap();
+        assert_eq!(tokens.iter().map(|t| t.idx).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(tokens[0].index, 7);
+        assert_eq!(db.iter_token_medias().unwrap()[0].attachment_id, Some(4));
+        assert_eq!(db.iter_token_medias().unwrap().len(), 1);
+        assert_eq!(db.set_token(DbTokenActMod::default()).unwrap(), 3);
+        assert_eq!(db.set_token_media(token_media).unwrap(), 2);
+    }
+
+    #[test]
     fn test_media_get_by_digest() {
         let db = make_db();
         db.set_media(DbMediaActMod {
@@ -3154,6 +3281,8 @@ mod tests {
         assert!(db.iter_asset_transfers().unwrap().is_empty());
         assert!(db.iter_colorings().unwrap().is_empty());
         assert!(db.iter_media().unwrap().is_empty());
+        assert!(db.iter_tokens().unwrap().is_empty());
+        assert!(db.iter_token_medias().unwrap().is_empty());
         assert!(db.iter_pending_witness_scripts().unwrap().is_empty());
         assert!(db.iter_wallet_transactions().unwrap().is_empty());
     }

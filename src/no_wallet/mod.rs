@@ -324,6 +324,11 @@ impl Invoice {
                     });
                 }
             },
+            Some(schema @ (AssetSchema::Uda | AssetSchema::Cfa)) => {
+                return Err(Error::UnknownRgbSchema {
+                    schema_id: SchemaId::from(schema).to_string(),
+                });
+            }
             Some(AssetSchema::Nia) => {
                 match (decoded.assignment_state, assignment_name.as_deref()) {
                     (Some(InvoiceState::Amount(v)), Some(RGB_STATE_ASSET_OWNER) | None) => {
@@ -532,6 +537,20 @@ mod tests {
             invoice_data.assignment_name.as_deref(),
             Some(RGB_STATE_MINT_RIGHT)
         );
+
+        for schema in [AssetSchema::Uda, AssetSchema::Cfa] {
+            let invoice = RgbInvoiceBuilder::new(
+                XChainNet::<Beneficiary>::from_str(BLINDED_RECIPIENT_ID).unwrap(),
+            )
+            .set_schema(schema.into())
+            .set_contract(ContractId::from([1u8; 32]))
+            .finish()
+            .to_string();
+            assert!(matches!(
+                Invoice::new(invoice),
+                Err(Error::UnknownRgbSchema { schema_id }) if schema_id == SchemaId::from(schema).to_string()
+            ));
+        }
 
         let result = Invoice::new(s!("invalid"));
         assert!(matches!(result, Err(Error::InvalidInvoice { details: _ })));

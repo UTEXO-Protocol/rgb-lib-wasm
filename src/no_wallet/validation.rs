@@ -862,6 +862,11 @@ pub(crate) fn genesis_reject_list_source_validated(
             .transpose()
             .map(|url| url.map(|url| RejectListSource::Url(url.to_string()))),
         AssetSchema::Nia => Ok(None),
+        schema @ (AssetSchema::Uda | AssetSchema::Cfa) => {
+            return Err(Error::UnknownRgbSchema {
+                schema_id: SchemaId::from(schema).to_string(),
+            });
+        }
     };
     source.map_err(|e| Error::Internal {
         details: format!("invalid reject list in a validated genesis: {e}"),
