@@ -204,6 +204,13 @@ pub(crate) fn serialize_bytes<S: Serializer>(
     serializer.serialize_bytes(bytes)
 }
 
+pub(crate) fn serialize_u8_keys<S: Serializer, V: Serialize>(
+    map: &HashMap<u8, V>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(map.iter().map(|(k, v)| (k.to_string(), v)))
+}
+
 struct SerBytes<'a>(&'a [u8]);
 
 impl Serialize for SerBytes<'_> {

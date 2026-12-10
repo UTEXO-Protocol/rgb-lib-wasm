@@ -108,6 +108,14 @@ impl Wallet {
                         asset_id: contract_id.to_string(),
                     }
                 })?;
+            match schema {
+                AssetSchema::Nia | AssetSchema::Ifa | AssetSchema::Bfa => {}
+                AssetSchema::Uda | AssetSchema::Cfa => {
+                    return Err(Error::UnknownRgbSchema {
+                        schema_id: SchemaId::from(schema).to_string(),
+                    });
+                }
+            }
 
             let mut asset_transition_builder =
                 runtime.transition_builder(contract_id, "transfer")?;
@@ -160,15 +168,11 @@ impl Wallet {
                 let seal = BuilderSeal::Revealed(graph_seal);
                 beneficiaries.push(seal);
 
-                match schema {
-                    AssetSchema::Nia | AssetSchema::Ifa | AssetSchema::Bfa => {
-                        asset_transition_builder = asset_transition_builder.add_fungible_state(
-                            assignment_name.clone(),
-                            seal,
-                            amount,
-                        )?;
-                    }
-                }
+                asset_transition_builder = asset_transition_builder.add_fungible_state(
+                    assignment_name.clone(),
+                    seal,
+                    amount,
+                )?;
             }
             if sending_amt > asset_available_amt {
                 return Err(Error::InvalidColoringInfo {
@@ -341,11 +345,17 @@ impl Wallet {
         valid_contract: ValidContract,
         valid_transfer: Option<ValidTransfer>,
     ) -> Result<(), Error> {
+        if matches!(asset_schema, AssetSchema::Uda | AssetSchema::Cfa) {
+            return Err(Error::UnknownRgbSchema {
+                schema_id: SchemaId::from(asset_schema).to_string(),
+            });
+        }
         // a contract has no witnesses to resolve
         runtime.import_contract(valid_contract.clone(), &DumbResolver)?;
         let contract_id = valid_contract.contract_id();
         let timestamp = valid_contract.genesis.timestamp;
         let local_asset_data = match &asset_schema {
+            AssetSchema::Uda | AssetSchema::Cfa => unreachable!(),
             AssetSchema::Nia => {
                 let contract = runtime.contract_wrapper::<NonInflatableAsset>(contract_id)?;
                 let spec = contract.spec();
@@ -374,6 +384,7 @@ impl Wallet {
                     bridge_location: None,
                     reject_list: None,
                     linked_from_contract: None,
+                    token: None,
                 }
             }
             AssetSchema::Ifa => {
@@ -416,6 +427,7 @@ impl Wallet {
                     bridge_location: None,
                     reject_list,
                     linked_from_contract: contract_link(contract.link_from())?,
+                    token: None,
                 }
             }
             AssetSchema::Bfa => {
@@ -441,6 +453,7 @@ impl Wallet {
                     bridge_location: Some(contract.bridge_location().into()),
                     reject_list,
                     linked_from_contract: contract_link(contract.link_from())?,
+                    token: None,
                 }
             }
         };
@@ -463,7 +476,16 @@ impl Wallet {
     pub fn list_asset_media(&self, asset_id: String) -> Result<HashSet<Media>, Error> {
         info!(self.logger, "Listing media for asset '{}'...", asset_id);
         let asset = self.database.check_asset_exists(asset_id)?;
-        let medias = self.get_asset_medias(asset.media_idx)?;
+        let token = match asset.schema {
+            AssetSchema::Uda => self.get_asset_token(
+                asset.idx,
+                &self.database.iter_media()?,
+                &self.database.iter_tokens()?,
+                &self.database.iter_token_medias()?,
+            ),
+            AssetSchema::Nia | AssetSchema::Cfa | AssetSchema::Ifa | AssetSchema::Bfa => None,
+        };
+        let medias = self.get_asset_medias(asset.media_idx, token)?;
         info!(self.logger, "List asset media completed");
         Ok(medias)
     }

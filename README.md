@@ -15,6 +15,8 @@ rgb-lib-wasm lets you issue, send, and receive RGB assets from a web browser. It
 
 Supported asset types:
 - **NIA** (Non-Inflatable Asset)
+- **UDA** (Unique Digital Asset): a wallet can enable the schema, but it cannot yet issue, send or receive UDA assets.
+- **CFA** (Collectible Fungible Asset): a wallet can enable the schema, but it cannot yet issue, send or receive CFA assets.
 - **IFA** (Inflatable Fungible Asset)
 - **BFA** (Bridged Fungible Asset): issue, send, receive, burn and mint.
 

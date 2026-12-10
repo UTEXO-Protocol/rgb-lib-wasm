@@ -31,6 +31,8 @@ mod test_receive;
 #[cfg(all(test, target_arch = "wasm32"))]
 mod test_send;
 #[cfg(all(test, target_arch = "wasm32"))]
+mod test_uda_cfa;
+#[cfg(all(test, target_arch = "wasm32"))]
 mod test_vanilla;
 pub mod utils;
 pub mod vss;

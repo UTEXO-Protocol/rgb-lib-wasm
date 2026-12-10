@@ -817,27 +817,32 @@ fn genesis_info(
                 global(contract_id, genesis, GS_PRECISION)?.ok_or(missing(GS_PRECISION))?;
             (name, Some(ticker.to_string()), details, precision)
         }
+        schema @ (AssetSchema::Uda | AssetSchema::Cfa) => {
+            return Err(Error::UnknownRgbSchema {
+                schema_id: SchemaId::from(schema).to_string(),
+            });
+        }
     };
 
     // the supply, link, bridge and reject list globals of the schemas defining them. The issued
     // supply and the max supply are mandatory where they're defined, the others are optional
     let issued_supply: Option<Amount> = match asset_schema {
-        AssetSchema::Nia | AssetSchema::Ifa => {
+        AssetSchema::Nia | AssetSchema::Cfa | AssetSchema::Ifa => {
             Some(global(contract_id, genesis, GS_ISSUED_SUPPLY)?.ok_or(missing(GS_ISSUED_SUPPLY))?)
         }
-        AssetSchema::Bfa => None,
+        AssetSchema::Uda | AssetSchema::Bfa => None,
     };
     let max_supply: Option<Amount> = match asset_schema {
         AssetSchema::Ifa => {
             Some(global(contract_id, genesis, GS_MAX_SUPPLY)?.ok_or(missing(GS_MAX_SUPPLY))?)
         }
-        AssetSchema::Nia | AssetSchema::Bfa => None,
+        AssetSchema::Nia | AssetSchema::Uda | AssetSchema::Cfa | AssetSchema::Bfa => None,
     };
     let linked_from_contract: Option<ContractId> = match asset_schema {
         AssetSchema::Ifa | AssetSchema::Bfa => {
             global(contract_id, genesis, GS_LINKED_FROM_CONTRACT)?
         }
-        AssetSchema::Nia => None,
+        AssetSchema::Nia | AssetSchema::Uda | AssetSchema::Cfa => None,
     };
     let bridge_location = match asset_schema {
         AssetSchema::Bfa => Some(
@@ -850,7 +855,7 @@ fn genesis_info(
                 })?
                 .into(),
         ),
-        AssetSchema::Nia | AssetSchema::Ifa => None,
+        AssetSchema::Nia | AssetSchema::Uda | AssetSchema::Cfa | AssetSchema::Ifa => None,
     };
     let invalid_reject_list = |e: DeserializeError| Error::RgbInspection {
         details: format!("genesis of contract {contract_id}: invalid reject list global: {e}"),
@@ -873,7 +878,7 @@ fn genesis_info(
             .transpose()
             .map_err(invalid_reject_list)?
             .map(|url| RgbRejectListInfo::Url(url.to_string())),
-        AssetSchema::Nia => None,
+        AssetSchema::Nia | AssetSchema::Uda | AssetSchema::Cfa => None,
     };
 
     // the media of the asset, read from the same fields the wallet extracts its attachments from

@@ -7,7 +7,8 @@
 //! The main component of the library is the [`Wallet`](wallet::Wallet).
 //!
 //! It allows to create and operate an RGB wallet that can issue, send and receive NIA, IFA and
-//! BFA assets. The library also manages UTXOs and asset allocations.
+//! BFA assets. It also accepts the UDA and CFA schemas, but it cannot yet operate on their assets.
+//! The library also manages UTXOs and asset allocations.
 //!
 //! ## Backend
 //! The library uses BDK for walleting operations and several components from the RGB ecosystem for
@@ -161,6 +162,7 @@ use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce, aead::Aead};
 use ed25519_dalek::SigningKey;
 #[cfg(feature = "esplora")]
 use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
+use file_format::FileFormat;
 #[cfg(feature = "esplora")]
 use hkdf::Hkdf;
 #[cfg(feature = "esplora")]
@@ -174,6 +176,8 @@ use reqwest::{Client as RestClient, RequestBuilder, header::CONTENT_TYPE, multip
 use rgbinvoice::{
     AddressPayload, Beneficiary, RgbInvoice, RgbInvoiceBuilder, RgbTransport, XChainNet,
 };
+#[cfg(test)]
+use rgbstd::Assign;
 use rgbstd::{
     Amount, Assignments, ExposedSeal, ExposedState as _, GlobalStateType, Identity,
     KnownTransition, Layer1, Operation, Opout as RgbOpout, OutputSeal, Precision, RevealedState,
@@ -196,7 +200,7 @@ use rgbstd::{
         dbc::Proof as _,
     },
     stl::{
-        AssetSpec, Attachment, BlockNumber, BurnReason, ContractTerms, Details, Name,
+        AssetSpec, Attachment, BlockNumber, BurnReason, ContractTerms, Details, MediaType, Name,
         RejectListLocation, RejectListUrl, RicardianContract, Ticker, UnicodeTicker,
     },
     txout::{BlindSeal, ExplicitSeal, SealTxid, TxPtr, TxoSeal},
@@ -207,8 +211,6 @@ use rgbstd::{
     vm::{ContractStateEvolve as _, OrdOpRef},
 };
 #[cfg(test)]
-use rgbstd::{Assign, stl::MediaType};
-#[cfg(test)]
 use rgbstd::{RevealedData, RevealedValue, VoidState, assignments::AssignVec};
 use rgbstd::{
     containers::{CheckedClaimResolver, PendingConsignment},
@@ -218,12 +220,13 @@ use rgbstd::{
 };
 use schemata::{BfaWrapper, IfaWrapper, NiaWrapper};
 use schemata::{
-    BridgedFungibleAsset, GS_BRIDGE_LOCATION, GS_BURN_REASON, GS_BURNED_ASSET, GS_BURNED_INFLATION,
-    GS_DETAILS, GS_ISSUED_SUPPLY, GS_LINKED_FROM_CONTRACT, GS_LINKED_TO_CONTRACT, GS_MAX_SUPPLY,
-    GS_NAME, GS_NOMINAL, GS_PRECISION, GS_REJECT_LIST, GS_REJECT_LIST_URL, GS_TERMS, GS_TICKER,
-    InflatableFungibleAsset, MS_ALLOWED_INFLATION, MS_BEFORE_BLOCK, NonInflatableAsset, OS_ASSET,
-    OS_INFLATION, OS_LINK, OS_MINT, TS_BURN, TS_INFLATION, TS_LINK, TS_MINT, TS_PROPAGATE,
-    TS_TRANSFER, TS_TRANSFER_INFLATION, TS_TRANSFER_LINK,
+    BridgedFungibleAsset, CollectibleFungibleAsset, GS_BRIDGE_LOCATION, GS_BURN_REASON,
+    GS_BURNED_ASSET, GS_BURNED_INFLATION, GS_DETAILS, GS_ISSUED_SUPPLY, GS_LINKED_FROM_CONTRACT,
+    GS_LINKED_TO_CONTRACT, GS_MAX_SUPPLY, GS_NAME, GS_NOMINAL, GS_PRECISION, GS_REJECT_LIST,
+    GS_REJECT_LIST_URL, GS_TERMS, GS_TICKER, InflatableFungibleAsset, MS_ALLOWED_INFLATION,
+    MS_BEFORE_BLOCK, NonInflatableAsset, OS_ASSET, OS_INFLATION, OS_LINK, OS_MINT, TS_BURN,
+    TS_INFLATION, TS_LINK, TS_MINT, TS_PROPAGATE, TS_TRANSFER, TS_TRANSFER_INFLATION,
+    TS_TRANSFER_LINK, UniqueDigitalAsset,
 };
 use serde::de::{self, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -243,9 +246,9 @@ use zeroize::Zeroizing;
 use crate::database::{
     DbAsset, DbAssetActMod, DbAssetTransfer, DbAssetTransferActMod, DbBackupInfo, DbBatchTransfer,
     DbBatchTransferActMod, DbColoring, DbColoringActMod, DbInvoice, DbInvoiceActMod, DbMedia,
-    DbMediaActMod, DbPendingWitnessScriptActMod, DbReservedTxo, DbTransfer, DbTransferActMod,
-    DbTransferTransportEndpoint, DbTransferTransportEndpointActMod, DbTransportEndpoint,
-    DbTransportEndpointActMod, DbTxo,
+    DbMediaActMod, DbPendingWitnessScriptActMod, DbReservedTxo, DbToken, DbTokenActMod,
+    DbTokenMedia, DbTokenMediaActMod, DbTransfer, DbTransferActMod, DbTransferTransportEndpoint,
+    DbTransferTransportEndpointActMod, DbTransportEndpoint, DbTransportEndpointActMod, DbTxo,
 };
 #[cfg(feature = "esplora")]
 use crate::database::{DbTxoActMod, DbWalletTransactionActMod};
@@ -300,13 +303,13 @@ use crate::{
         DumbResolver, KEYCHAIN_BTC, RgbRuntime, fault_point, from_str_or_number_mandatory,
         from_str_or_number_optional, get_account_xpubs, get_descriptors,
         get_descriptors_from_xpubs, now, parse_address_str, serialize_bytes, serialize_opt_bytes,
-        str_to_xpub,
+        serialize_u8_keys, str_to_xpub,
     },
     wallet::{
         NUM_KNOWN_SCHEMAS, RGB_GLOBAL_BURN_REASON, RGB_GLOBAL_BURNED_ASSET,
         RGB_GLOBAL_BURNED_INFLATION, RGB_GLOBAL_ISSUED_SUPPLY, RGB_GLOBAL_LINKED_TO_CONTRACT,
-        RGB_METADATA_ALLOWED_INFLATION, RGB_METADATA_BEFORE_BLOCK, SCHEMA_ID_BFA, SCHEMA_ID_IFA,
-        SCHEMA_ID_NIA,
+        RGB_METADATA_ALLOWED_INFLATION, RGB_METADATA_BEFORE_BLOCK, SCHEMA_ID_BFA, SCHEMA_ID_CFA,
+        SCHEMA_ID_IFA, SCHEMA_ID_NIA, SCHEMA_ID_UDA,
     },
 };
 use crate::{keys::WitnessVersion, wallet::TransferKind};

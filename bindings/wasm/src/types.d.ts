@@ -29,7 +29,7 @@ export interface BackupStore {
     list(namespace: string): string[] | Promise<string[]>;
 }
 
-export type AssetSchema = "Nia" | "Ifa" | "Bfa";
+export type AssetSchema = "Nia" | "Uda" | "Cfa" | "Ifa" | "Bfa";
 
 export interface AssignmentsCollection {
     fungible: bigint;
@@ -377,6 +377,32 @@ export interface Media {
     mime: string;
 }
 
+export interface EmbeddedMedia {
+    mime: string;
+    data: Uint8Array;
+}
+
+export interface ProofOfReserves {
+    utxo: Outpoint;
+    proof: Uint8Array;
+}
+
+export interface Token {
+    index: number;
+    ticker: string | null;
+    name: string | null;
+    details: string | null;
+    embeddedMedia: EmbeddedMedia | null;
+    media: Media | null;
+    attachments: Record<string, Media>;
+    reserves: ProofOfReserves | null;
+}
+
+export interface TokenLight extends Omit<Token, "embeddedMedia" | "reserves"> {
+    embeddedMedia: boolean;
+    reserves: boolean;
+}
+
 export interface RgbEvmContractInfo {
     chainId: bigint;
     address: string;
@@ -400,6 +426,14 @@ export interface AssetNIA extends AssetCommon {
     issuedSupply: bigint;
 }
 
+export interface AssetUDA extends AssetCommon {
+    token: TokenLight | null;
+}
+
+export interface AssetCFA extends Omit<AssetCommon, "ticker"> {
+    issuedSupply: bigint;
+}
+
 export interface AssetIFA extends AssetCommon {
     initialSupply: bigint;
     maxSupply: bigint;
@@ -415,6 +449,8 @@ export interface AssetBFA extends AssetCommon {
 
 export interface Assets {
     nia: AssetNIA[] | null;
+    uda: AssetUDA[] | null;
+    cfa: AssetCFA[] | null;
     ifa: AssetIFA[] | null;
     bfa: AssetBFA[] | null;
 }
@@ -429,6 +465,7 @@ export interface Metadata {
     precision: number;
     ticker: string | null;
     details: string | null;
+    token: Token | null;
     bridgeLocation: RgbBridgeLocationInfo | null;
     rejectList: RgbRejectListInfo | null;
     linkedFromContract: string | null;

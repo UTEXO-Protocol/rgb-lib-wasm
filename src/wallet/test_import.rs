@@ -482,6 +482,7 @@ async fn import_contract_all_schemas() {
     for schema in AssetSchema::VALUES {
         // an exhaustive match: a new schema does not compile until it is added here
         let asset_id = match schema {
+            AssetSchema::Uda | AssetSchema::Cfa => continue,
             AssetSchema::Nia => {
                 a.issue_asset_nia(s("NIA"), s("Nia"), 0, vec![100])
                     .unwrap()

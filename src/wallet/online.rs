@@ -9854,9 +9854,8 @@ impl Wallet {
         if recipients.iter().all(|r| r.transport_endpoints.is_empty()) {
             return Ok(());
         }
-        let asset = self.database.check_asset_exists(asset_id.to_string())?;
         let medias = self
-            .get_asset_medias(asset.media_idx)?
+            .list_asset_media(asset_id.to_string())?
             .into_iter()
             .map(|m| match self.media.borrow().get(&m.digest) {
                 Some(bytes) => Ok((m.digest, bytes.clone())),

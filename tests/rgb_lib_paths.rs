@@ -48,12 +48,13 @@ mod wallet {
         get_account_data, recipient_id_from_script_buf, script_buf_from_recipient_id,
     };
     use rgb_lib_wasm::wallet::{
-        Address, AssetBFA, AssetFilter, AssetIFA, AssetNIA, Assets, AssignmentsCollection, Balance,
-        BlockTime, BtcBalance, ConsignmentValidation, DatabaseType, Invoice, InvoiceData,
-        MAX_EXPIRATION_SECS, Media, Metadata, Online, Outpoint, PendingVanillaTx, PsbtInputInfo,
-        PsbtInspection, PsbtOutputInfo, ReceiveData, ReceivedMint, Recipient, RecipientInfo,
-        RecipientType, RgbAllocation, RgbInputInfo, RgbInspection, RgbOperationInfo, RgbOutputInfo,
-        RgbTransitionInfo, SinglesigKeys, Transaction, TransactionType, Transfer, TransferKind,
+        Address, AssetBFA, AssetCFA, AssetFilter, AssetIFA, AssetNIA, AssetUDA, Assets,
+        AssignmentsCollection, Balance, BlockTime, BtcBalance, ConsignmentValidation, DatabaseType,
+        EmbeddedMedia, Invoice, InvoiceData, MAX_EXPIRATION_SECS, Media, Metadata, Online,
+        Outpoint, PendingVanillaTx, ProofOfReserves, PsbtInputInfo, PsbtInspection, PsbtOutputInfo,
+        ReceiveData, ReceivedMint, Recipient, RecipientInfo, RecipientType, RgbAllocation,
+        RgbInputInfo, RgbInspection, RgbOperationInfo, RgbOutputInfo, RgbTransitionInfo,
+        SinglesigKeys, Token, TokenLight, Transaction, TransactionType, Transfer, TransferKind,
         TransferScope, TransferTransportEndpoint, TransitionGlobal, TransitionMetadata,
         TransportEndpoint, TypeOfAssignment, TypeOfTransition, Unspent, Utxo, ValidatedWitness,
         ValidationOptions, ValidationWarning, Wallet, WalletData, WalletDescriptors, WitnessData,
@@ -871,7 +872,7 @@ fn field_sets() {
     fields! { wallet::ExportedContract { contract, media } }
     fields! { wallet::Metadata {
         asset_schema, initial_supply, max_supply, known_circulating_supply, timestamp, name,
-        precision, ticker, details, bridge_location, reject_list, linked_from_contract,
+        precision, ticker, details, token, bridge_location, reject_list, linked_from_contract,
         linked_to_contract
     } }
     fields! { wallet::AssetNIA {
@@ -886,7 +887,21 @@ fn field_sets() {
         asset_id, ticker, name, details, precision, known_circulating_supply, timestamp, added_at,
         balance, media, bridge_location, reject_list
     } }
-    fields! { wallet::Assets { nia, ifa, bfa } }
+    fields! { wallet::EmbeddedMedia { mime, data } }
+    fields! { wallet::ProofOfReserves { utxo, proof } }
+    fields! { wallet::Token {
+        index, ticker, name, details, embedded_media, media, attachments, reserves
+    } }
+    fields! { wallet::TokenLight {
+        index, ticker, name, details, embedded_media, media, attachments, reserves
+    } }
+    fields! { wallet::AssetUDA {
+        asset_id, ticker, name, details, precision, timestamp, added_at, balance, media, token
+    } }
+    fields! { wallet::AssetCFA {
+        asset_id, name, details, precision, issued_supply, timestamp, added_at, balance, media
+    } }
+    fields! { wallet::Assets { nia, uda, cfa, ifa, bfa } }
     fields! { wallet::Balance { settled, future, spendable } }
     fields! { wallet::ReceiveData {
         invoice, recipient_id, expiration_timestamp, batch_transfer_idx, public_key, address
