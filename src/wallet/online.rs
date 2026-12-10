@@ -9421,6 +9421,16 @@ impl Wallet {
     /// Each mint right the spent UTXOs move goes to a UTXO that holds none. If no UTXO is free, the
     /// call returns [`Error::InsufficientAllocationSlots`].
     ///
+    /// If `donation` is true, [`send_end`](Wallet::send_end) broadcasts the transaction as soon as
+    /// it is ready, without an ACK from the recipients. If `donation` is false, all recipients must
+    /// ACK the transfer before the broadcast.
+    ///
+    /// <div class="warning">Warning: donation transfers are less safe than standard transfers
+    /// because the Bitcoin transaction is broadcast without confirmation that the recipients have
+    /// successfully received and validated the consignment. This may result in irreversible asset
+    /// loss. Standard transfers (<tt>donation</tt> set to false) are recommended for
+    /// general-purpose payments.</div>
+    ///
     /// An expiration UTC timestamp must be specified, which will set the expiration of the
     /// transfer. This should be set to the same value specified by the recipient's invoice. After it
     /// passes, the recipient can fail the transfer and the sender does not broadcast it, even when
