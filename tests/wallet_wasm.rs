@@ -562,7 +562,7 @@ async fn test_busy_indexer_retried_after_pauses() {
 // Saved wallet configuration
 // ---------------------------------------------------------------------------
 
-use AssetSchema::{Ifa, Nia};
+use AssetSchema::{Cfa, Ifa, Nia, Uda};
 use BitcoinNetwork::{Regtest, Signet};
 
 fn to_json<T: serde::Serialize>(value: &T) -> serde_json::Value {
@@ -638,7 +638,7 @@ async fn config_restore_updates_saved_settings() {
     for step in 0..3 {
         match step {
             0 => cur.max_allocations_per_utxo = 3,
-            1 => cur.supported_schemas = vec![Nia, Ifa],
+            1 => cur.supported_schemas = vec![Nia, Uda, Cfa],
             _ => cur.allow_reckless_schemas = true,
         }
         Wallet::new(

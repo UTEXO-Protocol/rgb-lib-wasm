@@ -3605,3 +3605,87 @@ async fn out_of_band_transfer_through_js() {
     let e = call(&receiver, consignment, &args).await.unwrap_err();
     assert_eq!(code(&e), "InvalidConsignment");
 }
+
+/// Serialize as the bindings do.
+fn as_js<T: serde::Serialize>(v: &T) -> JsValue {
+    let serializer = serde_wasm_bindgen::Serializer::new()
+        .serialize_large_number_types_as_bigints(true)
+        .serialize_maps_as_objects(true)
+        .serialize_missing_as_null(true);
+    v.serialize(&serializer).unwrap()
+}
+
+#[wasm_bindgen_test]
+fn uda_cfa_values_are_declared() {
+    use rgb_lib_wasm::wallet::{
+        EmbeddedMedia, Media, Outpoint, ProofOfReserves, Token, TokenLight,
+    };
+    use std::collections::HashMap;
+
+    let media = |d: &str| Media {
+        file_path: format!("media/{d}"),
+        digest: d.to_string(),
+        mime: "text/plain".to_string(),
+    };
+    let token = Token {
+        index: 7,
+        ticker: Some("TKN".to_string()),
+        name: None,
+        details: None,
+        embedded_media: Some(EmbeddedMedia {
+            mime: "image/png".to_string(),
+            data: vec![1, 2, 3],
+        }),
+        media: Some(media("m0")),
+        attachments: HashMap::from([(1, media("m1")), (4, media("m4"))]),
+        reserves: Some(ProofOfReserves {
+            utxo: Outpoint {
+                txid: "11".repeat(32),
+                vout: 0,
+            },
+            proof: vec![4, 5, 6],
+        }),
+    };
+    let bytes = |v: JsValue| js_sys::Uint8Array::from(v).to_vec();
+
+    let t = as_js(&token);
+    assert_eq!(
+        prop(&prop(&prop(&t, "attachments"), "1"), "digest"),
+        JsValue::from("m1")
+    );
+    assert!(!prop(&prop(&t, "attachments"), "4").is_undefined());
+    let data = prop(&prop(&t, "embeddedMedia"), "data");
+    assert!(data.is_instance_of::<js_sys::Uint8Array>());
+    assert_eq!(bytes(data), vec![1, 2, 3]);
+    let proof = prop(&prop(&t, "reserves"), "proof");
+    assert!(proof.is_instance_of::<js_sys::Uint8Array>());
+    assert_eq!(bytes(proof), vec![4, 5, 6]);
+
+    let light = TokenLight::from(token.clone());
+    let l = as_js(&light);
+    assert!(!prop(&prop(&l, "attachments"), "1").is_undefined());
+    assert_eq!(prop(&l, "embeddedMedia"), JsValue::TRUE);
+    assert_eq!(prop(&l, "reserves"), JsValue::TRUE);
+
+    for (name, field) in [
+        ("Token", "attachments: Record<string, Media>;"),
+        (
+            "TokenLight",
+            "Omit<Token, \"embeddedMedia\" | \"reserves\">",
+        ),
+        ("TokenLight", "embeddedMedia: boolean;"),
+        ("TokenLight", "reserves: boolean;"),
+        ("AssetSchema", "\"Uda\""),
+        ("AssetSchema", "\"Cfa\""),
+        ("AssetCFA", "issuedSupply: bigint;"),
+        ("EmbeddedMedia", "data: Uint8Array;"),
+        ("ProofOfReserves", "proof: Uint8Array;"),
+        ("AssetUDA", "token: TokenLight | null;"),
+        ("AssetCFA", "Omit<AssetCommon, \"ticker\">"),
+        ("Assets", "uda: AssetUDA[] | null;"),
+        ("Assets", "cfa: AssetCFA[] | null;"),
+        ("Metadata", "token: Token | null;"),
+    ] {
+        assert!(ts_decl(name).contains(field), "{name}: {field}");
+    }
+}
