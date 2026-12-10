@@ -4,22 +4,26 @@ use std::str::FromStr;
 use wasm_bindgen_test::*;
 
 use super::offline::LocalAssetData;
+use super::offline::test_wallet::state;
 use super::test_bfa::utils::{
     PROXY_URL, blind_rcv, default_rcv_expiration, go_online_options, poll_until, recipient,
     refresh, transport_endpoint,
 };
 use super::test_bfa::{funded_wallet, send, wallet_data};
-use super::test_import::{last_operation, media_digests, offline_issuer};
+use super::test_import::{last_operation, media_digests, offline_issuer, online_wallet};
 use super::test_send::{begin_map, invoice, issue};
+use crate::ConsignmentExt;
 use crate::encryption::sha256_digest;
+use crate::keys::restore_keys;
 use crate::wallet::{
     AssetFilter, EmbeddedMedia, Media, Outpoint, ProofOfReserves, SinglesigKeys, Token, TokenLight,
     TransferScope, Wallet,
 };
 use crate::{
     AssetSchema, Assignment, BitcoinNetwork, Error, SchemaId, TransferKind, TransferStatus,
-    WitnessVersion, generate_keys,
+    TypeOfTransition, WitnessVersion, generate_keys,
 };
+use rgbstd::containers::FileContent;
 
 const ASSET_ID: &str = "rgb:uda-token-test";
 
@@ -492,6 +496,13 @@ async fn cfa_failure_keeps_blob_after_reopen() {
     drop(w);
     let w = Wallet::new(wd, keys).await.unwrap();
     assert!(w.media.borrow().contains_key(&png));
+    // the kept blob satisfies an import with no media
+    w.import_contract(ISSUANCE_CFA, vec![]).unwrap();
+    let id = rgbstd::containers::Contract::load(ISSUANCE_CFA)
+        .unwrap()
+        .contract_id()
+        .to_string();
+    assert_eq!(media_digests(&w, &id), HashSet::from([png]));
 }
 
 #[wasm_bindgen_test]
@@ -687,70 +698,20 @@ const UDA_CONTRACT: &[u8] = include_bytes!("../../tests/fixtures/uda_cfa/uda_ind
 const CFA_CONTRACT: &[u8] = include_bytes!("../../tests/fixtures/uda_cfa/cfa_media.rgbc");
 const ATT_TXT: &[u8] = include_bytes!("../../tests/fixtures/uda_cfa/att.txt");
 
-// validate and import the contract into the stock, then write its rows
-fn save_contract(w: &Wallet, bytes: &[u8], schema: AssetSchema) -> String {
-    use crate::{ConsignmentExt, FileContent};
-    use rgbstd::containers::Contract;
-    use rgbstd::validation::ValidationConfig;
-    let contract = Contract::load(bytes).unwrap();
-    let config = ValidationConfig {
-        chain_net: w.chain_net(),
-        ..Default::default()
-    };
-    let valid = contract
-        .validate(&schema.schema_rules(), &crate::DumbResolver, &config)
-        .unwrap();
-    let id = valid.contract_id();
-    let timestamp = valid.genesis.timestamp;
-    let mut runtime = w.rgb_runtime().unwrap();
-    runtime
-        .import_contract(valid, &crate::DumbResolver)
-        .unwrap();
-    let (token, media_idx, name, ticker, supply) = match schema {
-        AssetSchema::Uda => {
-            let data = runtime
-                .contract_wrapper::<schemata::UniqueDigitalAsset>(id)
-                .unwrap()
-                .token_data();
-            let token = Token::from_token_data(&data, w.get_media_dir());
-            (Some(token), None, "NAME", Some("TICKER".to_string()), 1)
-        }
-        _ => {
-            let terms = runtime
-                .contract_wrapper::<schemata::CollectibleFungibleAsset>(id)
-                .unwrap()
-                .contract_terms();
-            let m = Media::from_attachment(&terms.media.unwrap(), w.get_media_dir());
-            let idx = w.get_or_insert_media(m.digest, m.mime).unwrap();
-            (None, Some(idx), "NAME", None, AMOUNT * 2)
-        }
-    };
-    drop(runtime);
-    let data = LocalAssetData {
-        name: name.to_string(),
-        precision: 0,
-        ticker,
-        details: None,
-        media_idx,
-        initial_supply: supply,
-        max_supply: None,
-        known_circulating_supply: None,
-        bridge_location: None,
-        reject_list: None,
-        linked_from_contract: None,
-        token,
-    };
-    w.add_asset_to_db(id.to_string(), &schema, None, timestamp, data)
-        .unwrap();
-    id.to_string()
-}
-
 #[wasm_bindgen_test]
 async fn queries_on_rgb_lib_contracts() {
     let (wd, keys) = wallet_data(vec![AssetSchema::Nia, AssetSchema::Uda, AssetSchema::Cfa]);
     let w = Wallet::new(wd, keys).await.unwrap();
-    let uda_id = save_contract(&w, UDA_CONTRACT, AssetSchema::Uda);
-    let cfa_id = save_contract(&w, CFA_CONTRACT, AssetSchema::Cfa);
+    w.import_contract(UDA_CONTRACT, vec![PNG.to_vec(), ATT_TXT.to_vec()])
+        .unwrap();
+    w.import_contract(CFA_CONTRACT, vec![PNG.to_vec()]).unwrap();
+    let contract_id = |bytes| {
+        rgbstd::containers::Contract::load(bytes)
+            .unwrap()
+            .contract_id()
+            .to_string()
+    };
+    let (uda_id, cfa_id) = (contract_id(UDA_CONTRACT), contract_id(CFA_CONTRACT));
     let (png, txt) = (digest(PNG), digest(ATT_TXT));
 
     let assets = w.list_assets(vec![AssetSchema::Uda]).unwrap();
@@ -789,7 +750,15 @@ async fn queries_on_rgb_lib_contracts() {
             data: vec![1, 3, 9],
         })
     );
-    assert_eq!(token.reserves.unwrap().proof, vec![2, 4, 6, 10]);
+    let reserves = token.reserves.unwrap();
+    assert_eq!(reserves.proof, vec![2, 4, 6, 10]);
+    assert_eq!(
+        reserves.utxo,
+        Outpoint {
+            txid: "e5a3e577309df31bd606f48049049d2e1e02b048206ba232944fcc053a176ccb".to_string(),
+            vout: 0,
+        }
+    );
     assert!(
         w.get_asset_metadata(cfa_id.clone())
             .unwrap()
@@ -835,4 +804,245 @@ async fn metadata_reads_stock_only_with_flag() {
         .unwrap();
     assert_eq!(token.index, 3);
     assert!(token.embedded_media.is_none() && token.reserves.is_none());
+}
+
+// Fixtures come from rgb-lib at 5006b038.
+const ISSUANCE_UDA: &[u8] = include_bytes!("../../tests/fixtures/inspection/issuance_uda.rgbc");
+const ISSUANCE_CFA: &[u8] = include_bytes!("../../tests/fixtures/inspection/issuance_cfa.rgbc");
+const TRANSFER_UDA: &[u8] = include_bytes!("../../tests/fixtures/inspection/transfer_uda.rgbc");
+const TRANSFER_CFA: &[u8] = include_bytes!("../../tests/fixtures/inspection/transfer_cfa.rgbc");
+const FASCIA_UDA_CONTRACT: &[u8] =
+    include_bytes!("../../tests/fixtures/inspection/fascia_uda_contract.rgbc");
+const FASCIA_CFA_CONTRACT: &[u8] =
+    include_bytes!("../../tests/fixtures/inspection/fascia_cfa_contract.rgbc");
+const FASCIA_UDA_PSBT: &str = include_str!("../../tests/fixtures/inspection/fascia_uda.psbt");
+const FASCIA_UDA: &[u8] = include_bytes!("../../tests/fixtures/inspection/fascia_uda.fascia");
+const FASCIA_CFA_PSBT: &str = include_str!("../../tests/fixtures/inspection/fascia_cfa.psbt");
+const FASCIA_CFA: &[u8] = include_bytes!("../../tests/fixtures/inspection/fascia_cfa.fascia");
+// the rgb-lib wallet that made the fascia fixtures
+const FASCIA_MNEMONIC: &str =
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+#[wasm_bindgen_test]
+async fn export_import_uda_cfa() {
+    let a = offline_issuer(AssetSchema::VALUES.to_vec()).await;
+    let uda = a
+        .issue_asset_uda(
+            "TICKER".to_string(),
+            "NAME".to_string(),
+            None,
+            0,
+            Some(ATT_TXT.to_vec()),
+            vec![PNG.to_vec(), ATT_TXT.to_vec()],
+        )
+        .unwrap()
+        .asset_id;
+    let cfa = a
+        .issue_asset_cfa(
+            "NAME".to_string(),
+            None,
+            0,
+            vec![AMOUNT],
+            Some(PNG.to_vec()),
+        )
+        .unwrap()
+        .asset_id;
+    let exported = a.export_contract(uda.clone()).unwrap();
+    assert_eq!(exported.media.len(), 2);
+    assert_eq!(
+        exported
+            .media
+            .iter()
+            .map(|m| digest(m))
+            .collect::<HashSet<_>>(),
+        HashSet::from([digest(PNG), digest(ATT_TXT)])
+    );
+
+    // a missing token media fails and changes nothing
+    let (wd, keys) = wallet_data(AssetSchema::VALUES.to_vec());
+    let c = Wallet::new(wd, keys).await.unwrap();
+    for media in [vec![], vec![ATT_TXT.to_vec()]] {
+        let before = state(&c);
+        let res = c.import_contract(&exported.contract, media);
+        assert!(
+            matches!(res, Err(Error::InvalidAttachments { .. })),
+            "{res:?}"
+        );
+        assert_eq!(state(&c), before);
+    }
+
+    // surplus media is ignored
+    let b = c;
+    for id in [&cfa, &uda] {
+        let exported = a.export_contract(id.clone()).unwrap();
+        let mut media = exported.media.clone();
+        media.push(b"surplus".to_vec());
+        b.import_contract(&exported.contract, media).unwrap();
+        if id == &cfa {
+            assert_eq!(exported.media, vec![PNG.to_vec()]);
+            assert_eq!(
+                *b.media.borrow(),
+                HashMap::from([(digest(PNG), PNG.to_vec())])
+            );
+        }
+        // the media paths differ: each wallet has its own media dir
+        let without_token = |w: &Wallet| {
+            let mut m = w.get_asset_metadata(id.to_string()).unwrap();
+            m.token = None;
+            m
+        };
+        assert_eq!(without_token(&b), without_token(&a));
+    }
+    let token = |w: &Wallet| w.get_asset_metadata(uda.clone()).unwrap().token.unwrap();
+    let (ta, tb) = (token(&a), token(&b));
+    let (ma, mb) = (ta.media.unwrap(), tb.media.unwrap());
+    assert_eq!((&mb.digest, &mb.mime), (&ma.digest, &ma.mime));
+    assert_eq!(mb.mime, "text/plain");
+    assert_eq!(tb.attachments.len(), 2);
+    for id in [0, 1] {
+        assert_eq!(tb.attachments[&id].digest, ta.attachments[&id].digest);
+        assert_eq!(tb.attachments[&id].mime, ta.attachments[&id].mime);
+    }
+    assert_eq!(tb.attachments[&0].mime, "image/png");
+    let stored = b.media.borrow();
+    assert_eq!(stored.get(&digest(PNG)).unwrap(), PNG);
+    assert_eq!(stored.get(&digest(ATT_TXT)).unwrap(), ATT_TXT);
+    assert!(!stored.contains_key(&digest(b"surplus")));
+    drop(stored);
+
+    // an issuance consignment does not need the media
+    a.media.borrow_mut().remove(&digest(ATT_TXT));
+    assert!(matches!(
+        a.export_contract(uda.clone()),
+        Err(Error::IO { .. })
+    ));
+    let idx = a
+        .list_transfers(AssetFilter::Id(uda.clone()), TransferScope::All)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.kind == TransferKind::Issuance)
+        .unwrap()
+        .idx;
+    assert_eq!(
+        a.get_consignment(idx).unwrap(),
+        Some(a.export_contract_bytes(uda).unwrap())
+    );
+}
+
+#[wasm_bindgen_test]
+async fn inspect_fascia_uda_cfa_with_wallet() {
+    let keys = restore_keys(
+        BitcoinNetwork::Regtest,
+        FASCIA_MNEMONIC.to_string(),
+        WitnessVersion::Taproot,
+    )
+    .unwrap();
+    let (wd, _) = wallet_data(AssetSchema::VALUES.to_vec());
+    let w = Wallet::new(wd, SinglesigKeys::from_keys(&keys, None))
+        .await
+        .unwrap();
+    for (contract, psbt, fascia, schema, assignment) in [
+        (
+            FASCIA_UDA_CONTRACT,
+            FASCIA_UDA_PSBT,
+            FASCIA_UDA,
+            AssetSchema::Uda,
+            Assignment::NonFungible,
+        ),
+        (
+            FASCIA_CFA_CONTRACT,
+            FASCIA_CFA_PSBT,
+            FASCIA_CFA,
+            AssetSchema::Cfa,
+            Assignment::Fungible(66),
+        ),
+    ] {
+        w.import_contract(contract, vec![]).unwrap();
+        let id = rgbstd::containers::Contract::load(contract)
+            .unwrap()
+            .contract_id()
+            .to_string();
+        let psbt = psbt.trim().to_string();
+        let mine = w
+            .inspect_fascia(psbt.clone(), fascia, None, u64::MAX, u32::MAX)
+            .unwrap();
+        let bare = crate::no_wallet::inspect_fascia(
+            psbt,
+            fascia,
+            None,
+            u64::MAX,
+            u32::MAX,
+            BitcoinNetwork::Regtest,
+            Some(HashMap::from([(id.clone(), schema)])),
+        )
+        .unwrap();
+        assert_eq!(mine.txid, bare.txid);
+        let summary = |inspection: &crate::no_wallet::RgbInspection| {
+            assert_eq!(inspection.operations.len(), 1);
+            let op = &inspection.operations[0];
+            assert_eq!(op.asset_id, id);
+            assert_eq!(op.checked_schema, Some(schema));
+            assert_eq!(op.transitions.len(), 1);
+            let t = &op.transitions[0];
+            assert_eq!(t.r#type, TypeOfTransition::Transfer);
+            let outputs: Vec<_> = t.outputs.iter().map(|o| o.assignment.clone()).collect();
+            assert!(outputs.contains(&assignment));
+            (t.opid.clone(), outputs)
+        };
+        assert_eq!(summary(&mine), summary(&bare));
+    }
+}
+
+// a receiver learns the asset from a transfer, without the media bytes
+#[wasm_bindgen_test]
+async fn save_new_asset_uda_cfa() {
+    let (r, online) = online_wallet(AssetSchema::VALUES.to_vec()).await;
+    for (transfer, issuance, schema) in [
+        (TRANSFER_UDA, ISSUANCE_UDA, AssetSchema::Uda),
+        (TRANSFER_CFA, ISSUANCE_CFA, AssetSchema::Cfa),
+    ] {
+        let consignment = crate::RgbTransfer::load(transfer).unwrap();
+        let id = consignment.contract_id().to_string();
+        let txid = consignment
+            .bundled_witnesses()
+            .next()
+            .unwrap()
+            .witness_id()
+            .to_string();
+        r.save_new_asset(online, consignment, txid).await.unwrap();
+        let meta = r.get_asset_metadata(id.clone()).unwrap();
+        assert_eq!(meta.asset_schema, schema);
+        assert_eq!(meta.name, "asset name");
+        assert_eq!(meta.precision, 7);
+        assert_eq!(
+            meta.details.as_deref(),
+            Some("details with ℧nicode characters")
+        );
+        assert_eq!(r.export_contract_bytes(id.clone()).unwrap(), issuance);
+        if schema == AssetSchema::Uda {
+            assert_eq!(meta.ticker.as_deref(), Some("TICKER"));
+            assert_eq!(meta.initial_supply, 1);
+            let token = meta.token.unwrap();
+            assert_eq!(token.index, 0);
+            assert_eq!(token.media.as_ref().unwrap().digest, digest(ATT_TXT));
+            assert_eq!(token.media.unwrap().mime, "text/plain");
+            assert_eq!(token.attachments[&0].digest, digest(PNG));
+            assert_eq!(token.attachments[&1].digest, digest(ATT_TXT));
+        } else {
+            assert_eq!(meta.ticker, None);
+            assert_eq!(meta.initial_supply, AMOUNT);
+            assert!(meta.token.is_none());
+            let media: Vec<_> = r
+                .list_asset_media(id.clone())
+                .unwrap()
+                .into_iter()
+                .map(|m| (m.digest, m.mime))
+                .collect();
+            assert_eq!(media, vec![(digest(PNG), "image/png".to_string())]);
+        }
+        let res = r.export_contract(id.clone());
+        assert!(matches!(res, Err(Error::IO { .. })), "{res:?}");
+        assert!(!r.media.borrow().contains_key(&digest(ATT_TXT)));
+        assert!(!r.media.borrow().contains_key(&digest(PNG)));
+    }
 }

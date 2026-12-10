@@ -802,25 +802,26 @@ fn genesis_info(
     };
 
     let (name, ticker, details, precision) = match asset_schema {
-        AssetSchema::Nia | AssetSchema::Ifa => {
+        AssetSchema::Nia | AssetSchema::Uda | AssetSchema::Ifa => {
             let spec: AssetSpec =
                 global(contract_id, genesis, GS_NOMINAL)?.ok_or(missing(GS_NOMINAL))?;
             let ticker = spec.ticker.to_string();
             (spec.name, Some(ticker), spec.details, spec.precision)
         }
-        AssetSchema::Bfa => {
-            let ticker: UnicodeTicker =
-                global(contract_id, genesis, GS_TICKER)?.ok_or(missing(GS_TICKER))?;
+        AssetSchema::Bfa | AssetSchema::Cfa => {
+            // only BFA has a ticker
+            let ticker: Option<String> = if matches!(asset_schema, AssetSchema::Bfa) {
+                let t: UnicodeTicker =
+                    global(contract_id, genesis, GS_TICKER)?.ok_or(missing(GS_TICKER))?;
+                Some(t.to_string())
+            } else {
+                None
+            };
             let name: Name = global(contract_id, genesis, GS_NAME)?.ok_or(missing(GS_NAME))?;
             let details: Option<Details> = global(contract_id, genesis, GS_DETAILS)?;
             let precision: Precision =
                 global(contract_id, genesis, GS_PRECISION)?.ok_or(missing(GS_PRECISION))?;
-            (name, Some(ticker.to_string()), details, precision)
-        }
-        schema @ (AssetSchema::Uda | AssetSchema::Cfa) => {
-            return Err(Error::UnknownRgbSchema {
-                schema_id: SchemaId::from(schema).to_string(),
-            });
+            (name, ticker, details, precision)
         }
     };
 
@@ -883,7 +884,13 @@ fn genesis_info(
 
     // the media of the asset, read from the same fields the wallet extracts its attachments from
     let terms: ContractTerms = global(contract_id, genesis, GS_TERMS)?.ok_or(missing(GS_TERMS))?;
-    let media: Vec<RgbMediaInfo> = terms.media.iter().map(RgbMediaInfo::from).collect();
+    let mut media: Vec<RgbMediaInfo> = terms.media.iter().map(RgbMediaInfo::from).collect();
+    if matches!(asset_schema, AssetSchema::Uda) {
+        let token_data: TokenData =
+            global(contract_id, genesis, GS_TOKENS)?.ok_or(missing(GS_TOKENS))?;
+        media.extend(token_data.media.iter().map(RgbMediaInfo::from));
+        media.extend(token_data.attachments.values().map(RgbMediaInfo::from));
+    }
 
     Ok(RgbGenesisInfo {
         chain_net: genesis.chain_net.prefix().to_string(),
@@ -1710,6 +1717,10 @@ pub(crate) mod tests {
             fixture!("issuance_ifa_linked.all.json"),
         );
         matches_rgb_lib(bfa, BundleFilter::All, fixture!("issuance_bfa.all.json"));
+        let uda = fixture!("issuance_uda.rgbc");
+        matches_rgb_lib(uda, BundleFilter::All, fixture!("issuance_uda.all.json"));
+        let cfa = fixture!("issuance_cfa.rgbc");
+        matches_rgb_lib(cfa, BundleFilter::All, fixture!("issuance_cfa.all.json"));
     }
 
     #[test]
@@ -1721,6 +1732,10 @@ pub(crate) mod tests {
             fixture!("send.terminals.json"),
         );
         matches_rgb_lib(SEND, BundleFilter::All, fixture!("send.all.json"));
+        let uda = fixture!("transfer_uda.rgbc");
+        matches_rgb_lib(uda, BundleFilter::All, fixture!("transfer_uda.all.json"));
+        let cfa = fixture!("transfer_cfa.rgbc");
+        matches_rgb_lib(cfa, BundleFilter::All, fixture!("transfer_cfa.all.json"));
         matches_rgb_lib(
             SEND,
             BundleFilter::Witness(t1),
@@ -1783,7 +1798,7 @@ pub(crate) mod tests {
 
     #[test]
     fn fascia_matches_rgb_lib() {
-        let cases: [(&[u8], &[u8], &[u8]); 4] = [
+        let cases: [(&[u8], &[u8], &[u8]); 6] = [
             (
                 fixture!("fascia_send.psbt"),
                 fixture!("fascia_send.fascia"),
@@ -1803,6 +1818,16 @@ pub(crate) mod tests {
                 fixture!("fascia_link.psbt"),
                 fixture!("fascia_link.fascia"),
                 fixture!("fascia_link.json"),
+            ),
+            (
+                fixture!("fascia_uda.psbt"),
+                fixture!("fascia_uda.fascia"),
+                fixture!("fascia_uda.json"),
+            ),
+            (
+                fixture!("fascia_cfa.psbt"),
+                fixture!("fascia_cfa.fascia"),
+                fixture!("fascia_cfa.json"),
             ),
         ];
         for (psbt_bytes, fascia, expected) in cases {

@@ -187,8 +187,8 @@ use rgbstd::{
         Consignment, Contract, UniversalFile, ValidConsignment, ValidContract, ValidTransfer,
     },
     contract::{
-        AllocatedState, ContractBuilder, ContractData, FilteredContractState, IssuerWrapper,
-        TransitionBuilder,
+        AllocatedState, ContractBuilder, ContractData, ContractStateRead, FilteredContractState,
+        IssuerWrapper, TransitionBuilder,
     },
     info::{ContractInfo, SchemaInfo},
     invoice::{InvoiceState, Pay2Vout},
@@ -220,15 +220,15 @@ use rgbstd::{
     daggy::NodeIndex,
     validation::{OpsDag, Warning},
 };
-use schemata::{BfaWrapper, IfaWrapper, NiaWrapper};
+use schemata::{BfaWrapper, CfaWrapper, IfaWrapper, NiaWrapper, UdaWrapper};
 use schemata::{
     BridgedFungibleAsset, CollectibleFungibleAsset, GS_BRIDGE_LOCATION, GS_BURN_REASON,
     GS_BURNED_ASSET, GS_BURNED_INFLATION, GS_DETAILS, GS_ISSUED_SUPPLY, GS_LINKED_FROM_CONTRACT,
     GS_LINKED_TO_CONTRACT, GS_MAX_SUPPLY, GS_NAME, GS_NOMINAL, GS_PRECISION, GS_REJECT_LIST,
-    GS_REJECT_LIST_URL, GS_TERMS, GS_TICKER, InflatableFungibleAsset, MS_ALLOWED_INFLATION,
-    MS_BEFORE_BLOCK, NonInflatableAsset, OS_ASSET, OS_INFLATION, OS_LINK, OS_MINT, TS_BURN,
-    TS_INFLATION, TS_LINK, TS_MINT, TS_PROPAGATE, TS_TRANSFER, TS_TRANSFER_INFLATION,
-    TS_TRANSFER_LINK, UniqueDigitalAsset,
+    GS_REJECT_LIST_URL, GS_TERMS, GS_TICKER, GS_TOKENS, InflatableFungibleAsset,
+    MS_ALLOWED_INFLATION, MS_BEFORE_BLOCK, NonInflatableAsset, OS_ASSET, OS_INFLATION, OS_LINK,
+    OS_MINT, TS_BURN, TS_INFLATION, TS_LINK, TS_MINT, TS_PROPAGATE, TS_TRANSFER,
+    TS_TRANSFER_INFLATION, TS_TRANSFER_LINK, UniqueDigitalAsset,
 };
 use serde::de::{self, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};

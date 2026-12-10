@@ -724,6 +724,18 @@ impl WasmWallet {
         exported_contract_to_js(&exported)
     }
 
+    /// Export the contract of an RGB asset (bytes, no bundles), without its media.
+    #[wasm_bindgen(js_name = "exportContractBytes")]
+    pub fn export_contract_bytes(
+        &self,
+        #[wasm_bindgen(js_name = "assetId")] asset_id: &str,
+    ) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .borrow()
+            .export_contract_bytes(asset_id.to_string())
+            .map_err(js_err)
+    }
+
     /// Import the contract of an RGB asset (bytes, no bundles) with the bytes of the media it needs.
     #[wasm_bindgen(js_name = "importContract")]
     pub fn import_contract(

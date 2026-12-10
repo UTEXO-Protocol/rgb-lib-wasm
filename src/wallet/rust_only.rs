@@ -337,6 +337,12 @@ impl Wallet {
         Ok(known)
     }
 
+    fn terms_media_idx(&self, media: Option<Attachment>) -> Result<Option<i32>, Error> {
+        media
+            .map(|a| self.get_or_insert_media(hex::encode(a.digest), a.ty.to_string()))
+            .transpose()
+    }
+
     /// Import a new contract into the RGB stock, read its asset data and save the asset in the DB.
     pub(crate) fn save_new_asset_internal(
         &self,
@@ -345,17 +351,51 @@ impl Wallet {
         valid_contract: ValidContract,
         valid_transfer: Option<ValidTransfer>,
     ) -> Result<(), Error> {
-        if matches!(asset_schema, AssetSchema::Uda | AssetSchema::Cfa) {
-            return Err(Error::UnknownRgbSchema {
-                schema_id: SchemaId::from(asset_schema).to_string(),
-            });
-        }
         // a contract has no witnesses to resolve
         runtime.import_contract(valid_contract.clone(), &DumbResolver)?;
         let contract_id = valid_contract.contract_id();
         let timestamp = valid_contract.genesis.timestamp;
         let local_asset_data = match &asset_schema {
-            AssetSchema::Uda | AssetSchema::Cfa => unreachable!(),
+            AssetSchema::Uda => {
+                let contract = runtime.contract_wrapper::<UniqueDigitalAsset>(contract_id)?;
+                let spec = contract.spec();
+                let media_idx = self.terms_media_idx(contract.contract_terms().media)?;
+                LocalAssetData {
+                    name: spec.name().to_string(),
+                    precision: spec.precision.into(),
+                    ticker: Some(spec.ticker().to_string()),
+                    details: spec.details().map(|d| d.to_string()),
+                    media_idx,
+                    initial_supply: 1,
+                    max_supply: None,
+                    known_circulating_supply: None,
+                    bridge_location: None,
+                    reject_list: None,
+                    linked_from_contract: None,
+                    token: Some(Token::from_token_data(
+                        &contract.token_data(),
+                        self.get_media_dir(),
+                    )),
+                }
+            }
+            AssetSchema::Cfa => {
+                let contract = runtime.contract_wrapper::<CollectibleFungibleAsset>(contract_id)?;
+                let media_idx = self.terms_media_idx(contract.contract_terms().media)?;
+                LocalAssetData {
+                    name: contract.name().to_string(),
+                    precision: contract.precision().into(),
+                    ticker: None,
+                    details: contract.details().map(|d| d.to_string()),
+                    media_idx,
+                    initial_supply: contract.total_issued_supply().into(),
+                    max_supply: None,
+                    known_circulating_supply: None,
+                    bridge_location: None,
+                    reject_list: None,
+                    linked_from_contract: None,
+                    token: None,
+                }
+            }
             AssetSchema::Nia => {
                 let contract = runtime.contract_wrapper::<NonInflatableAsset>(contract_id)?;
                 let spec = contract.spec();
@@ -364,14 +404,7 @@ impl Wallet {
                 let details = spec.details().map(|d| d.to_string());
                 let precision = spec.precision.into();
                 let initial_supply = contract.total_issued_supply().into();
-                let media_idx = if let Some(attachment) = contract.contract_terms().media {
-                    Some(self.get_or_insert_media(
-                        hex::encode(attachment.digest),
-                        attachment.ty.to_string(),
-                    )?)
-                } else {
-                    None
-                };
+                let media_idx = self.terms_media_idx(contract.contract_terms().media)?;
                 LocalAssetData {
                     name,
                     precision,
@@ -394,14 +427,7 @@ impl Wallet {
                 let name = spec.name().to_string();
                 let details = spec.details().map(|d| d.to_string());
                 let precision = spec.precision.into();
-                let media_idx = if let Some(attachment) = contract.contract_terms().media {
-                    Some(self.get_or_insert_media(
-                        hex::encode(attachment.digest),
-                        attachment.ty.to_string(),
-                    )?)
-                } else {
-                    None
-                };
+                let media_idx = self.terms_media_idx(contract.contract_terms().media)?;
                 let initial_supply = contract.total_issued_supply().into();
                 let max_supply = contract.max_supply().into();
                 let known_circulating_supply = match valid_transfer {
@@ -432,14 +458,7 @@ impl Wallet {
             }
             AssetSchema::Bfa => {
                 let contract = runtime.contract_wrapper::<BridgedFungibleAsset>(contract_id)?;
-                let media_idx = if let Some(attachment) = contract.contract_terms().media {
-                    Some(self.get_or_insert_media(
-                        hex::encode(attachment.digest),
-                        attachment.ty.to_string(),
-                    )?)
-                } else {
-                    None
-                };
+                let media_idx = self.terms_media_idx(contract.contract_terms().media)?;
                 let reject_list = contract.reject_list().map(RgbRejectListInfo::from);
                 LocalAssetData {
                     name: contract.name().to_string(),

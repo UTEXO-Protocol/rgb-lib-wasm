@@ -548,7 +548,7 @@ To protect a wallet:
 | `inspectFascia(psbt, fascia, entropy?, maxFasciaSize, maxBundles, network, assetSchemas)` | Check that a PSBT commits to the fascia of its RGB operation and inspect the operation, without a wallet. Refuses a fascia larger than `maxFasciaSize` bytes (`bigint \| number`), with more than `maxBundles` bundles, or not disclosing every transition its bundles commit to. `assetSchemas` (`Record<string, AssetSchema> \| null`) holds the schemas of the assets to check: only the structure of their transitions is checked, and each operation reports its `checkedSchema` (`null` when unchecked) |
 | `fillSpvProofs(bytes, indexerConfig, signal?)` | Fill in the SPV proofs a transfer consignment misses, from an esplora indexer. `indexerConfig` is `{ Esplora: { url } }`. Returns `{ withoutProof, rewritten, consignment }` |
 
-Rust callers can use `no_wallet::validate_consignment_with_resolver`, with their own synchronous witness, claim and reject list resolvers. It takes the consignment bytes in place of a path, because a browser has no files. A resolver cannot block on network I/O in a browser, so it must already hold its data. JavaScript does not export it, as the rgb-lib bindings do not. UDA and CFA consignments give `UnknownRgbSchema`, because this library does not support these schemas.
+Rust callers can use `no_wallet::validate_consignment_with_resolver`, with their own synchronous witness, claim and reject list resolvers. It takes the consignment bytes in place of a path, because a browser has no files. A resolver cannot block on network I/O in a browser, so it must already hold its data. JavaScript does not export it, as the rgb-lib bindings do not.
 
 Network and witness version arguments take the exact names: `'Mainnet'`, `'Testnet'`, `'Testnet4'`, `'Signet'`, `'Regtest'`, `'SignetCustom'`; `'Taproot'`, `'SegWitV0'`.
 
@@ -582,7 +582,8 @@ Network and witness version arguments take the exact names: `'Mainnet'`, `'Testn
 | `getBtcBalance(online?, skipSync, signal?)` | yes | Get BTC balance, after a sync unless `skipSync` |
 | `getAssetBalance(assetId)` | no | Get balance for an RGB asset |
 | `getAssetMetadata(assetId)` | no | Get metadata for an RGB asset (name, ticker, precision, supply, etc.) |
-| `exportContract(assetId)` | no | Export the contract of an RGB asset (bytes, no bundles) with the bytes of its media |
+| `exportContract(assetId)` | no | Export the contract of an RGB asset (bytes, no bundles) with the bytes of its media, one per digest |
+| `exportContractBytes(assetId)` | no | Export the contract of an RGB asset (bytes, no bundles), without its media |
 | `importContract(contract, media)` | no | Import the contract of an RGB asset (bytes, no bundles); its media comes from the wallet or from `media` (Uint8Array[]) |
 | `listAssets(schemas)` | no | List known RGB assets |
 | `listTransfers(assetFilter, scope)` | no | List RGB transfers by asset filter and scope |

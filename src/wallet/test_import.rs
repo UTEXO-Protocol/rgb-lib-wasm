@@ -43,7 +43,7 @@ fn zero() -> Balance {
 }
 
 /// A wallet with no UTXOs, online.
-async fn online_wallet(schemas: Vec<AssetSchema>) -> (Wallet, Online) {
+pub(super) async fn online_wallet(schemas: Vec<AssetSchema>) -> (Wallet, Online) {
     let (wd, keys) = wallet_data(schemas);
     let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let online = wallet.go_online(go_online_options(false)).await.unwrap();
@@ -475,14 +475,23 @@ async fn import_contract_success() {
 
 #[wasm_bindgen_test]
 async fn import_contract_all_schemas() {
-    let schemas = vec![AssetSchema::Nia, AssetSchema::Ifa, AssetSchema::Bfa];
-    let a = offline_issuer(schemas.clone()).await;
-    let (wd, keys) = wallet_data(schemas);
+    let schemas = AssetSchema::VALUES.to_vec();
+    let (wd, keys) = wallet_data(schemas.clone());
     let b = Wallet::new(wd, keys).await.unwrap();
     for schema in AssetSchema::VALUES {
+        let a = offline_issuer(schemas.clone()).await;
         // an exhaustive match: a new schema does not compile until it is added here
         let asset_id = match schema {
-            AssetSchema::Uda | AssetSchema::Cfa => continue,
+            AssetSchema::Uda => {
+                a.issue_asset_uda(s("UDA"), s("Uda"), None, 0, None, vec![])
+                    .unwrap()
+                    .asset_id
+            }
+            AssetSchema::Cfa => {
+                a.issue_asset_cfa(s("Cfa"), None, 0, vec![100], None)
+                    .unwrap()
+                    .asset_id
+            }
             AssetSchema::Nia => {
                 a.issue_asset_nia(s("NIA"), s("Nia"), 0, vec![100])
                     .unwrap()
