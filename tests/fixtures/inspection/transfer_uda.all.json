@@ -1,0 +1,93 @@
+{
+  "consignment_id": "rgb:csg:w4_km18c-jGNoocq-hMV2GEd-iuEU8z2-WUPYDCM-i5OMstY#florida-detail-darwin",
+  "version": 1,
+  "is_transfer": true,
+  "asset_id": "rgb:1zJdeHyd-Ek_3axP-MRPc3A1-H3~idRJ-f6gtovX-JE_ZIzY",
+  "asset_schema": "Uda",
+  "genesis": {
+    "chain_net": "bcrt",
+    "timestamp": 1796906232,
+    "issuer": "ssi:anonymous",
+    "name": "asset name",
+    "ticker": "TICKER",
+    "details": "details with ℧nicode characters",
+    "precision": 7,
+    "issued_supply": null,
+    "max_supply": null,
+    "linked_from_contract": null,
+    "bridge_location": null,
+    "reject_list": null,
+    "media": [
+      {
+        "digest": "01d55557ecdae250daf0120901373870e2a493b178431392b0c1b8abd3aa4939",
+        "mime": "text/plain"
+      },
+      {
+        "digest": "d65cf594bd85a40c7e5336be6168ab8a9ac89ad26df35a3affce8250584945a0",
+        "mime": "image/png"
+      },
+      {
+        "digest": "01d55557ecdae250daf0120901373870e2a493b178431392b0c1b8abd3aa4939",
+        "mime": "text/plain"
+      }
+    ],
+    "outputs": [
+      {
+        "txid": "950aace06799b796fb12aa6addbf04fa9080e7d1962a35ec71057cd459a6c727",
+        "vout": 0,
+        "blinding": 4329411480519498280,
+        "assignment": "NonFungible",
+        "is_concealed": false,
+        "recipient_id": null,
+        "is_ours": null,
+        "is_terminal": false
+      }
+    ]
+  },
+  "witnesses": [
+    {
+      "txid": "1ac0d31d171ac63efd324fafc31b64b4f71c1756d40fcd95d68c28ca10ae2b2f",
+      "close_method": "opretFirst",
+      "commitment_hex": "b713d642b5365df08c6d33f6b95dbdf84759f9ed4ae13b81a61b4040e8b6aabc",
+      "operations": [
+        {
+          "asset_id": "rgb:1zJdeHyd-Ek_3axP-MRPc3A1-H3~idRJ-f6gtovX-JE_ZIzY",
+          "committed_transition_count": 1,
+          "committed_input_count": 1,
+          "transitions": [
+            {
+              "type": "Transfer",
+              "opid": "12c297f72d6513cf3ad306e02d19f8aaae7bb8417086b4d3ff5d4ee6fb509631",
+              "inputs": [
+                {
+                  "opout": {
+                    "opid": "d7325d787c9d124fb76b13cc44f7370351f7fe275125fea0b68bd7244f992336",
+                    "assignment_type": "Asset",
+                    "index": 0
+                  },
+                  "vin": 0,
+                  "assignment": "NonFungible"
+                }
+              ],
+              "outputs": [
+                {
+                  "txid": null,
+                  "vout": null,
+                  "blinding": null,
+                  "assignment": "NonFungible",
+                  "is_concealed": true,
+                  "recipient_id": "bcrt:utxob:IzzSUl28-6RB2Q8U-RW5GMEr-hOf5jSE-qTTr907-ptzxvrO-m09N0",
+                  "is_ours": null,
+                  "is_terminal": true
+                }
+              ],
+              "globals": [],
+              "metadata": []
+            }
+          ],
+          "checked_schema": null
+        }
+      ]
+    }
+  ]
+}

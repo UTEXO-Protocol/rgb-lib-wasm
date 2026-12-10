@@ -548,7 +548,10 @@ async fn get_consignment_fails_for_unknown_transfer() {
 
 #[wasm_bindgen_test]
 async fn export_contract_fails_for_unknown_asset() {
-    let e = wallet().await.export_contract("rgb:unknown").unwrap_err();
+    let w = wallet().await;
+    let e = w.export_contract_bytes("rgb:unknown").unwrap_err();
+    assert_eq!(code(&e), "AssetNotFound");
+    let e = w.export_contract("rgb:unknown").unwrap_err();
     assert_eq!(code(&e), "AssetNotFound");
     assert_eq!(prop(&e, "assetId"), "rgb:unknown");
     let e = err(e);
@@ -1590,6 +1593,10 @@ async fn inflate_begin_returns_result_object() {
             .unwrap();
     let issued: js_sys::Uint8Array = consignment(&issuance).dyn_into().unwrap();
     assert_eq!(issued.to_vec(), contract.to_vec());
+    assert_eq!(
+        issued.to_vec(),
+        wallet.export_contract_bytes(&asset_id).unwrap()
+    );
     assert!(consignment(&inflation).is_null());
 }
 
@@ -3776,4 +3783,111 @@ fn uda_cfa_values_are_declared() {
     ] {
         assert!(ts_decl(name).contains(field), "{name}: {field}");
     }
+}
+
+macro_rules! inspection_fixture {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/inspection/",
+            $name
+        ))
+    };
+}
+
+#[wasm_bindgen_test]
+fn uda_cfa_inspection_js() {
+    let uda = inspect_consignment(
+        inspection_fixture!("issuance_uda.rgbc"),
+        JsValue::from_str("All"),
+    )
+    .unwrap();
+    assert_eq!(prop(&uda, "assetSchema"), JsValue::from_str("Uda"));
+    assert_eq!(prop(&uda, "isTransfer"), JsValue::FALSE);
+    let media: js_sys::Array = prop(&prop(&uda, "genesis"), "media").dyn_into().unwrap();
+    let mimes: Vec<String> = media
+        .iter()
+        .map(|m| prop(&m, "mime").as_string().unwrap())
+        .collect();
+    assert_eq!(mimes, ["text/plain", "image/png", "text/plain"]);
+
+    let transfer = inspect_consignment(
+        inspection_fixture!("transfer_uda.rgbc"),
+        JsValue::from_str("All"),
+    )
+    .unwrap();
+    assert_eq!(prop(&transfer, "isTransfer"), JsValue::TRUE);
+    let witnesses: js_sys::Array = prop(&transfer, "witnesses").dyn_into().unwrap();
+    let operations: js_sys::Array = prop(&witnesses.get(0), "operations").dyn_into().unwrap();
+    let transitions: js_sys::Array = prop(&operations.get(0), "transitions").dyn_into().unwrap();
+    let outputs: js_sys::Array = prop(&transitions.get(0), "outputs").dyn_into().unwrap();
+    assert!(
+        outputs
+            .iter()
+            .any(|o| prop(&o, "assignment") == JsValue::from_str("NonFungible"))
+    );
+
+    let expected: serde_json::Value =
+        serde_json::from_slice(inspection_fixture!("fascia_uda.json")).unwrap();
+    let asset_id = expected["operations"][0]["asset_id"].as_str().unwrap();
+    let fascia = inspect_fascia(
+        std::str::from_utf8(inspection_fixture!("fascia_uda.psbt"))
+            .unwrap()
+            .trim(),
+        inspection_fixture!("fascia_uda.fascia"),
+        JsValue::NULL,
+        n(u64::MAX),
+        JsValue::from(u32::MAX),
+        "Regtest",
+        js(&serde_json::json!({ (asset_id): "Uda" }).to_string()),
+    )
+    .unwrap();
+    let operations: js_sys::Array = prop(&fascia, "operations").dyn_into().unwrap();
+    assert_eq!(
+        prop(&operations.get(0), "checkedSchema"),
+        JsValue::from_str("Uda")
+    );
+}
+
+#[wasm_bindgen_test]
+async fn uda_cfa_validation_js() {
+    const URL: &str = "http://127.0.0.1:8094/regtest/api";
+    let validate = |bytes: &'static [u8], txid: Option<String>| {
+        let txid = txid.map_or("null".to_string(), |t| format!(r#""{t}""#));
+        let options = js(&format!(
+            r#"{{"bitcoinNetwork":"Regtest","offchainTxid":{txid}}}"#
+        ));
+        let map = JsValue::from(js_sys::Map::new());
+        async move { validate_consignment(bytes, config(URL), map, JsValue::NULL, options, None).await }
+    };
+    let txid = |json: &[u8]| {
+        let json: serde_json::Value = serde_json::from_slice(json).unwrap();
+        Some(json["witnesses"][0]["txid"].as_str().unwrap().to_string())
+    };
+    for (transfer, json, issuance, schema) in [
+        (
+            &inspection_fixture!("transfer_uda.rgbc")[..],
+            &inspection_fixture!("transfer_uda.all.json")[..],
+            &inspection_fixture!("issuance_uda.rgbc")[..],
+            "Uda",
+        ),
+        (
+            &inspection_fixture!("transfer_cfa.rgbc")[..],
+            &inspection_fixture!("transfer_cfa.all.json")[..],
+            &inspection_fixture!("issuance_cfa.rgbc")[..],
+            "Cfa",
+        ),
+    ] {
+        let valid = validate(transfer, txid(json)).await.unwrap();
+        assert_eq!(prop(&valid, "assetSchema"), JsValue::from_str(schema));
+        assert_eq!(prop(&valid, "isTransfer"), JsValue::TRUE);
+        let valid = validate(issuance, None).await.unwrap();
+        assert_eq!(prop(&valid, "assetSchema"), JsValue::from_str(schema));
+        assert_eq!(prop(&valid, "isTransfer"), JsValue::FALSE);
+    }
+    // the validated contract that rgb-lib saves at UDA issuance
+    let e = validate(inspection_fixture!("uda_issue.vco"), None)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), "InvalidConsignment");
 }

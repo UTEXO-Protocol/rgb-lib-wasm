@@ -1,0 +1,58 @@
+{
+  "txid": "8bfb45b41302d335cdaf72386c36985b0d74a0f859d4f622622651eff96ec8d8",
+  "close_method": "opretFirst",
+  "commitment_hex": "08a03c6ca75f949f1b9b7b1c24459de9d6d7129c7474e067f49149335ef710c8",
+  "operations": [
+    {
+      "asset_id": "rgb:zP_8ScX1-81hrPKJ-J44CmzN-PMI2iIs-fpiBCLs-VEVTsK8",
+      "committed_transition_count": 1,
+      "committed_input_count": 1,
+      "transitions": [
+        {
+          "type": "Transfer",
+          "opid": "fbbd45d89d5b48014c43e16f4db768c9ee08a75084eacc6ce50ca0bcef861d7e",
+          "inputs": [
+            {
+              "opout": {
+                "opid": "ccffbc49c5f5f3586b3ca249e380a6ccd3cc236888b1fa620422ec544553b0af",
+                "assignment_type": "Asset",
+                "index": 0
+              },
+              "vin": null,
+              "assignment": null
+            }
+          ],
+          "outputs": [
+            {
+              "txid": "8bfb45b41302d335cdaf72386c36985b0d74a0f859d4f622622651eff96ec8d8",
+              "vout": 1,
+              "blinding": 179059856845180656,
+              "assignment": {
+                "Fungible": 600
+              },
+              "is_concealed": false,
+              "recipient_id": null,
+              "is_ours": null,
+              "is_terminal": null
+            },
+            {
+              "txid": null,
+              "vout": null,
+              "blinding": null,
+              "assignment": {
+                "Fungible": 66
+              },
+              "is_concealed": true,
+              "recipient_id": "bcrt:utxob:IYCRofPy-wExglH2-Xof8Q2o-_gngopE-aTGeq~W-Hps4n03-RDAw0",
+              "is_ours": null,
+              "is_terminal": null
+            }
+          ],
+          "globals": [],
+          "metadata": []
+        }
+      ],
+      "checked_schema": null
+    }
+  ]
+}
