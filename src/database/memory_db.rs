@@ -8,13 +8,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::Error;
 use crate::database::enums::{
-    AssetSchema, Assignment, ColoringType, Encryption, RecipientTypeFull, TransferStatus,
-    TransportEndpointKind, TransportType, TypeOfTransition, WalletTransactionType,
+    AssetSchema, Assignment, ColoringType, Encryption, ReceiveAmountPolicy, RecipientTypeFull,
+    TransferStatus, TransportEndpointKind, TransportType, TypeOfTransition, WalletTransactionType,
 };
 use crate::database::{DbBatchTransferData, LocalRgbAllocation, LocalUnspent};
 use crate::error::InternalError;
 use crate::no_wallet::{RgbBridgeLocationInfo, RgbRejectListInfo};
-use crate::utils::now;
+use crate::utils::{fault_point, now};
 use crate::wallet::{Balance, Outpoint};
 
 /// The unpaid blind invoices with their UTXO: incoming transfers that wait for the counterparty
@@ -54,20 +54,22 @@ impl<T> Default for ActiveValue<T> {
     }
 }
 
-impl<T> ActiveValue<T> {
-    pub fn unwrap(self) -> T {
-        match self {
-            ActiveValue::Set(v) | ActiveValue::Unchanged(v) => v,
-            ActiveValue::NotSet => panic!("called unwrap on ActiveValue::NotSet"),
-        }
+/// The value a column takes when it is not set.
+pub(crate) trait ColumnDefault {
+    fn column_default() -> Self;
+}
+
+impl<T: Default> ColumnDefault for T {
+    fn column_default() -> Self {
+        T::default()
     }
 }
 
-/// Extract value from ActiveValue; use default for NotSet.
-fn av<T: Default>(v: ActiveValue<T>) -> T {
+/// Get the value of a column. Use the column default for `NotSet`.
+fn av<T: ColumnDefault>(v: ActiveValue<T>) -> T {
     match v {
         ActiveValue::Set(x) | ActiveValue::Unchanged(x) => x,
-        ActiveValue::NotSet => T::default(),
+        ActiveValue::NotSet => T::column_default(),
     }
 }
 
@@ -148,7 +150,6 @@ pub struct DbBackupInfo {
 
 #[derive(Clone, Debug, Default)]
 pub struct DbBackupInfoActMod {
-    pub idx: ActiveValue<i32>,
     pub last_backup_timestamp: ActiveValue<String>,
     pub last_operation_timestamp: ActiveValue<String>,
 }
@@ -231,7 +232,6 @@ pub struct DbColoring {
 
 #[derive(Clone, Debug, Default)]
 pub struct DbColoringActMod {
-    pub idx: ActiveValue<i32>,
     pub txo_idx: ActiveValue<i32>,
     pub asset_transfer_idx: ActiveValue<i32>,
     pub r#type: ActiveValue<ColoringType>,
@@ -247,9 +247,46 @@ pub struct DbMedia {
 
 #[derive(Clone, Debug, Default)]
 pub struct DbMediaActMod {
-    pub idx: ActiveValue<i32>,
     pub digest: ActiveValue<String>,
     pub mime: ActiveValue<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbToken {
+    pub idx: i32,
+    pub asset_idx: i32,
+    pub index: u32,
+    pub ticker: Option<String>,
+    pub name: Option<String>,
+    pub details: Option<String>,
+    pub embedded_media: bool,
+    pub reserves: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DbTokenActMod {
+    pub asset_idx: ActiveValue<i32>,
+    pub index: ActiveValue<u32>,
+    pub ticker: ActiveValue<Option<String>>,
+    pub name: ActiveValue<Option<String>>,
+    pub details: ActiveValue<Option<String>>,
+    pub embedded_media: ActiveValue<bool>,
+    pub reserves: ActiveValue<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbTokenMedia {
+    pub idx: i32,
+    pub token_idx: i32,
+    pub media_idx: i32,
+    pub attachment_id: Option<u8>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DbTokenMediaActMod {
+    pub token_idx: ActiveValue<i32>,
+    pub media_idx: ActiveValue<i32>,
+    pub attachment_id: ActiveValue<Option<u8>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,8 +297,22 @@ pub struct DbPendingWitnessScript {
 
 #[derive(Clone, Debug, Default)]
 pub struct DbPendingWitnessScriptActMod {
-    pub idx: ActiveValue<i32>,
     pub script: ActiveValue<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbInvoice {
+    pub idx: i32,
+    pub quota: u32,
+    pub asset_id: Option<String>,
+    pub deadline: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DbInvoiceActMod {
+    pub quota: ActiveValue<u32>,
+    pub asset_id: ActiveValue<Option<String>>,
+    pub deadline: ActiveValue<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +332,11 @@ pub struct DbTransfer {
     pub proxy_transfer_id: Option<String>,
     pub invoice_expiration: Option<i64>,
     pub burn_reason: Option<String>,
+    #[serde(default)]
+    pub receive_dir: Option<String>,
+    #[serde(default)]
+    pub invoice_idx: Option<i32>,
+    pub receive_amount_policy: Option<ReceiveAmountPolicy>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -300,6 +356,9 @@ pub struct DbTransferActMod {
     pub proxy_transfer_id: ActiveValue<Option<String>>,
     pub invoice_expiration: ActiveValue<Option<i64>>,
     pub burn_reason: ActiveValue<Option<String>>,
+    pub receive_dir: ActiveValue<Option<String>>,
+    pub invoice_idx: ActiveValue<Option<i32>>,
+    pub receive_amount_policy: ActiveValue<Option<ReceiveAmountPolicy>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,7 +388,6 @@ pub struct DbTransportEndpoint {
 
 #[derive(Clone, Debug, Default)]
 pub struct DbTransportEndpointActMod {
-    pub idx: ActiveValue<i32>,
     pub transport_type: ActiveValue<TransportType>,
     pub endpoint: ActiveValue<String>,
 }
@@ -375,57 +433,54 @@ pub struct DbWalletTransaction {
     pub idx: i32,
     pub txid: String,
     pub r#type: WalletTransactionType,
-    pub status: TransferStatus,
-    pub inputs: Vec<Outpoint>,
-    pub sent: u64,
-    pub received: u64,
-    pub fee: u64,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct DbWalletTransactionActMod {
-    pub idx: ActiveValue<i32>,
     pub txid: ActiveValue<String>,
     pub r#type: ActiveValue<WalletTransactionType>,
-    pub status: ActiveValue<TransferStatus>,
-    pub inputs: ActiveValue<Vec<Outpoint>>,
-    pub sent: ActiveValue<u64>,
-    pub received: ActiveValue<u64>,
-    pub fee: ActiveValue<u64>,
 }
 
-impl Default for AssetSchema {
-    fn default() -> Self {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbReservedTxo {
+    pub txid: String,
+    pub vout: u32,
+    pub reserved_for_vanilla: Option<i32>,
+    pub reserved_for_colored: Option<i32>,
+}
+
+impl ColumnDefault for AssetSchema {
+    fn column_default() -> Self {
         AssetSchema::Nia
     }
 }
 
-impl Default for TransferStatus {
-    fn default() -> Self {
+impl ColumnDefault for TransferStatus {
+    fn column_default() -> Self {
         TransferStatus::WaitingCounterparty
     }
 }
 
-impl Default for ColoringType {
-    fn default() -> Self {
+impl ColumnDefault for ColoringType {
+    fn column_default() -> Self {
         ColoringType::Receive
     }
 }
 
-impl Default for TransportType {
-    fn default() -> Self {
+impl ColumnDefault for TransportType {
+    fn column_default() -> Self {
         TransportType::JsonRpc
     }
 }
 
-impl Default for WalletTransactionType {
-    fn default() -> Self {
+impl ColumnDefault for WalletTransactionType {
+    fn column_default() -> Self {
         WalletTransactionType::CreateUtxos
     }
 }
 
-impl Default for Assignment {
-    fn default() -> Self {
+impl ColumnDefault for Assignment {
+    fn column_default() -> Self {
         Assignment::NonFungible
     }
 }
@@ -475,7 +530,6 @@ impl From<DbBatchTransfer> for DbBatchTransferActMod {
 impl From<DbBackupInfo> for DbBackupInfoActMod {
     fn from(m: DbBackupInfo) -> Self {
         Self {
-            idx: ActiveValue::Unchanged(m.idx),
             last_backup_timestamp: ActiveValue::Unchanged(m.last_backup_timestamp),
             last_operation_timestamp: ActiveValue::Unchanged(m.last_operation_timestamp),
         }
@@ -512,6 +566,9 @@ impl From<DbTransfer> for DbTransferActMod {
             proxy_transfer_id: ActiveValue::Unchanged(m.proxy_transfer_id),
             invoice_expiration: ActiveValue::Unchanged(m.invoice_expiration),
             burn_reason: ActiveValue::Unchanged(m.burn_reason),
+            receive_dir: ActiveValue::Unchanged(m.receive_dir),
+            invoice_idx: ActiveValue::Unchanged(m.invoice_idx),
+            receive_amount_policy: ActiveValue::Unchanged(m.receive_amount_policy),
         }
     }
 }
@@ -552,6 +609,10 @@ impl From<DbAsset> for DbAssetActMod {
     }
 }
 
+fn first_idx() -> RefCell<i32> {
+    RefCell::new(1)
+}
+
 /// In-memory store: one Vec per entity, next_id per table for insert idx.
 /// RefCell for interior mutability so methods can take &self (Arc<Backend>).
 #[derive(Clone, Serialize, Deserialize)]
@@ -567,6 +628,10 @@ pub struct InMemoryDb {
     next_txo_idx: RefCell<i32>,
     media: RefCell<Vec<DbMedia>>,
     next_media_idx: RefCell<i32>,
+    tokens: RefCell<Vec<DbToken>>,
+    next_token_idx: RefCell<i32>,
+    token_medias: RefCell<Vec<DbTokenMedia>>,
+    next_token_media_idx: RefCell<i32>,
     assets: RefCell<Vec<DbAsset>>,
     next_asset_idx: RefCell<i32>,
     batch_transfers: RefCell<Vec<DbBatchTransfer>>,
@@ -583,8 +648,13 @@ pub struct InMemoryDb {
     next_transfer_transport_endpoint_idx: RefCell<i32>,
     wallet_transactions: RefCell<Vec<DbWalletTransaction>>,
     next_wallet_transaction_idx: RefCell<i32>,
+    reserved_txos: RefCell<Vec<DbReservedTxo>>,
     pending_witness_scripts: RefCell<Vec<DbPendingWitnessScript>>,
     next_pending_witness_script_idx: RefCell<i32>,
+    #[serde(default)]
+    invoices: RefCell<Vec<DbInvoice>>,
+    #[serde(default = "first_idx")]
+    next_invoice_idx: RefCell<i32>,
     backup_info: RefCell<Option<DbBackupInfo>>,
     next_backup_info_idx: RefCell<i32>,
 }
@@ -597,6 +667,10 @@ impl InMemoryDb {
             next_txo_idx,
             media,
             next_media_idx,
+            tokens,
+            next_token_idx,
+            token_medias,
+            next_token_media_idx,
             assets,
             next_asset_idx,
             batch_transfers,
@@ -613,8 +687,11 @@ impl InMemoryDb {
             next_transfer_transport_endpoint_idx,
             wallet_transactions,
             next_wallet_transaction_idx,
+            reserved_txos,
             pending_witness_scripts,
             next_pending_witness_script_idx,
+            invoices,
+            next_invoice_idx,
             backup_info,
             next_backup_info_idx,
         } = saved;
@@ -622,6 +699,11 @@ impl InMemoryDb {
         self.next_txo_idx.replace(next_txo_idx.into_inner());
         self.media.replace(media.into_inner());
         self.next_media_idx.replace(next_media_idx.into_inner());
+        self.tokens.replace(tokens.into_inner());
+        self.next_token_idx.replace(next_token_idx.into_inner());
+        self.token_medias.replace(token_medias.into_inner());
+        self.next_token_media_idx
+            .replace(next_token_media_idx.into_inner());
         self.assets.replace(assets.into_inner());
         self.next_asset_idx.replace(next_asset_idx.into_inner());
         self.batch_transfers.replace(batch_transfers.into_inner());
@@ -648,10 +730,13 @@ impl InMemoryDb {
             .replace(wallet_transactions.into_inner());
         self.next_wallet_transaction_idx
             .replace(next_wallet_transaction_idx.into_inner());
+        self.reserved_txos.replace(reserved_txos.into_inner());
         self.pending_witness_scripts
             .replace(pending_witness_scripts.into_inner());
         self.next_pending_witness_script_idx
             .replace(next_pending_witness_script_idx.into_inner());
+        self.invoices.replace(invoices.into_inner());
+        self.next_invoice_idx.replace(next_invoice_idx.into_inner());
         self.backup_info.replace(backup_info.into_inner());
         self.next_backup_info_idx
             .replace(next_backup_info_idx.into_inner());
@@ -663,6 +748,10 @@ impl InMemoryDb {
             next_txo_idx: RefCell::new(1),
             media: RefCell::new(Vec::new()),
             next_media_idx: RefCell::new(1),
+            tokens: RefCell::new(Vec::new()),
+            next_token_idx: RefCell::new(1),
+            token_medias: RefCell::new(Vec::new()),
+            next_token_media_idx: RefCell::new(1),
             assets: RefCell::new(Vec::new()),
             next_asset_idx: RefCell::new(1),
             batch_transfers: RefCell::new(Vec::new()),
@@ -679,8 +768,11 @@ impl InMemoryDb {
             next_transfer_transport_endpoint_idx: RefCell::new(1),
             wallet_transactions: RefCell::new(Vec::new()),
             next_wallet_transaction_idx: RefCell::new(1),
+            reserved_txos: RefCell::new(Vec::new()),
             pending_witness_scripts: RefCell::new(Vec::new()),
             next_pending_witness_script_idx: RefCell::new(1),
+            invoices: RefCell::new(Vec::new()),
+            next_invoice_idx: RefCell::new(1),
             backup_info: RefCell::new(None),
             next_backup_info_idx: RefCell::new(1),
         }
@@ -741,6 +833,11 @@ impl InMemoryDb {
         Ok(idx)
     }
 
+    /// Replace the backup record, or remove it with `None`.
+    pub(crate) fn replace_backup_info(&self, b: Option<DbBackupInfo>) {
+        *self.backup_info.borrow_mut() = b;
+    }
+
     pub(crate) fn set_batch_transfer(
         &self,
         b: DbBatchTransferActMod,
@@ -791,17 +888,61 @@ impl InMemoryDb {
         Ok(idx)
     }
 
+    pub(crate) fn set_token(&self, t: DbTokenActMod) -> Result<i32, InternalError> {
+        let idx = *self.next_token_idx.borrow();
+        *self.next_token_idx.borrow_mut() += 1;
+        let row = DbToken {
+            idx,
+            asset_idx: av(t.asset_idx),
+            index: av(t.index),
+            ticker: av(t.ticker),
+            name: av(t.name),
+            details: av(t.details),
+            embedded_media: av(t.embedded_media),
+            reserves: av(t.reserves),
+        };
+        self.tokens.borrow_mut().push(row);
+        Ok(idx)
+    }
+
+    pub(crate) fn set_token_media(&self, t: DbTokenMediaActMod) -> Result<i32, InternalError> {
+        let idx = *self.next_token_media_idx.borrow();
+        *self.next_token_media_idx.borrow_mut() += 1;
+        let row = DbTokenMedia {
+            idx,
+            token_idx: av(t.token_idx),
+            media_idx: av(t.media_idx),
+            attachment_id: av(t.attachment_id),
+        };
+        self.token_medias.borrow_mut().push(row);
+        Ok(idx)
+    }
+
+    /// Watch a witness receive script. Do nothing if it is already watched.
     pub(crate) fn set_pending_witness_script(
         &self,
         p: DbPendingWitnessScriptActMod,
-    ) -> Result<i32, InternalError> {
+    ) -> Result<(), InternalError> {
+        let script = av(p.script);
+        let mut scripts = self.pending_witness_scripts.borrow_mut();
+        if scripts.iter().any(|s| s.script == script) {
+            return Ok(());
+        }
         let idx = *self.next_pending_witness_script_idx.borrow();
         *self.next_pending_witness_script_idx.borrow_mut() += 1;
-        let row = DbPendingWitnessScript {
+        scripts.push(DbPendingWitnessScript { idx, script });
+        Ok(())
+    }
+
+    pub(crate) fn set_invoice(&self, i: DbInvoiceActMod) -> Result<i32, InternalError> {
+        let idx = *self.next_invoice_idx.borrow();
+        *self.next_invoice_idx.borrow_mut() += 1;
+        self.invoices.borrow_mut().push(DbInvoice {
             idx,
-            script: av(p.script),
-        };
-        self.pending_witness_scripts.borrow_mut().push(row);
+            quota: av(i.quota),
+            asset_id: av(i.asset_id),
+            deadline: av(i.deadline),
+        });
         Ok(idx)
     }
 
@@ -834,11 +975,14 @@ impl InMemoryDb {
             invoice_string: av(t.invoice_string),
             recipient_pubkey: av(t.recipient_pubkey),
             consignment_hash: av(t.consignment_hash),
-            recipient_encryption: av_or(t.recipient_encryption, Encryption::Required),
+            recipient_encryption: av_or(t.recipient_encryption, Encryption::Unsupported),
             ack_signature: av(t.ack_signature),
             proxy_transfer_id: av(t.proxy_transfer_id),
             invoice_expiration: av(t.invoice_expiration),
             burn_reason: av(t.burn_reason),
+            receive_dir: av(t.receive_dir),
+            invoice_idx: av(t.invoice_idx),
+            receive_amount_policy: av(t.receive_amount_policy),
         };
         self.transfers.borrow_mut().push(row);
         Ok(idx)
@@ -906,14 +1050,38 @@ impl InMemoryDb {
             idx,
             txid: av(w.txid),
             r#type: av_or(w.r#type, WalletTransactionType::CreateUtxos),
-            status: av_or(w.status, TransferStatus::Initiated),
-            inputs: av(w.inputs),
-            sent: av(w.sent),
-            received: av(w.received),
-            fee: av(w.fee),
         };
         self.wallet_transactions.borrow_mut().push(row);
         Ok(idx)
+    }
+
+    /// Reserve the TXOs. A TXO can have one reservation only: on a reserved one, write nothing.
+    pub(crate) fn set_reserved_txos(
+        &self,
+        outpoints: Vec<Outpoint>,
+        reserved_for_vanilla: Option<i32>,
+        reserved_for_colored: Option<i32>,
+    ) -> Result<(), Error> {
+        let mut reserved_txos = self.reserved_txos.borrow_mut();
+        let len = reserved_txos.len();
+        for Outpoint { txid, vout } in outpoints {
+            if reserved_txos
+                .iter()
+                .any(|r| r.txid == txid && r.vout == vout)
+            {
+                reserved_txos.truncate(len);
+                return Err(Error::Database {
+                    details: format!("TXO {txid}:{vout} already reserved"),
+                });
+            }
+            reserved_txos.push(DbReservedTxo {
+                txid,
+                vout,
+                reserved_for_vanilla,
+                reserved_for_colored,
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn update_transfer(
@@ -968,6 +1136,15 @@ impl InMemoryDb {
         }
         if let ActiveValue::Set(v) = &t.burn_reason {
             row.burn_reason = v.clone();
+        }
+        if let ActiveValue::Set(v) = &t.receive_dir {
+            row.receive_dir = v.clone();
+        }
+        if let ActiveValue::Set(v) = t.invoice_idx {
+            row.invoice_idx = v;
+        }
+        if let ActiveValue::Set(v) = t.receive_amount_policy {
+            row.receive_amount_policy = v;
         }
         Ok(row.clone())
     }
@@ -1132,11 +1309,6 @@ impl InMemoryDb {
         Ok(())
     }
 
-    pub(crate) fn del_backup_info(&self) -> Result<(), InternalError> {
-        *self.backup_info.borrow_mut() = None;
-        Ok(())
-    }
-
     pub(crate) fn del_batch_transfer(
         &self,
         batch_transfer: &DbBatchTransfer,
@@ -1293,6 +1465,39 @@ impl InMemoryDb {
         self.wallet_transactions
             .borrow_mut()
             .retain(|w| w.idx != idx);
+        self.del_reserved_txos_for_wallet_transaction(idx)
+    }
+
+    pub(crate) fn del_reserved_txos_for_wallet_transaction(
+        &self,
+        wallet_transaction_idx: i32,
+    ) -> Result<(), InternalError> {
+        self.reserved_txos
+            .borrow_mut()
+            .retain(|r| r.reserved_for_vanilla != Some(wallet_transaction_idx));
+        Ok(())
+    }
+
+    pub(crate) fn del_colored_reserved_txos_by_outpoints(
+        &self,
+        outpoints: &[Outpoint],
+    ) -> Result<(), InternalError> {
+        self.reserved_txos.borrow_mut().retain(|r| {
+            r.reserved_for_colored.is_none()
+                || !outpoints
+                    .iter()
+                    .any(|o| o.txid == r.txid && o.vout == r.vout)
+        });
+        Ok(())
+    }
+
+    pub(crate) fn del_reserved_txos_for_batch_transfer(
+        &self,
+        batch_transfer_idx: i32,
+    ) -> Result<(), InternalError> {
+        self.reserved_txos
+            .borrow_mut()
+            .retain(|r| r.reserved_for_colored != Some(batch_transfer_idx));
         Ok(())
     }
 
@@ -1385,6 +1590,14 @@ impl InMemoryDb {
         Ok(self.media.borrow().clone())
     }
 
+    pub(crate) fn iter_tokens(&self) -> Result<Vec<DbToken>, InternalError> {
+        Ok(self.tokens.borrow().clone())
+    }
+
+    pub(crate) fn iter_token_medias(&self) -> Result<Vec<DbTokenMedia>, InternalError> {
+        Ok(self.token_medias.borrow().clone())
+    }
+
     pub(crate) fn iter_pending_witness_scripts(
         &self,
     ) -> Result<Vec<DbPendingWitnessScript>, InternalError> {
@@ -1402,7 +1615,21 @@ impl InMemoryDb {
     }
 
     pub(crate) fn iter_transfers(&self) -> Result<Vec<DbTransfer>, InternalError> {
+        fault_point("iter_transfers").map_err(|_| InternalError::Unexpected)?;
         Ok(self.transfers.borrow().clone())
+    }
+
+    pub(crate) fn iter_invoices(&self) -> Result<Vec<DbInvoice>, InternalError> {
+        Ok(self.invoices.borrow().clone())
+    }
+
+    pub(crate) fn get_transfer(&self, idx: i32) -> Result<Option<DbTransfer>, InternalError> {
+        Ok(self
+            .transfers
+            .borrow()
+            .iter()
+            .find(|t| t.idx == idx)
+            .cloned())
     }
 
     pub(crate) fn iter_txos(&self) -> Result<Vec<DbTxo>, InternalError> {
@@ -1427,20 +1654,26 @@ impl InMemoryDb {
             .cloned())
     }
 
-    pub(crate) fn update_wallet_transaction(
+    pub(crate) fn iter_reserved_txos(&self) -> Result<Vec<DbReservedTxo>, InternalError> {
+        Ok(self.reserved_txos.borrow().clone())
+    }
+
+    /// The first wallet transaction with the TXID, and the TXOs it reserves.
+    pub(crate) fn get_wallet_transaction_with_reserved_txos_by_txid(
         &self,
-        w: DbWalletTransactionActMod,
-    ) -> Result<(), InternalError> {
-        let idx = av(w.idx);
-        let mut wallet_transactions = self.wallet_transactions.borrow_mut();
-        let row = wallet_transactions
-            .iter_mut()
-            .find(|r| r.idx == idx)
-            .ok_or(InternalError::Unexpected)?;
-        if let ActiveValue::Set(v) = w.status {
-            row.status = v;
-        }
-        Ok(())
+        txid: &str,
+    ) -> Result<Option<(DbWalletTransaction, Vec<DbReservedTxo>)>, InternalError> {
+        let Some(wt) = self.get_wallet_transaction_by_txid(txid)? else {
+            return Ok(None);
+        };
+        let rows = self
+            .reserved_txos
+            .borrow()
+            .iter()
+            .filter(|r| r.reserved_for_vanilla == Some(wt.idx))
+            .cloned()
+            .collect();
+        Ok(Some((wt, rows)))
     }
 
     pub(crate) fn get_transfer_transport_endpoints_data(
@@ -1505,20 +1738,18 @@ impl InMemoryDb {
         colorings: Option<Vec<DbColoring>>,
         txos: Option<Vec<DbTxo>>,
     ) -> Result<Balance, Error> {
-        let batch_transfers =
-            batch_transfers.unwrap_or_else(|| self.iter_batch_transfers().unwrap_or_default());
-        let asset_transfers =
-            asset_transfers.unwrap_or_else(|| self.iter_asset_transfers().unwrap_or_default());
-        let transfers = transfers.unwrap_or_else(|| self.iter_transfers().unwrap_or_default());
-        let colorings = colorings.unwrap_or_else(|| self.iter_colorings().unwrap_or_default());
-        let txos = txos.unwrap_or_else(|| self.iter_txos().unwrap_or_default());
+        let batch_transfers = batch_transfers.map_or_else(|| self.iter_batch_transfers(), Ok)?;
+        let asset_transfers = asset_transfers.map_or_else(|| self.iter_asset_transfers(), Ok)?;
+        let transfers = transfers.map_or_else(|| self.iter_transfers(), Ok)?;
+        let colorings = colorings.map_or_else(|| self.iter_colorings(), Ok)?;
+        let txos = txos.map_or_else(|| self.iter_txos(), Ok)?;
 
         let txos_allocations = self.get_rgb_allocations(
             txos,
             Some(colorings),
-            Some(batch_transfers.clone()),
-            Some(asset_transfers.clone()),
-            Some(transfers.clone()),
+            Some(batch_transfers),
+            Some(asset_transfers),
+            Some(transfers),
         )?;
 
         let mut allocations: Vec<LocalRgbAllocation> = vec![];
@@ -1538,40 +1769,11 @@ impl InMemoryDb {
             .map(|a| u128::from(a.assignment.main_amount()))
             .sum();
 
-        let allocations_pending_incoming: u128 = ass_allocations
+        let ass_pending_incoming: u128 = ass_allocations
             .iter()
             .filter(|a| !a.txo_spent && a.incoming && a.status.pending())
             .map(|a| u128::from(a.assignment.main_amount()))
             .sum();
-        let witness_pending: u128 = transfers
-            .iter()
-            .filter(|t| {
-                t.incoming && matches!(t.recipient_type, Some(RecipientTypeFull::Witness { .. }))
-            })
-            .filter_map(
-                |t| match t.related_transfers(&asset_transfers, &batch_transfers) {
-                    Ok((at, bt)) => {
-                        if bt.status.waiting_confirmations() {
-                            if at.asset_id.as_deref() != Some(asset_id.as_str()) {
-                                return None;
-                            }
-                            Some(Ok(u128::from(
-                                t.requested_assignment
-                                    .as_ref()
-                                    .map(|a| a.main_amount())
-                                    .unwrap_or(0),
-                            )))
-                        } else {
-                            None
-                        }
-                    }
-                    Err(e) => Some(Err(e)),
-                },
-            )
-            .collect::<Result<Vec<u128>, InternalError>>()?
-            .iter()
-            .sum();
-        let ass_pending_incoming = allocations_pending_incoming + witness_pending;
         let ass_pending_outgoing: u128 = ass_allocations
             .iter()
             .filter(|a| !a.incoming && a.status.pending())
@@ -1685,27 +1887,23 @@ impl InMemoryDb {
     fn _get_utxo_allocations(
         &self,
         utxo: &DbTxo,
-        colorings: Vec<DbColoring>,
-        asset_transfers: Vec<DbAssetTransfer>,
-        batch_transfers: Vec<DbBatchTransfer>,
+        colorings: &[DbColoring],
+        asset_transfers: &[DbAssetTransfer],
+        batch_transfers: &[DbBatchTransfer],
     ) -> Result<Vec<LocalRgbAllocation>, Error> {
         let utxo_colorings: Vec<&DbColoring> =
             colorings.iter().filter(|c| c.txo_idx == utxo.idx).collect();
 
         let mut allocations = Vec::new();
         for c in utxo_colorings {
-            let Some(asset_transfer) = asset_transfers
+            let asset_transfer = asset_transfers
                 .iter()
                 .find(|t| t.idx == c.asset_transfer_idx)
-            else {
-                continue;
-            };
-            let Some(batch_transfer) = batch_transfers
+                .expect("coloring should be connected to an asset transfer");
+            let batch_transfer = batch_transfers
                 .iter()
                 .find(|t| asset_transfer.batch_transfer_idx == t.idx)
-            else {
-                continue;
-            };
+                .expect("asset transfer should be connected to a batch transfer");
 
             allocations.push(LocalRgbAllocation {
                 asset_id: asset_transfer.asset_id.clone(),
@@ -1726,20 +1924,45 @@ impl InMemoryDb {
         asset_transfers: Option<Vec<DbAssetTransfer>>,
         transfers: Option<Vec<DbTransfer>>,
     ) -> Result<Vec<LocalUnspent>, Error> {
-        let batch_transfers =
-            batch_transfers.unwrap_or_else(|| self.iter_batch_transfers().unwrap_or_default());
-        let asset_transfers =
-            asset_transfers.unwrap_or_else(|| self.iter_asset_transfers().unwrap_or_default());
-        let colorings = colorings.unwrap_or_else(|| self.iter_colorings().unwrap_or_default());
-        let transfers = transfers.unwrap_or_else(|| self.iter_transfers().unwrap_or_default());
+        let batch_transfers = batch_transfers.map_or_else(|| self.iter_batch_transfers(), Ok)?;
+        let asset_transfers = asset_transfers.map_or_else(|| self.iter_asset_transfers(), Ok)?;
+        let colorings = colorings.map_or_else(|| self.iter_colorings(), Ok)?;
+        let transfers = transfers.map_or_else(|| self.iter_transfers(), Ok)?;
 
-        let pending_blinded_utxos =
+        let mut pending_blinded_utxos =
             unpaid_invoices(&transfers, &asset_transfers, &batch_transfers, &colorings)
                 .into_iter()
                 .fold(HashMap::new(), |mut acc, (_, utxo)| {
                     *acc.entry(utxo).or_insert(0) += 1;
                     acc
                 });
+        // A live blind invoice can still receive transfers on its UTXO.
+        // Keep the UTXO, with room for those transfers.
+        let now = now().unix_timestamp();
+        for invoice in self.iter_invoices()?.iter().filter(|i| i.live(now)) {
+            let Some(Some(RecipientTypeFull::Blind { unblinded_utxo })) = transfers
+                .iter()
+                .find(|t| t.invoice_idx == Some(invoice.idx))
+                .map(|t| &t.recipient_type)
+            else {
+                continue;
+            };
+            let mut received = 0;
+            for t in transfers
+                .iter()
+                .filter(|t| t.invoice_idx == Some(invoice.idx))
+            {
+                if !t
+                    .related_transfers(&asset_transfers, &batch_transfers)?
+                    .1
+                    .failed()
+                {
+                    received += 1;
+                }
+            }
+            *pending_blinded_utxos.entry(unblinded_utxo).or_insert(0) +=
+                invoice.quota.saturating_sub(received);
+        }
 
         utxos
             .iter()
@@ -1748,9 +1971,9 @@ impl InMemoryDb {
                     utxo: t.clone(),
                     rgb_allocations: self._get_utxo_allocations(
                         t,
-                        colorings.clone(),
-                        asset_transfers.clone(),
-                        batch_transfers.clone(),
+                        &colorings,
+                        &asset_transfers,
+                        &batch_transfers,
                     )?,
                     pending_blinded: *pending_blinded_utxos.get(&t.outpoint()).unwrap_or(&0),
                 })
@@ -1762,6 +1985,71 @@ impl InMemoryDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn db_enums_have_no_default() {
+        struct Probe<T>(std::marker::PhantomData<T>);
+        trait NoDefault {
+            fn has_default(&self) -> bool {
+                false
+            }
+        }
+        impl<T> NoDefault for Probe<T> {}
+        impl<T: Default> Probe<T> {
+            fn has_default(&self) -> bool {
+                true
+            }
+        }
+        macro_rules! no_default {
+            ($($t:ty),*) => {$(
+                assert!(!Probe::<$t>(std::marker::PhantomData).has_default());
+            )*};
+        }
+        no_default!(
+            AssetSchema,
+            TransferStatus,
+            ColoringType,
+            TransportType,
+            WalletTransactionType,
+            Assignment
+        );
+        assert!(Probe::<u32>(std::marker::PhantomData).has_default());
+    }
+
+    #[test]
+    fn invoice_table_round_trip() {
+        let db = InMemoryDb::new();
+        let invoice = |deadline| DbInvoiceActMod {
+            quota: ActiveValue::Set(2),
+            deadline: ActiveValue::Set(deadline),
+            ..Default::default()
+        };
+        assert_eq!(db.set_invoice(invoice(10)).unwrap(), 1);
+        assert_eq!(db.set_invoice(invoice(20)).unwrap(), 2);
+        let first = db.iter_invoices().unwrap()[0].clone();
+        assert!(first.live(9));
+        assert!(!first.live(10));
+        let idx = db
+            .set_transfer(DbTransferActMod {
+                invoice_idx: ActiveValue::Set(Some(1)),
+                ..Default::default()
+            })
+            .unwrap();
+        db.set_transfer(DbTransferActMod::default()).unwrap();
+        let linked = db.get_transfer(idx).unwrap().unwrap();
+        assert_eq!(linked.invoice_idx, Some(1));
+        assert_eq!(db.get_transfer(999).unwrap(), None);
+
+        let saved: InMemoryDb = serde_json::from_str(&serde_json::to_string(&db).unwrap()).unwrap();
+        let restored = InMemoryDb::new();
+        restored.restore(saved);
+        assert_eq!(
+            restored.iter_invoices().unwrap(),
+            db.iter_invoices().unwrap()
+        );
+        assert_eq!(restored.get_transfer(idx).unwrap(), Some(linked));
+        assert_eq!(restored.set_invoice(invoice(30)).unwrap(), 3);
+    }
 
     fn make_db() -> InMemoryDb {
         InMemoryDb::new()
@@ -2174,16 +2462,29 @@ mod tests {
     #[test]
     fn test_transfer_update() {
         let db = make_db();
-        db.set_transfer(make_transfer_mod(1, true)).unwrap();
+        db.set_transfer(DbTransferActMod {
+            receive_amount_policy: ActiveValue::Set(Some(ReceiveAmountPolicy::Whatever)),
+            ..make_transfer_mod(1, true)
+        })
+        .unwrap();
 
         let t = &db.iter_transfers().unwrap()[0];
         let mut upd: DbTransferActMod = t.clone().into();
+        assert!(matches!(
+            upd.receive_amount_policy,
+            ActiveValue::Unchanged(Some(ReceiveAmountPolicy::Whatever))
+        ));
         upd.ack = ActiveValue::Set(Some(true));
         upd.recipient_id = ActiveValue::Set(Some("rid1".to_string()));
+        upd.receive_amount_policy = ActiveValue::Set(Some(ReceiveAmountPolicy::Exact));
         let updated = db.update_transfer(&mut upd).unwrap();
 
         assert_eq!(updated.ack, Some(true));
         assert_eq!(updated.recipient_id, Some("rid1".to_string()));
+        assert_eq!(
+            updated.receive_amount_policy,
+            Some(ReceiveAmountPolicy::Exact)
+        );
         assert!(updated.incoming); // unchanged
     }
 
@@ -2230,21 +2531,6 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].r#type, ColoringType::Issue);
         assert_eq!(items[0].assignment, Assignment::Fungible(500));
-    }
-
-    #[test]
-    fn test_coloring_del_by_asset_transfer_idx() {
-        let db = make_db();
-        db.set_coloring(make_coloring_mod(1, 10, ColoringType::Receive, 100))
-            .unwrap();
-        db.set_coloring(make_coloring_mod(2, 20, ColoringType::Issue, 200))
-            .unwrap();
-
-        db.del_coloring(10).unwrap();
-
-        let items = db.iter_colorings().unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].asset_transfer_idx, 20);
     }
 
     #[test]
@@ -2357,6 +2643,40 @@ mod tests {
     }
 
     #[test]
+    fn test_token_set_iter() {
+        let db = InMemoryDb::new();
+        let token = DbTokenActMod {
+            asset_idx: ActiveValue::Set(3),
+            index: ActiveValue::Set(7),
+            ticker: ActiveValue::Set(Some("TKN".to_string())),
+            embedded_media: ActiveValue::Set(true),
+            ..Default::default()
+        };
+        assert_eq!(db.set_token(token.clone()).unwrap(), 1);
+        assert_eq!(db.set_token(token).unwrap(), 2);
+        assert_eq!(db.iter_tokens().unwrap().len(), 2);
+        let token_media = DbTokenMediaActMod {
+            token_idx: ActiveValue::Set(1),
+            media_idx: ActiveValue::Set(2),
+            attachment_id: ActiveValue::Set(Some(4)),
+        };
+        assert_eq!(db.set_token_media(token_media.clone()).unwrap(), 1);
+        assert_eq!(db.iter_token_medias().unwrap().len(), 1);
+
+        let saved = db.clone();
+        db.set_token(DbTokenActMod::default()).unwrap();
+        db.set_token_media(token_media.clone()).unwrap();
+        db.restore(saved);
+        let tokens = db.iter_tokens().unwrap();
+        assert_eq!(tokens.iter().map(|t| t.idx).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(tokens[0].index, 7);
+        assert_eq!(db.iter_token_medias().unwrap()[0].attachment_id, Some(4));
+        assert_eq!(db.iter_token_medias().unwrap().len(), 1);
+        assert_eq!(db.set_token(DbTokenActMod::default()).unwrap(), 3);
+        assert_eq!(db.set_token_media(token_media).unwrap(), 2);
+    }
+
+    #[test]
     fn test_media_get_by_digest() {
         let db = make_db();
         db.set_media(DbMediaActMod {
@@ -2409,6 +2729,13 @@ mod tests {
     fn test_transfer_transport_endpoint_set_update_get_data() {
         let db = make_db();
 
+        // an unknown transfer on an empty table has no endpoints
+        assert!(
+            db.get_transfer_transport_endpoints_data(42)
+                .unwrap()
+                .is_empty()
+        );
+
         // Set up a transport endpoint first
         let te_idx = db
             .set_transport_endpoint(DbTransportEndpointActMod {
@@ -2444,13 +2771,6 @@ mod tests {
     }
 
     #[test]
-    fn test_transfer_transport_endpoint_data_empty() {
-        let db = make_db();
-        let data = db.get_transfer_transport_endpoints_data(999).unwrap();
-        assert!(data.is_empty());
-    }
-
-    #[test]
     fn test_transfer_transport_endpoint_data_orphaned_fk_returns_error() {
         let db = make_db();
         // Create a TTE that references a non-existent transport endpoint
@@ -2469,16 +2789,14 @@ mod tests {
     #[test]
     fn test_pending_witness_script_set_del_iter() {
         let db = make_db();
-        db.set_pending_witness_script(DbPendingWitnessScriptActMod {
-            script: ActiveValue::Set("script_a".to_string()),
-            ..Default::default()
-        })
-        .unwrap();
-        db.set_pending_witness_script(DbPendingWitnessScriptActMod {
-            script: ActiveValue::Set("script_b".to_string()),
-            ..Default::default()
-        })
-        .unwrap();
+        // A watched script is not added again.
+        for script in ["script_a", "script_b", "script_a"] {
+            db.set_pending_witness_script(DbPendingWitnessScriptActMod {
+                script: ActiveValue::Set(script.to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        }
 
         assert_eq!(db.iter_pending_witness_scripts().unwrap().len(), 2);
 
@@ -2503,16 +2821,10 @@ mod tests {
             .unwrap();
         assert_eq!(idx, 1);
 
-        let input = Outpoint {
-            txid: "in".to_string(),
-            vout: 1,
-        };
         let idx = db
             .set_wallet_transaction(DbWalletTransactionActMod {
                 txid: ActiveValue::Set("wtx2".to_string()),
                 r#type: ActiveValue::Set(WalletTransactionType::Drain),
-                inputs: ActiveValue::Set(vec![input.clone()]),
-                sent: ActiveValue::Set(5),
                 ..Default::default()
             })
             .unwrap();
@@ -2521,35 +2833,40 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].r#type, WalletTransactionType::CreateUtxos);
         assert_eq!(items[1].r#type, WalletTransactionType::Drain);
-        assert_eq!(items[0].status, TransferStatus::Initiated);
-        assert!(items[0].inputs.is_empty());
-        assert_eq!((items[0].sent, items[0].received, items[0].fee), (0, 0, 0));
 
         assert!(
             db.get_wallet_transaction_by_txid("other")
                 .unwrap()
                 .is_none()
         );
-        db.update_wallet_transaction(DbWalletTransactionActMod {
-            idx: ActiveValue::Set(idx),
-            status: ActiveValue::Set(TransferStatus::Failed),
-            ..Default::default()
-        })
-        .unwrap();
-        let row = db.get_wallet_transaction_by_txid("wtx2").unwrap().unwrap();
+        let input = |vout| Outpoint {
+            txid: "in".to_string(),
+            vout,
+        };
+        db.set_reserved_txos(vec![input(1)], Some(idx), None)
+            .unwrap();
+        let reserved = db.iter_reserved_txos().unwrap();
+        // a TXO has one reservation only
+        assert!(matches!(
+            db.set_reserved_txos(vec![input(2), input(1)], None, Some(1)),
+            Err(Error::Database { .. })
+        ));
+        assert!(matches!(
+            db.set_reserved_txos(vec![input(2), input(2)], None, Some(1)),
+            Err(Error::Database { .. })
+        ));
+        assert_eq!(db.iter_reserved_txos().unwrap(), reserved);
+        let (row, rows) = db
+            .get_wallet_transaction_with_reserved_txos_by_txid("wtx2")
+            .unwrap()
+            .unwrap();
         assert_eq!(row.idx, idx);
         assert_eq!(row.r#type, WalletTransactionType::Drain);
-        assert_eq!(row.status, TransferStatus::Failed);
-        assert_eq!(row.inputs, vec![input]);
-        assert_eq!((row.sent, row.received, row.fee), (5, 0, 0));
+        assert_eq!(rows, reserved);
 
-        let missing = DbWalletTransactionActMod {
-            idx: ActiveValue::Set(idx + 1),
-            ..Default::default()
-        };
-        assert!(db.update_wallet_transaction(missing).is_err());
         db.del_wallet_transaction(idx).unwrap();
         assert!(db.get_wallet_transaction_by_txid("wtx2").unwrap().is_none());
+        assert!(db.iter_reserved_txos().unwrap().is_empty());
         assert!(db.get_wallet_transaction_by_txid("wtx1").unwrap().is_some());
     }
 
@@ -2580,10 +2897,6 @@ mod tests {
         assert_eq!(updated.last_backup_timestamp, "2026-02-01");
         // Unchanged field preserved
         assert_eq!(updated.last_operation_timestamp, "2026-01-01");
-
-        // Delete
-        db.del_backup_info().unwrap();
-        assert!(db.get_backup_info().unwrap().is_none());
     }
 
     #[test]
@@ -2666,6 +2979,114 @@ mod tests {
         assert_eq!(balance.settled, 1000);
         assert_eq!(balance.future, 1000);
         assert_eq!(balance.spendable, 1000);
+
+        // a failed table read
+        crate::utils::FAULT.with(|f| f.set(Some("iter_transfers")));
+        let res = db.get_asset_balance("a1".to_string(), None, None, None, None, None);
+        assert!(res.is_err());
+        let utxos = db.iter_txos().unwrap();
+        crate::utils::FAULT.with(|f| f.set(Some("iter_transfers")));
+        let res = db.get_rgb_allocations(utxos, None, None, None, None);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_get_asset_balance_transfer_lifecycle() {
+        let balance = |db: &InMemoryDb, id: &str| {
+            let b = db
+                .get_asset_balance(id.to_string(), None, None, None, None, None)
+                .unwrap();
+            (b.settled, b.future, b.spendable)
+        };
+        // Both assets are issued on TXO1, TXO2 and TXO3. A send spends TXO1 and puts the
+        // change on TXO4.
+        let sender = |status: TransferStatus, spent: bool| {
+            let db = make_db();
+            let txos: Vec<i32> = (0..4)
+                .map(|vout| {
+                    db.set_txo(DbTxoActMod {
+                        spent: ActiveValue::Set(vout == 0 && spent),
+                        ..make_txo_mod("tx1", vout, "1000")
+                    })
+                    .unwrap()
+                })
+                .collect();
+            let issue = db
+                .set_batch_transfer(make_batch_transfer_mod(TransferStatus::Settled))
+                .unwrap();
+            let send = db
+                .set_batch_transfer(make_batch_transfer_mod(status))
+                .unwrap();
+            for (id, change) in [("a1", 934), ("b1", 1000)] {
+                let at = db
+                    .set_asset_transfer(make_asset_transfer_mod(issue, Some(id)))
+                    .unwrap();
+                db.set_transfer(make_transfer_mod(at, true)).unwrap();
+                for txo in &txos[..3] {
+                    db.set_coloring(make_coloring_mod(*txo, at, ColoringType::Issue, 1000))
+                        .unwrap();
+                }
+                let at = db
+                    .set_asset_transfer(make_asset_transfer_mod(send, Some(id)))
+                    .unwrap();
+                db.set_transfer(make_transfer_mod(at, false)).unwrap();
+                db.set_coloring(make_coloring_mod(txos[0], at, ColoringType::Input, 1000))
+                    .unwrap();
+                db.set_coloring(make_coloring_mod(txos[3], at, ColoringType::Change, change))
+                    .unwrap();
+            }
+            db
+        };
+        let cases = [
+            (
+                TransferStatus::WaitingCounterparty,
+                false,
+                (3000, 2934, 2000),
+                (3000, 3000, 2000),
+            ),
+            (
+                TransferStatus::WaitingConfirmations,
+                true,
+                (3000, 2934, 2000),
+                (3000, 3000, 2000),
+            ),
+            (
+                TransferStatus::Settled,
+                true,
+                (2934, 2934, 2934),
+                (3000, 3000, 3000),
+            ),
+            (
+                TransferStatus::Failed,
+                false,
+                (3000, 3000, 3000),
+                (3000, 3000, 3000),
+            ),
+        ];
+        for (status, spent, a, b) in cases {
+            let db = sender(status, spent);
+            assert_eq!(balance(&db, "a1"), a, "{status:?}");
+            assert_eq!(balance(&db, "b1"), b, "{status:?}");
+        }
+
+        // a pending blind receive makes the settled allocation of its UTXO unspendable
+        let db = set_balance_allocations(TransferStatus::Settled, ColoringType::Issue, 500);
+        assert_eq!(balance(&db, "a1"), (1000, 1000, 1000));
+        let txo = db.iter_txos().unwrap()[0].clone();
+        let bt = db
+            .set_batch_transfer(make_batch_transfer_mod(TransferStatus::WaitingCounterparty))
+            .unwrap();
+        let at = db
+            .set_asset_transfer(make_asset_transfer_mod(bt, None))
+            .unwrap();
+        db.set_transfer(DbTransferActMod {
+            recipient_type: ActiveValue::Set(Some(RecipientTypeFull::Blind {
+                unblinded_utxo: txo.outpoint(),
+            })),
+            ..make_transfer_mod(at, true)
+        })
+        .unwrap();
+        assert_eq!(balance(&db, "a1"), (1000, 1000, 500));
     }
 
     #[test]
@@ -2718,64 +3139,6 @@ mod tests {
                 spendable: 0
             }
         );
-
-        let add_witness = |db: &InMemoryDb| {
-            let bt = db
-                .set_batch_transfer(make_batch_transfer_mod(
-                    TransferStatus::WaitingConfirmations,
-                ))
-                .unwrap();
-            let at = db
-                .set_asset_transfer(make_asset_transfer_mod(bt, Some("a1")))
-                .unwrap();
-            db.set_transfer(DbTransferActMod {
-                requested_assignment: ActiveValue::Set(Some(Assignment::Fungible(u64::MAX - 1))),
-                recipient_type: ActiveValue::Set(Some(RecipientTypeFull::Witness { vout: None })),
-                ..make_transfer_mod(at, true)
-            })
-            .unwrap();
-        };
-        let pending_past_u64 = Balance {
-            settled: 0,
-            future: u64::MAX,
-            spendable: 0,
-        };
-
-        // witness transfers only
-        let db = make_db();
-        add_witness(&db);
-        add_witness(&db);
-        assert_eq!(
-            db.get_asset_balance("a1".to_string(), None, None, None, None, None)
-                .unwrap(),
-            pending_past_u64
-        );
-
-        // one allocation and one witness transfer
-        let db = make_db();
-        let bt = db
-            .set_batch_transfer(make_batch_transfer_mod(
-                TransferStatus::WaitingConfirmations,
-            ))
-            .unwrap();
-        let at = db
-            .set_asset_transfer(make_asset_transfer_mod(bt, Some("a1")))
-            .unwrap();
-        db.set_transfer(make_transfer_mod(at, true)).unwrap();
-        let txo = db.set_txo(make_txo_mod("tx1", 0, "1000")).unwrap();
-        db.set_coloring(make_coloring_mod(
-            txo,
-            at,
-            ColoringType::Receive,
-            u64::MAX - 1,
-        ))
-        .unwrap();
-        add_witness(&db);
-        assert_eq!(
-            db.get_asset_balance("a1".to_string(), None, None, None, None, None)
-                .unwrap(),
-            pending_past_u64
-        );
     }
 
     #[test]
@@ -2795,43 +3158,29 @@ mod tests {
     // ── Update with missing idx fails ──────────────────────────────
 
     #[test]
-    fn test_update_nonexistent_transfer_fails() {
+    fn test_update_nonexistent_fails() {
         let db = make_db();
-        let mut upd = DbTransferActMod {
-            idx: ActiveValue::Set(999),
+        let idx = ActiveValue::Set(999);
+        let mut transfer = DbTransferActMod {
+            idx: idx.clone(),
             ..Default::default()
         };
-        assert!(db.update_transfer(&mut upd).is_err());
-    }
-
-    #[test]
-    fn test_update_nonexistent_asset_fails() {
-        let db = make_db();
-        let mut upd = DbAssetActMod {
-            idx: ActiveValue::Set(999),
+        assert!(db.update_transfer(&mut transfer).is_err(), "transfer");
+        let mut asset = DbAssetActMod {
+            idx: idx.clone(),
             ..Default::default()
         };
-        assert!(db.update_asset(&mut upd).is_err());
-    }
-
-    #[test]
-    fn test_update_nonexistent_batch_transfer_fails() {
-        let db = make_db();
-        let mut upd = DbBatchTransferActMod {
-            idx: ActiveValue::Set(999),
+        assert!(db.update_asset(&mut asset).is_err(), "asset");
+        let mut batch = DbBatchTransferActMod {
+            idx: idx.clone(),
             ..Default::default()
         };
-        assert!(db.update_batch_transfer(&mut upd).is_err());
-    }
-
-    #[test]
-    fn test_update_nonexistent_txo_fails() {
-        let db = make_db();
-        let upd = DbTxoActMod {
-            idx: ActiveValue::Set(999),
+        assert!(db.update_batch_transfer(&mut batch).is_err(), "batch");
+        let txo = DbTxoActMod {
+            idx,
             ..Default::default()
         };
-        assert!(db.update_txo(upd).is_err());
+        assert!(db.update_txo(txo).is_err(), "txo");
     }
 
     // ── get_batch_transfer_or_fail ─────────────────────────────────
@@ -2932,6 +3281,8 @@ mod tests {
         assert!(db.iter_asset_transfers().unwrap().is_empty());
         assert!(db.iter_colorings().unwrap().is_empty());
         assert!(db.iter_media().unwrap().is_empty());
+        assert!(db.iter_tokens().unwrap().is_empty());
+        assert!(db.iter_token_medias().unwrap().is_empty());
         assert!(db.iter_pending_witness_scripts().unwrap().is_empty());
         assert!(db.iter_wallet_transactions().unwrap().is_empty());
     }
@@ -2972,28 +3323,85 @@ mod tests {
     }
 
     #[test]
-    fn test_utxo_allocations_skips_orphaned_colorings() {
+    fn live_blind_invoice_reserves_slots() {
         let db = make_db();
-
-        // Create a TXO
-        let txo_idx = db.set_txo(make_txo_mod("tx1", 0, "50000")).unwrap();
+        db.set_txo(make_txo_mod("tx1", 0, "1000")).unwrap();
         let txo = db.iter_txos().unwrap()[0].clone();
-
-        // Create a coloring that references a non-existent asset_transfer (idx 999)
-        db.set_coloring(DbColoringActMod {
-            txo_idx: ActiveValue::Set(txo_idx),
-            asset_transfer_idx: ActiveValue::Set(999), // orphaned FK
-            r#type: ActiveValue::Set(ColoringType::Receive),
-            assignment: ActiveValue::Set(Assignment::Fungible(100)),
+        let bt = db
+            .set_batch_transfer(make_batch_transfer_mod(TransferStatus::WaitingCounterparty))
+            .unwrap();
+        let at = db
+            .set_asset_transfer(make_asset_transfer_mod(bt, None))
+            .unwrap();
+        let transfer_idx = db
+            .set_transfer(DbTransferActMod {
+                recipient_type: ActiveValue::Set(Some(RecipientTypeFull::Blind {
+                    unblinded_utxo: txo.outpoint(),
+                })),
+                ..make_transfer_mod(at, true)
+            })
+            .unwrap();
+        let pending_blinded = || {
+            db.get_rgb_allocations(vec![txo.clone()], None, None, None, None)
+                .unwrap()[0]
+                .pending_blinded
+        };
+        assert_eq!(pending_blinded(), 1);
+        let link = |deadline| {
+            let invoice_idx = db
+                .set_invoice(DbInvoiceActMod {
+                    quota: ActiveValue::Set(3),
+                    deadline: ActiveValue::Set(deadline),
+                    ..Default::default()
+                })
+                .unwrap();
+            db.update_transfer(&mut DbTransferActMod {
+                idx: ActiveValue::Set(transfer_idx),
+                invoice_idx: ActiveValue::Set(Some(invoice_idx)),
+                ..Default::default()
+            })
+            .unwrap();
+        };
+        link(now().unix_timestamp() + 100);
+        assert_eq!(pending_blinded(), 3);
+        db.update_batch_transfer(&mut DbBatchTransferActMod {
+            idx: ActiveValue::Set(bt),
+            status: ActiveValue::Set(TransferStatus::Failed),
             ..Default::default()
         })
         .unwrap();
+        assert_eq!(pending_blinded(), 3);
+        link(now().unix_timestamp() - 1);
+        assert_eq!(pending_blinded(), 0);
+    }
 
-        // Should skip the orphaned coloring, not panic
-        let allocations = db
-            .get_rgb_allocations(vec![txo], None, None, None, None)
+    #[test]
+    #[should_panic(expected = "coloring should be connected to an asset transfer")]
+    fn utxo_allocations_require_coloring_link() {
+        let db = make_db();
+        let txo_idx = db.set_txo(make_txo_mod("tx1", 0, "50000")).unwrap();
+        let txo = db.iter_txos().unwrap()[0].clone();
+        db.set_coloring(make_coloring_mod(txo_idx, 999, ColoringType::Receive, 100))
             .unwrap();
-        assert_eq!(allocations.len(), 1);
-        assert!(allocations[0].rgb_allocations.is_empty());
+        let _ = db.get_rgb_allocations(vec![txo], None, None, None, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "asset transfer should be connected to a batch transfer")]
+    fn utxo_allocations_require_batch_link() {
+        let db = make_db();
+        let txo_idx = db.set_txo(make_txo_mod("tx1", 0, "50000")).unwrap();
+        let txo = db.iter_txos().unwrap()[0].clone();
+        let at_idx = db
+            .set_asset_transfer(make_asset_transfer_mod(999, Some("a1")))
+            .unwrap();
+        db.set_coloring(make_coloring_mod(
+            txo_idx,
+            at_idx,
+            ColoringType::Receive,
+            100,
+        ))
+        .unwrap();
+        let _ = db.get_rgb_allocations(vec![txo], None, None, None, None);
     }
 }

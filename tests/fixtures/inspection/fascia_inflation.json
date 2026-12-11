@@ -7,6 +7,7 @@
       "asset_id": "rgb:dIl42KAj-JW9JFQ4-dv0Jjsz-_cY~XFa-3QuizwT-EB~WycQ",
       "committed_transition_count": 1,
       "committed_input_count": 1,
+      "checked_schema": null,
       "transitions": [
         {
           "type": "TransferInflation",

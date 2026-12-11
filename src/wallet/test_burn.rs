@@ -4,9 +4,11 @@ use super::offline::MOCK_MAX_UTXO_ASSET_ALLOCATIONS;
 use super::test_bfa::utils::*;
 use super::test_bfa::*;
 use super::test_send::{
-    ResetMocks, consignment as saved_consignment, proven, witness_ord, witness_ords,
+    ResetMocks, begin_map, consignment as saved_consignment, esplora_config, inspect_schema_rules,
+    invoice, proven, witness_ord, witness_ords,
 };
 use crate::database::memory_db::{ActiveValue, DbAssetActMod};
+use crate::no_wallet::inspect_fascia;
 use crate::no_wallet::inspection::tests::{conceal_split, tampered_fascia};
 use crate::utils::INDEXER_SYNCS;
 use crate::wallet::offline::test_wallet::assert_no_partial_change;
@@ -16,23 +18,24 @@ use crate::wallet::{
     WalletData,
 };
 use crate::{
-    AssetSchema, Assignment, BitcoinNetwork, Error, Fascia, FileContent, RgbTransfer, TS_BURN,
-    TransferKind, TransferStatus, TypeOfTransition,
-    wallet::rust_only::validate_consignment_offchain,
+    AssetSchema, Assignment, BitcoinNetwork, Error, Fascia, FileContent, OS_ASSET, RgbTransfer,
+    TS_BURN, TransferKind, TransferStatus, TypeOfTransition,
+    no_wallet::{ValidationOptions, validate_consignment},
 };
 use amplify::confinement::{Confined, U32};
-use bdk_wallet::bitcoin::psbt::Psbt;
-use rgbstd::{KnownTransition, schema::TransitionType};
+use bdk_wallet::bitcoin::psbt::{Input as PsbtInput, Psbt};
+use bdk_wallet::bitcoin::{OutPoint, TxIn};
+use rgbstd::{KnownTransition, Opout, schema::TransitionType};
 use schemata::{TS_TRANSFER, TS_TRANSFER_INFLATION};
 use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
-use strict_encoding::StrictDeserialize;
+use strict_encoding::{StrictDeserialize, StrictSerialize};
 
 fn reason() -> String {
     "ab".repeat(32)
 }
 
-/// Mine and refresh three times, so that the miner gets the broadcast transaction.
+/// Mine and refresh up to three times, until no transfer is pending.
 pub(super) async fn mine_and_refresh(wallet: &mut Wallet, online: &Online) {
     for _ in 0..3 {
         mine_blocks(1).await;
@@ -42,6 +45,9 @@ pub(super) async fn mine_and_refresh(wallet: &mut Wallet, online: &Online) {
             .refresh(online.clone(), None, vec![], false)
             .await
             .unwrap();
+        if none_pending(wallet) {
+            break;
+        }
     }
 }
 
@@ -191,10 +197,25 @@ async fn ifa_burn_with_and_without_reason_settles() {
     // the kept consignment proves the burn with the signed transaction
     let first_burn = burned.idx;
     let bytes = wallet.get_consignment(first_burn).unwrap().unwrap();
+    let validation = validate_consignment(
+        &bytes,
+        &esplora_config(),
+        &HashMap::new(),
+        None,
+        &ValidationOptions {
+            bitcoin_network: BitcoinNetwork::Regtest,
+            offchain_txid: Some(res.txid.clone()),
+            expected_asset_id: None,
+            inspect: None,
+        },
+    )
+    .await
+    .unwrap();
     assert!(
-        validate_consignment_offchain(&bytes, &res.txid, BitcoinNetwork::Regtest)
-            .unwrap()
-            .valid
+        validation
+            .witnesses
+            .iter()
+            .any(|w| w.txid == res.txid && w.from_consignment)
     );
     let consignment = RgbTransfer::load(&bytes[..]).unwrap();
     assert_burn_split(&consignment, &res.txid);
@@ -293,6 +314,18 @@ async fn ifa_burn_with_and_without_reason_settles() {
             TypeOfTransition::Burn as u8
         ]
     );
+    let types = inspect_schema_rules(
+        &wallet,
+        &begin.psbt,
+        &begin.details.fascia,
+        begin.details.entropy,
+        &asset_id,
+        AssetSchema::Ifa,
+    );
+    assert_eq!(
+        types,
+        vec![TypeOfTransition::Transfer, TypeOfTransition::Burn]
+    );
     // the split output on a spent outpoint and the change are ours
     let split = inspection.operations[0]
         .transitions
@@ -333,38 +366,85 @@ async fn ifa_burn_with_and_without_reason_settles() {
         matches!(&result, Err(Error::RgbInspection { details }) if details.contains("isn't assigned by the bundle")),
         "{result:?}"
     );
-    // a bundle that does not spend all the stock inputs loses assets
-    let split_opid = fascia
+    // a wallet UTXO, not spent by the burn, holding the asset
+    let unspent = wallet
+        .list_unspents(None, false, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|u| {
+            u.rgb_allocations
+                .iter()
+                .any(|a| a.settled && a.asset_id.as_deref() == Some(&asset_id))
+                && psbt
+                    .unsigned_tx
+                    .input
+                    .iter()
+                    .all(|i| i.previous_output != OutPoint::from(u.utxo.outpoint.clone()))
+        })
+        .unwrap();
+    let outpoint = OutPoint::from(unspent.utxo.outpoint);
+    let mut unspent_psbt = psbt.clone();
+    unspent_psbt.unsigned_tx.input.push(TxIn {
+        previous_output: outpoint,
+        ..Default::default()
+    });
+    unspent_psbt.inputs.push(PsbtInput {
+        witness_utxo: Some(wallet.bdk_wallet.get_utxo(outpoint).unwrap().txout),
+        ..Default::default()
+    });
+    let mut unspent_fascia = fascia.clone();
+    unspent_fascia.update_witness_tx(unspent_psbt.unsigned_tx.clone());
+    let unspent_fascia = unspent_fascia
+        .to_strict_serialized::<U32>()
+        .unwrap()
+        .release();
+    // a fascia has to disclose every transition its bundles commit to
+    let inspect_refused = |psbt: &str, fascia: &[u8], text: &str| {
+        let result = wallet.inspect_fascia(
+            psbt.to_string(),
+            fascia,
+            Some(begin.details.entropy),
+            u64::MAX,
+            u32::MAX,
+        );
+        assert!(
+            matches!(&result, Err(Error::RgbInspection { details }) if details.contains(text)),
+            "{result:?}"
+        );
+    };
+    for dropped in fascia
         .bundles()
         .values()
         .next()
         .unwrap()
         .known_transitions
         .iter()
-        .find(|kt| kt.transition.transition_type == TS_TRANSFER)
-        .map(|kt| serde_json::to_value(kt.opid).unwrap())
-        .unwrap();
-    let without_split = tampered_fascia(&begin.details.fascia, |json| {
-        json["bundles"]
-            .as_object_mut()
-            .unwrap()
-            .values_mut()
-            .next()
-            .unwrap()["knownTransitions"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|kt| kt["opid"] != split_opid);
-    });
-    let result = wallet.inspect_fascia(
-        begin.psbt.clone(),
-        &without_split,
-        Some(begin.details.entropy),
-        u64::MAX,
-        u32::MAX,
-    );
-    assert!(
-        matches!(&result, Err(Error::RgbInspection { details }) if details.contains("not declared in bundle")),
-        "{result:?}"
+    {
+        let opid = serde_json::to_value(dropped.opid).unwrap();
+        let tampered = tampered_fascia(&begin.details.fascia, |json| {
+            json["bundles"]
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+                .next()
+                .unwrap()["knownTransitions"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|kt| kt["opid"] != opid);
+        });
+        let text = format!(
+            "input {}, committed to transition {}, is not spent by a disclosed transition",
+            dropped.transition.inputs().iter().next().unwrap(),
+            dropped.opid
+        );
+        inspect_refused(&begin.psbt, &tampered, &text);
+    }
+    // the bundle must spend all the inputs of the asset in the stock
+    inspect_refused(
+        &unspent_psbt.to_string(),
+        &unspent_fascia,
+        "input(s) not declared in bundle",
     );
     let signed = wallet.sign_psbt(begin.psbt, None).unwrap();
     let ended = wallet.burn_end(online.clone(), signed).await.unwrap();
@@ -385,10 +465,15 @@ async fn ifa_burn_with_and_without_reason_settles() {
     // a reload and a restore keep the burns
     wallet.flush().await.unwrap();
     drop(wallet);
-    let wallet = Wallet::restore(wd.clone(), keys.clone()).await.unwrap();
+    let wallet = Wallet::new(wd.clone(), keys.clone()).await.unwrap();
     let backup = wallet.backup("password").unwrap();
-    let mut restored = Wallet::new(wd, keys).unwrap();
-    restored.restore_backup(&backup, "password").unwrap();
+    let restored = restore_and_load(
+        &backup,
+        "password",
+        &format!("{}-restored", wd.data_dir),
+        &keys,
+    )
+    .await;
     let expected = vec![
         (TransferKind::Burn, Some(reason())),
         (TransferKind::Burn, None),
@@ -422,12 +507,7 @@ async fn bfa_burn_settles_and_keeps_send_receive() {
     assert_eq!(burned.status, TransferStatus::Settled);
     assert_eq!(burned.burn_reason, Some(reason()));
 
-    // the history holds a mint, so only an online check can accept the consignment
-    let bytes = &a.transfer_artifacts[&res.txid].consignment_bytes[&asset_id];
-    let validated =
-        validate_consignment_offchain(bytes, &res.txid, BitcoinNetwork::Regtest).unwrap();
-    assert!(!validated.valid);
-    assert_eq!(validated.error.as_deref(), Some("external_anchors"));
+    let bytes = &a.transfer_artifacts[&res.txid].consignment_bytes.borrow()[&asset_id].clone();
     assert_burn_split(&RgbTransfer::load(&bytes[..]).unwrap(), &res.txid);
 
     let begin = a
@@ -492,7 +572,15 @@ async fn burn_end_refuses_failed_ended_and_other_operations() {
         wallet.burn_end(online.clone(), signed).await,
         Err(Error::CannotEndTransfer { .. })
     ));
-    mine_and_refresh(&mut wallet, &online).await;
+    // run all three rounds: nothing may broadcast the failed burn later
+    for _ in 0..3 {
+        mine_blocks(1).await;
+        wallet.full_sync(online.clone()).await.unwrap();
+        wallet
+            .refresh(online.clone(), None, vec![], false)
+            .await
+            .unwrap();
+    }
     assert_eq!(
         transfer(&wallet, &asset_id, idx).status,
         TransferStatus::Failed
@@ -585,7 +673,7 @@ async fn burn_end_refuses_failed_ended_and_other_operations() {
 
     // a burn of another wallet
     let (other_wd, other_keys) = wallet_data(vec![AssetSchema::Ifa]);
-    let mut other = Wallet::new(other_wd, other_keys).unwrap();
+    let mut other = Wallet::new(other_wd, other_keys).await.unwrap();
     let other_online = other.go_online(go_online_options(false)).await.unwrap();
     assert!(matches!(
         other.burn_end(other_online, signed).await,
@@ -643,6 +731,133 @@ async fn burn_begin_reserves_inputs_until_end_or_fail() {
     assert!(wallet.get_reserved_outpoints().unwrap().is_empty());
 }
 
+/// A rejected opout makes a burn consignment invalid: the input of a full burn, the burned part of
+/// a split, or a common ancestor of both. The burns themselves settle.
+#[wasm_bindgen_test]
+async fn ifa_reject_list_burn() {
+    let url = format!("{REGTEST_HELPER_URL}/reject-list/test/burn-ancestor");
+    serve_reject_list(&url, "");
+    let schemas = || wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]);
+    let (mut issuer, issuer_online) = funded_wallet(schemas(), 5).await;
+    let (mut a, a_online) = funded_wallet(schemas(), 5).await;
+    let (mut b, b_online) = funded_wallet(schemas(), 5).await;
+    let asset_id = issuer
+        .issue_asset_ifa(
+            s("IFA"),
+            s("Inflatable"),
+            0,
+            vec![1000],
+            vec![],
+            Some(url.clone()),
+            false,
+            None,
+            false,
+        )
+        .unwrap()
+        .asset_id;
+    // the single issuance allocation is an ancestor of both parties' allocations
+    let issuance_opout = opouts_holding(&mut issuer, &asset_id, &Assignment::Fungible(1000))
+        .await
+        .concat()[0];
+    for (party, online) in [(&mut a, &a_online), (&mut b, &b_online)] {
+        send_and_settle(&mut issuer, &issuer_online, party, online, &asset_id, 60).await;
+    }
+    let opout_a = opouts_holding(&mut a, &asset_id, &Assignment::Fungible(60))
+        .await
+        .concat()[0];
+    let opout_b = opouts_holding(&mut b, &asset_id, &Assignment::Fungible(60))
+        .await
+        .concat()[0];
+    assert_ne!(opout_b, issuance_opout);
+
+    // A burns its allocation in full, B burns part of its allocation
+    let burn_a = a
+        .burn(a_online.clone(), asset_id.clone(), 60, Some(reason()), 1, 1)
+        .await
+        .unwrap();
+    let burn_b = b
+        .burn(b_online.clone(), asset_id.clone(), 30, Some(reason()), 1, 1)
+        .await
+        .unwrap();
+    mine_and_refresh(&mut a, &a_online).await;
+    mine_and_refresh(&mut b, &b_online).await;
+    let mut burns = vec![];
+    for (w, res) in [(&a, &burn_a), (&b, &burn_b)] {
+        let t = transfer(w, &asset_id, res.batch_transfer_idx);
+        assert_eq!(t.status, TransferStatus::Settled);
+        let bytes = w.get_consignment(t.idx).unwrap().unwrap();
+        let consignment = RgbTransfer::load(&bytes[..]).unwrap();
+        let burn_ops: Vec<_> = known_transitions(&consignment, &res.txid)
+            .into_iter()
+            .filter(|kt| kt.transition.transition_type == TS_BURN)
+            .collect();
+        assert_eq!(burn_ops.len(), 1);
+        assert_eq!(
+            consignment.terminal_ops(),
+            BTreeSet::from([burn_ops[0].opid])
+        );
+        let inputs: Vec<_> = burn_ops[0].transition.inputs().into_iter().collect();
+        burns.push((bytes, res.txid.clone(), consignment, inputs));
+    }
+    assert_eq!(burns[0].3, vec![opout_a]);
+    // the burn of B spends the burned part of a split of its allocation
+    assert_eq!(burns[1].3.len(), 1);
+    let burned_b = burns[1].3[0];
+    let split_b = known_transitions(&burns[1].2, &burns[1].1)
+        .into_iter()
+        .find(|kt| kt.opid == burned_b.op)
+        .unwrap();
+    assert_eq!(split_b.transition.transition_type, TS_TRANSFER);
+    assert_eq!(
+        split_b.transition.inputs().into_iter().collect::<Vec<_>>(),
+        vec![opout_b]
+    );
+    assert_eq!(
+        split_b
+            .transition
+            .assignments
+            .get(&OS_ASSET)
+            .unwrap()
+            .len_u16(),
+        2
+    );
+
+    let validate = async |i: usize| {
+        validate_consignment(
+            &burns[i].0,
+            &esplora_config(),
+            &HashMap::new(),
+            None,
+            &ValidationOptions {
+                bitcoin_network: BitcoinNetwork::Regtest,
+                offchain_txid: None,
+                expected_asset_id: None,
+                inspect: None,
+            },
+        )
+        .await
+        .err()
+    };
+    let rejected = |opout: Opout| {
+        Some(Error::ConsignmentRejected {
+            opouts: vec![opout.to_string()],
+        })
+    };
+    assert_eq!(validate(0).await, None);
+    assert_eq!(validate(1).await, None);
+
+    // the reject list holds the allocation A burned
+    serve_reject_list(&url, &opout_a.to_string());
+    assert_eq!(validate(0).await, rejected(opout_a));
+    assert_eq!(validate(1).await, None);
+
+    // the reject list holds the issuance allocation: both histories are tainted, and each burn
+    // reports its own input
+    serve_reject_list(&url, &issuance_opout.to_string());
+    assert_eq!(validate(0).await, rejected(opout_a));
+    assert_eq!(validate(1).await, rejected(burned_b));
+}
+
 #[wasm_bindgen_test]
 async fn ifa_send_moves_inflation_rights() {
     let url = format!("{REGTEST_HELPER_URL}/reject-list/test/send");
@@ -696,9 +911,17 @@ async fn ifa_send_moves_inflation_rights() {
                 u32::MAX,
             )
             .unwrap();
+        inspect_schema_rules(
+            a,
+            &begin.psbt,
+            &begin.details.fascia,
+            begin.details.entropy,
+            &asset_id,
+            AssetSchema::Ifa,
+        );
         let signed = a.sign_psbt(begin.psbt, None).unwrap();
         let txid = a.send_end(a_online.clone(), signed).await.unwrap().txid;
-        let bytes = &a.transfer_artifacts[&txid].consignment_bytes[&asset_id];
+        let bytes = &a.transfer_artifacts[&txid].consignment_bytes.borrow()[&asset_id].clone();
         let consignment = RgbTransfer::load(&bytes[..]).unwrap();
         let mut types: Vec<_> = known_transitions(&consignment, &txid)
             .iter()
@@ -807,7 +1030,7 @@ pub(super) async fn inflate_and_settle(
     b_online: &Online,
     asset_id: &str,
     amount: u64,
-) {
+) -> String {
     let ords = witness_ords(b);
     let unsigned = b
         .inflate_begin(
@@ -828,7 +1051,12 @@ pub(super) async fn inflate_and_settle(
         .compute_txid()
         .to_string();
     assert_eq!(witness_ords(b), ords);
-    assert!(b.transfer_artifacts[&txid].consignment_bytes.is_empty());
+    assert!(
+        b.transfer_artifacts[&txid]
+            .consignment_bytes
+            .borrow()
+            .is_empty()
+    );
     let signed = b.sign_psbt(unsigned, None).unwrap();
     let res = b.inflate_end(b_online.clone(), signed).await.unwrap();
     assert!(witness_ord(b, &txid).is_some());
@@ -837,6 +1065,7 @@ pub(super) async fn inflate_and_settle(
         transfer(b, asset_id, res.batch_transfer_idx).status,
         TransferStatus::Settled
     );
+    txid
 }
 
 #[wasm_bindgen_test]
@@ -906,6 +1135,75 @@ async fn ifa_inflate_reject_list() {
 }
 
 #[wasm_bindgen_test]
+async fn ifa_send_retry_keeps_only_final_artifacts() {
+    let url = format!("{REGTEST_HELPER_URL}/reject-list/test/retry-artifacts");
+    serve_reject_list(&url, "");
+    let (mut a, a_online, first, _) = ifa(6, Some(url.clone())).await;
+    let second = a
+        .issue_asset_ifa(
+            s("IFB"),
+            s("Inflatable B"),
+            0,
+            vec![600, 400],
+            vec![100],
+            Some(url.clone()),
+            false,
+            None,
+            false,
+        )
+        .unwrap()
+        .asset_id;
+    // the send handles `later` last
+    let later = first.clone().max(second.clone());
+    let (mut b, b_online) =
+        funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]), 4).await;
+    let rid1 = invoice(&mut b, &b_online, Assignment::Any, &[PROXY_URL]).await;
+    let rid2 = invoice(&mut b, &b_online, Assignment::Any, &[PROXY_URL]).await;
+    let rejected_outpoint = a
+        .list_unspents(None, false, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|u| {
+            u.rgb_allocations.iter().any(|al| {
+                al.asset_id.as_deref() == Some(later.as_str())
+                    && al.assignment == Assignment::Fungible(400)
+            })
+        })
+        .unwrap()
+        .utxo
+        .outpoint
+        .to_string();
+    let rejected = opouts_holding(&mut a, &later, &Assignment::Fungible(400))
+        .await
+        .concat();
+    assert_eq!(rejected.len(), 1);
+    serve_reject_list(&url, &rejected[0].to_string());
+    let keys_before: BTreeSet<String> = a.transfer_artifacts.keys().cloned().collect();
+
+    let map = HashMap::from([
+        (first, vec![recipient(&rid1, 50, None, PROXY_URL)]),
+        (second, vec![recipient(&rid2, 50, None, PROXY_URL)]),
+    ]);
+    let psbt = begin_map(&mut a, &a_online, map, false).await.unwrap();
+    let final_txid = Psbt::from_str(&psbt)
+        .unwrap()
+        .unsigned_tx
+        .compute_txid()
+        .to_string();
+    let mut expected = keys_before;
+    expected.insert(final_txid.clone());
+    let keys: BTreeSet<String> = a.transfer_artifacts.keys().cloned().collect();
+    assert_eq!(keys, expected);
+    // the retry spends no rejected allocation of `later`
+    let info = &a.transfer_artifacts[&final_txid].asset_infos[&later];
+    let info = serde_json::to_value(info).unwrap();
+    let spent = info["assignments_spent"].as_object().unwrap();
+    assert!(!spent.is_empty());
+    assert!(!spent.contains_key(&rejected_outpoint));
+}
+
+#[wasm_bindgen_test]
 async fn inflate_and_burn_are_atomic() {
     let (mut wallet, online, asset_id, _) = ifa(6, None).await;
     assert_no_partial_change(&mut wallet, "issue_asset_ifa", 0, async |w| {
@@ -967,6 +1265,154 @@ async fn inflate_and_burn_are_atomic() {
     .await;
 }
 
+// an operation moving two assets is inspected without a wallet with the schemas of none, of either
+// and of both, and with a wrong one
+#[wasm_bindgen_test]
+async fn inspect_fascia_partial_schemas() {
+    let (mut a, a_online, asset_ifa, _) = ifa(3, None).await;
+    let asset_nia = a
+        .issue_asset_nia(s("NIA"), s("Non inflatable"), 0, vec![1000])
+        .unwrap()
+        .asset_id;
+    let (mut b, b_online) =
+        funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]), 3).await;
+    let mut recipient_for = async |assignment: Assignment| {
+        let receive = blind_rcv(
+            &mut b,
+            &b_online,
+            None,
+            Assignment::Any,
+            default_rcv_expiration(),
+            vec![transport_endpoint(PROXY_URL)],
+        )
+        .await
+        .unwrap();
+        Recipient {
+            assignment: assignment.clone(),
+            ..recipient(
+                &receive.recipient_id,
+                assignment.main_amount(),
+                None,
+                PROXY_URL,
+            )
+        }
+    };
+    // the NIA asset and the inflation rights of the IFA one, which the NIA schema does not define
+    let recipients = HashMap::from([
+        (
+            asset_nia.clone(),
+            vec![recipient_for(Assignment::Fungible(66)).await],
+        ),
+        (
+            asset_ifa.clone(),
+            vec![recipient_for(Assignment::InflationRight(30)).await],
+        ),
+    ]);
+    let begin = a
+        .send_begin(
+            a_online.clone(),
+            recipients,
+            false,
+            1,
+            1,
+            default_send_expiration(),
+            Some(transport_endpoint(PROXY_URL)),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let entropy = begin.details.entropy;
+    let inspect = |schemas: Option<&[(&str, AssetSchema)]>| {
+        inspect_fascia(
+            begin.psbt.clone(),
+            &begin.details.fascia,
+            Some(entropy),
+            u64::MAX,
+            u32::MAX,
+            BitcoinNetwork::Regtest,
+            schemas.map(|schemas| {
+                schemas
+                    .iter()
+                    .map(|(asset_id, schema)| (asset_id.to_string(), *schema))
+                    .collect()
+            }),
+        )
+    };
+    // the schema each asset was checked against
+    let checked_schemas = |inspection: &crate::no_wallet::RgbInspection| {
+        assert_eq!(inspection.operations.len(), 2);
+        let checked = |asset_id: &str| {
+            let mut operations = inspection
+                .operations
+                .iter()
+                .filter(|o| o.asset_id == asset_id);
+            let operation = operations.next().unwrap();
+            assert!(operations.next().is_none());
+            operation.checked_schema
+        };
+        (checked(&asset_nia), checked(&asset_ifa))
+    };
+    let nia = (asset_nia.as_str(), AssetSchema::Nia);
+    let ifa = (asset_ifa.as_str(), AssetSchema::Ifa);
+
+    // no schema: nothing is checked
+    let unchecked = inspect(None).unwrap();
+    assert_eq!(checked_schemas(&unchecked), (None, None));
+    assert!(unchecked.has_unchecked_operations());
+
+    // the schema of one asset: the other one is reported as not checked, and nothing else changes
+    for (schemas, expected) in [
+        (vec![nia], (Some(AssetSchema::Nia), None)),
+        (vec![ifa], (None, Some(AssetSchema::Ifa))),
+    ] {
+        let partial = inspect(Some(&schemas)).unwrap();
+        assert_eq!(checked_schemas(&partial), expected);
+        assert!(partial.has_unchecked_operations());
+        let mut cleared = partial;
+        for operation in &mut cleared.operations {
+            operation.checked_schema = None;
+        }
+        assert_eq!(cleared, unchecked);
+    }
+
+    // the schemas of both
+    let both = inspect(Some(&[nia, ifa])).unwrap();
+    assert_eq!(
+        checked_schemas(&both),
+        (Some(AssetSchema::Nia), Some(AssetSchema::Ifa))
+    );
+    assert!(!both.has_unchecked_operations());
+
+    // a wrong schema is checked whether the one of the other asset is given or not: the NIA
+    // schema does not define the inflation rights the transfer assigns
+    let ifa_as_nia = (asset_ifa.as_str(), AssetSchema::Nia);
+    for schemas in [vec![ifa_as_nia], vec![nia, ifa_as_nia]] {
+        let result = inspect(Some(&schemas));
+        let text = format!("bundle for contract {asset_ifa}: unknown assignment type: ");
+        assert!(
+            matches!(&result, Err(Error::RgbInspection { details }) if details.starts_with(&text)),
+            "{result:?}"
+        );
+    }
+
+    // the wallet knows the schemas of its assets and checks them all
+    let wallet_inspection = a
+        .inspect_fascia(
+            begin.psbt.clone(),
+            &begin.details.fascia,
+            Some(entropy),
+            u64::MAX,
+            u32::MAX,
+        )
+        .unwrap();
+    assert_eq!(
+        checked_schemas(&wallet_inspection),
+        (Some(AssetSchema::Nia), Some(AssetSchema::Ifa))
+    );
+    assert!(!wallet_inspection.has_unchecked_operations());
+}
+
 #[wasm_bindgen_test]
 async fn inflate_begin_end() {
     let (mut wallet, online, asset_id, _) = ifa(5, None).await;
@@ -1021,6 +1467,15 @@ async fn inflate_begin_end() {
     )
     .unwrap();
     assert_eq!(fascia.bundles().len(), 1);
+    let types = inspect_schema_rules(
+        &wallet,
+        &begin.psbt,
+        &begin.details.fascia,
+        begin.details.entropy,
+        &asset_id,
+        AssetSchema::Ifa,
+    );
+    assert_eq!(types, vec![TypeOfTransition::Inflate]);
 
     // end moves the saved inflation on
     let before = last_operation(&wallet);

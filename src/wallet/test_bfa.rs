@@ -12,8 +12,8 @@ use crate::wallet::{
     WalletData,
 };
 use crate::{
-    AssetSchema, Assignment, BitcoinNetwork, Error, OS_ASSET, TransferKind, TransferStatus,
-    WitnessVersion, generate_keys,
+    AssetSchema, Assignment, BitcoinNetwork, Error, FileContent, OS_ASSET, RgbTransfer,
+    TransferKind, TransferStatus, WitnessVersion, generate_keys,
 };
 use amplify::{ByteArray, Wrapper};
 use bdk_wallet::bitcoin::OutPoint;
@@ -37,6 +37,8 @@ pub(super) fn wallet_data(schemas: Vec<AssetSchema>) -> (WalletData, SinglesigKe
             max_allocations_per_utxo: 5,
             supported_schemas: schemas,
             allow_reckless_schemas: false,
+            address_reuse_vanilla: false,
+            address_reuse_colored_auto: false,
         },
         SinglesigKeys::from_keys(&keys, None),
     )
@@ -66,7 +68,7 @@ pub(super) async fn funded_wallet_with(
     min: u64,
     max: u64,
 ) -> (Wallet, Online) {
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+    let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let online = wallet
         .go_online(OnlineOptions {
             evm_chains: evm_chains(min, max),
@@ -200,7 +202,18 @@ pub(super) async fn send_recipients(
         .txid
 }
 
-/// Refresh both wallets and mine, three times. Return the new transfer statuses of the receiver.
+/// Whether no batch transfer of the wallet can still change status.
+pub(super) fn none_pending(wallet: &Wallet) -> bool {
+    !wallet
+        .database
+        .iter_batch_transfers()
+        .unwrap()
+        .iter()
+        .any(|b| b.status.pending())
+}
+
+/// Refresh both wallets and mine, up to three times. Stop when no transfer is pending. Return the
+/// new transfer statuses of the receiver.
 pub(super) async fn settle_both(
     sender: &mut Wallet,
     sender_online: &Online,
@@ -208,7 +221,7 @@ pub(super) async fn settle_both(
     receiver_online: &Online,
 ) -> Vec<TransferStatus> {
     let mut statuses = vec![];
-    for _ in 0..3 {
+    for round in 0..3 {
         for (i, (wallet, online)) in [
             (&mut *receiver, receiver_online),
             (&mut *sender, sender_online),
@@ -231,6 +244,9 @@ pub(super) async fn settle_both(
                     statuses.extend(refreshed.updated_status);
                 }
             }
+        }
+        if round > 0 && none_pending(receiver) && none_pending(sender) {
+            break;
         }
         mine_blocks(1).await;
         wait_for_esplora_sync().await;
@@ -283,6 +299,11 @@ pub(super) async fn opouts_holding(
                 .collect()
         })
         .collect()
+}
+
+#[wasm_bindgen_test]
+fn abi_bounds_on_wasm32() {
+    crate::api::evm::check_abi_bounds();
 }
 
 #[wasm_bindgen_test]
@@ -365,7 +386,7 @@ async fn bfa_issue_list_and_backup() {
     // the asset survives a reload
     wallet.flush().await.unwrap();
     drop(wallet);
-    let wallet = Wallet::restore(wd.clone(), keys.clone()).await.unwrap();
+    let wallet = Wallet::new(wd.clone(), keys.clone()).await.unwrap();
     assert_eq!(
         wallet.list_assets(vec![]).unwrap().bfa.unwrap(),
         vec![bfa.clone()]
@@ -375,8 +396,13 @@ async fn bfa_issue_list_and_backup() {
     assert_eq!(metadata.bridge_location, Some(bridge_location.clone()));
 
     let backup = wallet.backup("password").unwrap();
-    let mut restored = Wallet::new(wd, keys).unwrap();
-    restored.restore_backup(&backup, "password").unwrap();
+    let mut restored = restore_and_load(
+        &backup,
+        "password",
+        &format!("{}-restored", wd.data_dir),
+        &keys,
+    )
+    .await;
     let restored_bfa = restored
         .list_assets(vec![AssetSchema::Bfa])
         .unwrap()
@@ -393,7 +419,7 @@ async fn bfa_issue_list_and_backup() {
 #[wasm_bindgen_test]
 async fn bfa_go_online_checks_evm_chains() {
     let (wd, keys) = wallet_data(vec![AssetSchema::Nia, AssetSchema::Bfa]);
-    let mut wallet = Wallet::new(wd, keys).unwrap();
+    let mut wallet = Wallet::new(wd, keys).await.unwrap();
     let go_online = |evm_chains: HashMap<u64, EvmChain>| OnlineOptions {
         evm_chains,
         ..go_online_options(false)
@@ -439,7 +465,7 @@ async fn bfa_go_online_checks_evm_chains() {
 
     // a wallet without BFA does not check the chains
     let (other_wd, other_keys) = wallet_data(vec![AssetSchema::Nia]);
-    let mut other = Wallet::new(other_wd, other_keys).unwrap();
+    let mut other = Wallet::new(other_wd, other_keys).await.unwrap();
     other.go_online(go_online(unreachable)).await.unwrap();
 }
 
@@ -572,19 +598,26 @@ pub(super) async fn deploy_bridge(address: &str) {
 
 /// Record on `bridge` the lock `lock_id` of `amount` in `block`.
 pub(super) async fn record_lock(bridge: &str, lock_id: &LockId, amount: u64, block: u64) {
+    set_bridge_word(bridge, lock_id, amount, block + 1).await;
+}
+
+/// Store on `bridge` the word `word` of the lock ID `lock_id` and `amount`.
+pub(super) async fn set_bridge_word(bridge: &str, lock_id: &LockId, amount: u64, word: u64) {
     let key = format!("{}{amount:064x}", hex::encode(lock_id.to_byte_array()));
-    let data = format!("0x00000000{key}{:064x}", block + 1);
-    evm_rpc(
-        "eth_sendTransaction",
+    let data = format!("0x00000000{key}{word:064x}");
+    // eth_sendTransaction returns before anvil mines the TX: wait for its receipt
+    let receipt = evm_rpc(
+        "eth_sendTransactionSync",
         json!([{"from": ANVIL_ACCOUNT, "to": bridge, "data": data}]),
     )
     .await;
+    assert_eq!(receipt["status"], json!("0x1"));
     let read = evm_rpc(
         "eth_call",
         json!([{"to": bridge, "data": format!("0x2ce06e2d{key}")}, "latest"]),
     )
     .await;
-    assert_eq!(read, json!(format!("0x{:064x}", block + 1)));
+    assert_eq!(read, json!(format!("0x{word:064x}")));
 }
 
 /// Put at `address` a reject list that rejects the asset opouts `rejected`.
@@ -780,8 +813,14 @@ async fn bfa_receive_refuses_rejected_allocation() {
     )
     .await;
     deploy_reject_list(&reject_list, &[(opid, 0)]).await;
-    let bytes = a.send_consignment_bytes(&txid, &asset_id).unwrap();
-    let result = b.save_new_asset(b_online.clone(), &bytes, &txid).await;
+    let bytes = a.get_send_consignment(&asset_id, &txid).unwrap();
+    let result = b
+        .save_new_asset(
+            b_online.clone(),
+            RgbTransfer::load(&bytes[..]).unwrap(),
+            txid.clone(),
+        )
+        .await;
     assert!(
         matches!(result, Err(Error::ConsignmentRejected { .. })),
         "{result:?}"

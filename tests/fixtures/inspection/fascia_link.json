@@ -7,6 +7,7 @@
       "asset_id": "rgb:rOrTp7~9-yW36Fi5-KyRU9L7-KyeTwkZ-58GMy_H-W7oq6cc",
       "committed_transition_count": 1,
       "committed_input_count": 1,
+      "checked_schema": null,
       "transitions": [
         {
           "type": "TransferLink",

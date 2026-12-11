@@ -53,6 +53,7 @@
           "asset_id": "rgb:OMsZiT5Q-mxkeZzo-HK27r8~-B9ykhUo-xSjC1Lw-1u6AvTU",
           "committed_transition_count": 1,
           "committed_input_count": 1,
+          "checked_schema": null,
           "transitions": [
             {
               "type": "Link",

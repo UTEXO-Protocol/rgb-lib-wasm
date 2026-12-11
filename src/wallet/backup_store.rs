@@ -15,19 +15,33 @@ use super::vss::{
 };
 use crate::{BitcoinNetwork, Error};
 
+/// Info returned by `backup_store_info()`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
+pub struct BackupStoreInfo {
+    /// Whether the store holds a backup
+    pub backup_exists: bool,
+    /// Version of the stored backup
+    pub server_version: Option<i64>,
+    /// Whether the wallet has changes not yet backed up
+    pub backup_required: bool,
+    /// Error of the most recent failed backup upload, cleared on success
+    pub last_backup_error: Option<Error>,
+}
+
 /// Namespace of the wallet backup.
-pub const BACKUP_NAMESPACE: &str = "backup";
+pub(crate) const BACKUP_NAMESPACE: &str = "backup";
 /// Maximum size, in bytes, of a backup blob.
-pub const MAX_BACKUP_LEN: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_BACKUP_LEN: usize = 256 * 1024 * 1024;
 /// Maximum number of keys that `list` accepts.
-pub const MAX_LIST_KEYS: usize = 10_000;
+pub(crate) const MAX_LIST_KEYS: usize = 10_000;
 /// Maximum number of pages that `list` reads.
-pub const MAX_LIST_PAGES: usize = 1_000;
+pub(crate) const MAX_LIST_PAGES: usize = 1_000;
 /// Maximum length, in bytes, of a key.
-pub const MAX_KEY_LEN: usize = 1024;
+pub(crate) const MAX_KEY_LEN: usize = 1024;
 
 /// Return the key of a wallet backup. It holds the fingerprint and the network, no secret and no xpub.
-pub fn backup_key(master_fingerprint: &str, bitcoin_network: BitcoinNetwork) -> String {
+pub(crate) fn backup_key(master_fingerprint: &str, bitcoin_network: BitcoinNetwork) -> String {
     format!("wallet/{master_fingerprint}/{bitcoin_network}")
 }
 
@@ -51,12 +65,12 @@ pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + 'a
 /// - A version is a safe integer of 1 or more.
 /// - `read` returns `None` when the key is absent.
 /// - `write` without an expected version creates the key. It fails with
-///   [`Error::VssVersionConflict`] when the key exists.
+///   [`Error::BackupStoreVersionConflict`] when the key exists.
 /// - `write` with an expected version writes only when the stored version is equal to it.
-///   Otherwise it fails with [`Error::VssVersionConflict`], also when the key is absent.
+///   Otherwise it fails with [`Error::BackupStoreVersionConflict`], also when the key is absent.
 /// - `write` returns the new version: greater than the expected one, or 1 or more for a create.
 /// - `remove` with a version removes only that version. It fails with
-///   [`Error::VssVersionConflict`] on another version or an absent key.
+///   [`Error::BackupStoreVersionConflict`] on another version or an absent key.
 /// - `remove` without a version removes the key. An absent key is not an error.
 /// - `list` returns the keys of the namespace.
 pub trait KvStore {
@@ -100,7 +114,7 @@ pub(crate) fn check_new_version(new: i64, expected: Option<i64>) -> Result<i64, 
     if new > expected.unwrap_or(0) {
         Ok(new)
     } else {
-        Err(Error::VssError {
+        Err(Error::BackupStoreError {
             details: "backup store returned no new version: versioned writes are required"
                 .to_string(),
         })
@@ -122,7 +136,7 @@ fn encryption_metadata(salt: &[u8], nonce: &[u8]) -> VssEncryptionMetadata {
 }
 
 /// Encrypt a backup payload into one blob. The fingerprint goes inside the ciphertext.
-pub fn encode_backup_blob(
+pub(crate) fn encode_backup_blob(
     payload: &[u8],
     fingerprint: &str,
     key: &SecretKey,
@@ -145,10 +159,9 @@ pub fn encode_backup_blob(
         &plain,
         key,
         &encryption_metadata(&salt, &nonce),
-        None,
     )?);
     if blob.len() > MAX_BACKUP_LEN {
-        return Err(Error::VssError {
+        return Err(Error::BackupStoreError {
             details: format!("backup is larger than {MAX_BACKUP_LEN} bytes"),
         });
     }
@@ -156,7 +169,7 @@ pub fn encode_backup_blob(
 }
 
 /// Check and decrypt a backup blob. Return the payload.
-pub fn decode_backup_blob(
+pub(crate) fn decode_backup_blob(
     blob: &[u8],
     fingerprint: &str,
     key: &SecretKey,
@@ -175,7 +188,7 @@ pub fn decode_backup_blob(
     if ciphertext.len() % BACKUP_BUFFER_LEN_DECRYPT == 0 {
         return Err(Error::InvalidBackup);
     }
-    let plain = decrypt_data(ciphertext, key, &encryption_metadata(salt, nonce), None)?;
+    let plain = decrypt_data(ciphertext, key, &encryption_metadata(salt, nonce))?;
     let (&fp_len, rest) = plain.split_first().ok_or(Error::InvalidBackup)?;
     let (fp, payload) = rest
         .split_at_checked(fp_len as usize)
@@ -208,27 +221,32 @@ fn js_store_error(e: JsValue) -> Error {
         .map(|m| String::from(m.slice(0, 200)))
         .unwrap_or_else(|| "backup store error".to_string());
     if field("code").is_some_and(|c| c == "CONFLICT") {
-        Error::VssVersionConflict { details }
+        Error::BackupStoreVersionConflict { details }
     } else {
-        Error::VssError { details }
+        Error::BackupStoreError { details }
     }
 }
 
 fn js_version(v: &JsValue) -> Option<i64> {
-    v.as_f64()
-        .filter(|n| js_sys::Number::is_safe_integer(v) && *n >= 1.0)
-        .map(|n| n as i64)
+    let n = if v.is_bigint() {
+        i64::try_from(v.clone()).ok()
+    } else {
+        v.as_f64()
+            .filter(|_| js_sys::Number::is_safe_integer(v))
+            .map(|n| n as i64)
+    };
+    n.filter(|n| *n >= 1)
 }
 
 fn js_opt_version(v: Option<i64>) -> JsValue {
-    v.map_or(JsValue::UNDEFINED, |v| JsValue::from_f64(v as f64))
+    v.map_or(JsValue::UNDEFINED, JsValue::from)
 }
 
 impl JsKvStore {
     /// Wrap a JS object. Refuse a value that is not an object or that misses a method.
     pub fn new(store: JsValue) -> Result<Self, Error> {
         if !store.is_object() {
-            return Err(Error::VssError {
+            return Err(Error::BackupStoreError {
                 details: "backup store is not an object".to_string(),
             });
         }
@@ -236,7 +254,7 @@ impl JsKvStore {
             Reflect::get(&store, &JsValue::from_str(name))
                 .ok()
                 .and_then(|f| f.dyn_into::<Function>().ok())
-                .ok_or_else(|| Error::VssError {
+                .ok_or_else(|| Error::BackupStoreError {
                     details: format!("backup store has no {name} method"),
                 })
         };
@@ -277,7 +295,7 @@ impl KvStore for JsKvStore {
             if ret.is_null() || ret.is_undefined() {
                 return Ok(None);
             }
-            let invalid = || Error::VssError {
+            let invalid = || Error::BackupStoreError {
                 details: "backup store returned an invalid read result".to_string(),
             };
             if !ret.is_object() {
@@ -314,7 +332,7 @@ impl KvStore for JsKvStore {
                 js_opt_version(expected_version),
             ];
             let ret = self.call(&self.write, &args).await?;
-            js_version(&ret).ok_or_else(|| Error::VssError {
+            js_version(&ret).ok_or_else(|| Error::BackupStoreError {
                 details:
                     "backup store does not support versioned writes: write returned no version"
                         .to_string(),
@@ -337,7 +355,7 @@ impl KvStore for JsKvStore {
     fn list<'a>(&'a self, namespace: &'a str) -> StoreFuture<'a, Vec<String>> {
         Box::pin(async move {
             let ret = self.call(&self.list, &[namespace.into()]).await?;
-            let invalid = || Error::VssError {
+            let invalid = || Error::BackupStoreError {
                 details: "backup store returned an invalid list result".to_string(),
             };
             if !Array::is_array(&ret) {
@@ -406,7 +424,10 @@ mod tests {
         let res = decode_backup_blob(&blob[..BLOB_HEADER_LEN + BACKUP_BUFFER_LEN_DECRYPT], FP, &k);
         assert!(matches!(res, Err(Error::InvalidBackup)), "{res:?}");
         let res = decode_backup_blob(&blob[..blob.len() - 1], FP, &k);
-        assert!(matches!(res, Err(Error::VssError { .. })), "{res:?}");
+        assert!(
+            matches!(res, Err(Error::BackupStoreError { .. })),
+            "{res:?}"
+        );
     }
 
     #[test]
@@ -429,7 +450,7 @@ mod tests {
         let mut blob = vec![BLOB_VERSION];
         blob.extend(salt);
         blob.extend(nonce);
-        blob.extend(encrypt_data(&plain, &k, &encryption_metadata(&salt, &nonce), None).unwrap());
+        blob.extend(encrypt_data(&plain, &k, &encryption_metadata(&salt, &nonce)).unwrap());
         let res = decode_backup_blob(&blob, FP, &k);
         assert!(matches!(res, Err(Error::InvalidBackup)), "{res:?}");
     }

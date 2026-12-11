@@ -1,6 +1,6 @@
 [package]
 name = "rgb-lib-wasm"
-version = "1.0.0-beta.7"
+version = "1.0.0-beta.8"
 authors = [
     "Zoe Faltibà <zoefaltiba@gmail.com>",
     "Nicola Busanello <nicola.busanello@gmail.com>",
@@ -19,7 +19,7 @@ members = [".", "bindings/wasm"]
 base64 = { version = "0.23.1", default-features = false, features = [
     "std",
 ] }
-bdk_wallet = { version = "=3.2.0", default-features = false, features = [
+bdk_wallet = { version = "=3.2.1", default-features = false, features = [
     "keys-bip39",
     "std",
 ] }
@@ -42,11 +42,11 @@ tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
 esplora-client = { version = "0.12", default-features = false, features = [
     "async-https",
 ] }
+file-format = { version = "0.29.0", default-features = false, features = ["reader"] }
 getrandom = { version = "0.2", features = ["js"] }
 gloo-net = { version = "0.6", default-features = false, features = ["http", "json"] }
 hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
 idb = "0.6"
-instant = { version = "0.1", features = ["wasm-bindgen"] }
 js-sys = "0.3"
 rand = { version = "0.10.3", default-features = false, features = ["sys_rng"] }
 reqwest = { version = "0.13", optional = true, default-features = false, features = [
@@ -55,7 +55,7 @@ reqwest = { version = "0.13", optional = true, default-features = false, feature
 ] }
 ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
 scrypt = { version = "0.12.0", default-features = false, features = ["phc"] }
-serde = { version = "^1.0", default-features = false, features = [
+serde = { version = "^1.0.177", default-features = false, features = [
     "derive",
 ] }
 serde_json = { version = "^1.0", default-features = false, features = [
@@ -79,6 +79,7 @@ web-sys = { version = "0.3", features = [
     "MessagePort",
     "ReadableStream",
     "ReadableStreamDefaultReader",
+    "RequestCache",
     "RequestRedirect",
     "StorageManager",
 ] }
@@ -86,16 +87,21 @@ zeroize = { version = "1.9", features = ["serde"] }
 
 # RGB-related deps
 amplify = { version = "=4.8.1", default-features = false }
-rgb-invoicing = { version = "=0.11.2-rc.2", default-features = false }
-rgb-psbt-utils = { version = "=0.11.2-rc.2", default-features = false }
-rgb-schemas = { version = "=0.11.2-rc.2", default-features = false }
-rgb-ops = { version = "=0.11.2-rc.2", default-features = false, features = [
+# not used directly: pin amplify dependencies to avoid unreviewed updates
+amplify_apfloat = { version = "=0.3.1", default-features = false }
+amplify_derive = { version = "=4.0.1", default-features = false }
+amplify_num = { version = "=0.5.4", default-features = false }
+amplify_syn = { version = "=2.0.1", default-features = false }
+rgb-invoicing = { version = "=0.11.2-rc.3", default-features = false }
+rgb-psbt-utils = { version = "=0.11.2-rc.3", default-features = false }
+rgb-schemas = { version = "=0.11.2-rc.3", default-features = false }
+rgb-ops = { version = "=0.11.2-rc.3", default-features = false, features = [
     "serde",
 ] }
-rgb-strict-encoding = { version = "1.0.6", default-features = false, features = [
+rgb-strict-encoding = { version = "1.0.7", default-features = false, features = [
     "bitcoin",
 ] }
-rgb-strict-types = { version = "1.0.6", default-features = false }
+rgb-strict-types = { version = "1.0.7", default-features = false }
 
 [features]
 default = ["esplora"]
@@ -120,3 +126,9 @@ overflow-checks = true
 [profile.reldebug]
 inherits = "release"
 debug = 1
+
+[profile.test.package.scrypt]
+opt-level = 3
+
+[profile.test.package.salsa20]
+opt-level = 3

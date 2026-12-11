@@ -6,7 +6,6 @@
 
 #![allow(missing_docs)]
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write;
 
@@ -27,7 +26,7 @@ use crate::encryption::chunk_nonce;
 // --- Protobuf types (matching vss-server proto) ---
 
 #[derive(Clone, PartialEq, prost::Message)]
-pub struct GetObjectRequest {
+pub(crate) struct GetObjectRequest {
     #[prost(string, tag = "1")]
     pub store_id: String,
     #[prost(string, tag = "2")]
@@ -35,13 +34,13 @@ pub struct GetObjectRequest {
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
-pub struct GetObjectResponse {
+pub(crate) struct GetObjectResponse {
     #[prost(message, optional, tag = "2")]
     pub value: Option<KeyValue>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
-pub struct PutObjectRequest {
+pub(crate) struct PutObjectRequest {
     #[prost(string, tag = "1")]
     pub store_id: String,
     #[prost(int64, optional, tag = "2")]
@@ -53,10 +52,10 @@ pub struct PutObjectRequest {
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
-pub struct PutObjectResponse {}
+pub(crate) struct PutObjectResponse {}
 
 #[derive(Clone, PartialEq, prost::Message)]
-pub struct KeyValue {
+pub(crate) struct KeyValue {
     #[prost(string, tag = "1")]
     pub key: String,
     #[prost(int64, tag = "2")]
@@ -66,7 +65,7 @@ pub struct KeyValue {
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
-pub struct DeleteObjectRequest {
+pub(crate) struct DeleteObjectRequest {
     #[prost(string, tag = "1")]
     pub store_id: String,
     #[prost(message, optional, tag = "2")]
@@ -74,10 +73,10 @@ pub struct DeleteObjectRequest {
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
-pub struct DeleteObjectResponse {}
+pub(crate) struct DeleteObjectResponse {}
 
 #[derive(Clone, PartialEq, prost::Message)]
-pub struct ListKeyVersionsRequest {
+pub(crate) struct ListKeyVersionsRequest {
     #[prost(string, tag = "1")]
     pub store_id: String,
     #[prost(string, optional, tag = "2")]
@@ -89,7 +88,7 @@ pub struct ListKeyVersionsRequest {
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
-pub struct ListKeyVersionsResponse {
+pub(crate) struct ListKeyVersionsResponse {
     #[prost(message, repeated, tag = "1")]
     pub key_versions: Vec<KeyValue>,
     #[prost(string, optional, tag = "2")]
@@ -99,7 +98,7 @@ pub struct ListKeyVersionsResponse {
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
-pub struct ErrorResponse {
+pub(crate) struct ErrorResponse {
     #[prost(enumeration = "ErrorCode", tag = "1")]
     pub error_code: i32,
     #[prost(string, tag = "2")]
@@ -108,7 +107,7 @@ pub struct ErrorResponse {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
 #[repr(i32)]
-pub enum ErrorCode {
+pub(crate) enum ErrorCode {
     Unknown = 0,
     ConflictException = 1,
     InvalidRequestException = 2,
@@ -120,8 +119,8 @@ pub enum ErrorCode {
 // --- VSS Error handling ---
 
 #[derive(Debug)]
-pub enum VssError {
-    NoSuchKey(String),
+pub(crate) enum VssError {
+    NoSuchKey,
     InvalidRequest(String),
     Conflict(String),
     Auth(String),
@@ -133,7 +132,7 @@ impl VssError {
     pub(crate) fn from_http(status: u16, body: &[u8]) -> Self {
         match ErrorResponse::decode(body) {
             Ok(err_resp) => match ErrorCode::from_i32(err_resp.error_code) {
-                Some(ErrorCode::NoSuchKeyException) => Self::NoSuchKey(err_resp.message),
+                Some(ErrorCode::NoSuchKeyException) => Self::NoSuchKey,
                 Some(ErrorCode::ConflictException) => Self::Conflict(err_resp.message),
                 Some(ErrorCode::AuthException) => Self::Auth(err_resp.message),
                 Some(ErrorCode::InvalidRequestException) => Self::InvalidRequest(err_resp.message),
@@ -151,16 +150,16 @@ impl VssError {
 impl From<VssError> for Error {
     fn from(e: VssError) -> Self {
         match e {
-            VssError::NoSuchKey(_) => Error::VssBackupNotFound,
-            VssError::Conflict(msg) => Error::VssVersionConflict { details: msg },
+            VssError::NoSuchKey => Error::BackupNotFound,
+            VssError::Conflict(msg) => Error::BackupStoreVersionConflict { details: msg },
             VssError::Auth(msg) => Error::VssAuth { details: msg },
-            VssError::InvalidRequest(msg) => Error::VssError {
+            VssError::InvalidRequest(msg) => Error::BackupStoreError {
                 details: format!("Invalid request: {msg}"),
             },
-            VssError::InternalServer(msg) => Error::VssError {
+            VssError::InternalServer(msg) => Error::BackupStoreError {
                 details: format!("Server error: {msg}"),
             },
-            VssError::Internal(msg) => Error::VssError { details: msg },
+            VssError::Internal(msg) => Error::BackupStoreError { details: msg },
         }
     }
 }
@@ -201,14 +200,14 @@ const APPLICATION_OCTET_STREAM: &str = "application/octet-stream";
 /// Maximum size, in bytes, of a VSS response body.
 const MAX_VSS_BODY: u64 = MAX_BACKUP_LEN as u64 + 4096;
 
-pub struct WasmVssClient {
+pub(crate) struct WasmVssClient {
     base_url: String,
     signing_key: SecretKey,
     secp_ctx: Secp256k1<SignOnly>,
 }
 
 impl WasmVssClient {
-    pub fn new(base_url: String, signing_key: SecretKey) -> Self {
+    pub(crate) fn new(base_url: String, signing_key: SecretKey) -> Self {
         Self {
             base_url,
             signing_key,
@@ -255,14 +254,14 @@ impl WasmVssClient {
         }
     }
 
-    pub async fn get_object(
+    pub(crate) async fn get_object(
         &self,
         request: &GetObjectRequest,
     ) -> Result<GetObjectResponse, VssError> {
         self.post_request(request, "getObject").await
     }
 
-    pub async fn put_object(
+    pub(crate) async fn put_object(
         &self,
         request: &PutObjectRequest,
     ) -> Result<PutObjectResponse, VssError> {
@@ -272,7 +271,7 @@ impl WasmVssClient {
     /// Delete a single key at its current `version`. VSS honors deletes only
     /// against the object's current version, so callers must read it first
     /// (a blind delete is rejected with a version conflict).
-    pub async fn remove_object(
+    pub(crate) async fn remove_object(
         &self,
         store_id: &str,
         key: &str,
@@ -291,14 +290,14 @@ impl WasmVssClient {
         self.put_object(&request).await
     }
 
-    pub async fn delete_object(
+    pub(crate) async fn delete_object(
         &self,
         request: &DeleteObjectRequest,
     ) -> Result<DeleteObjectResponse, VssError> {
         self.post_request(request, "deleteObject").await
     }
 
-    pub async fn list_key_versions(
+    pub(crate) async fn list_key_versions(
         &self,
         request: &ListKeyVersionsRequest,
     ) -> Result<ListKeyVersionsResponse, VssError> {
@@ -313,19 +312,13 @@ const BACKUP_BUFFER_LEN_ENCRYPT: usize = 239;
 pub(crate) const BACKUP_BUFFER_LEN_DECRYPT: usize = BACKUP_BUFFER_LEN_ENCRYPT + 16;
 const BACKUP_KEY_LENGTH: usize = 32;
 /// 19-byte nonce prefix for chunked XChaCha20Poly1305.
-///
-/// Public because external consumers of [`encrypt_data`]/[`decrypt_data`] (e.g. the
-/// rgb-lightning-node wasm-sdk VSS KV store) build [`VssEncryptionMetadata`] by hand
-/// and must agree on this length to parse their wire envelopes.
-pub const BACKUP_NONCE_LENGTH: usize = 19;
-/// HKDF salt length used by [`encrypt_data`]/[`decrypt_data`]. Public for the same
-/// reason as [`BACKUP_NONCE_LENGTH`].
-pub const BACKUP_SALT_LENGTH: usize = 32;
+pub(crate) const BACKUP_NONCE_LENGTH: usize = 19;
+pub(crate) const BACKUP_SALT_LENGTH: usize = 32;
 
 const HKDF_INFO: &[u8] = b"rgb-lib-vss-backup-encryption-v1";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct VssEncryptionMetadata {
+pub(crate) struct VssEncryptionMetadata {
     pub salt: String,
     pub nonce: String,
     pub version: u8,
@@ -343,31 +336,25 @@ impl VssEncryptionMetadata {
 fn derive_encryption_key(
     signing_key: &SecretKey,
     metadata: &VssEncryptionMetadata,
-    info: Option<&[u8]>,
 ) -> Result<Key, Error> {
     let salt_bytes = hex::decode(&metadata.salt).map_err(|e| Error::Internal {
         details: format!("Invalid salt hex: {e}"),
     })?;
     let hk = Hkdf::<HkdfSha256>::new(Some(&salt_bytes), &signing_key.secret_bytes());
     let mut key_bytes = [0u8; BACKUP_KEY_LENGTH];
-    hk.expand(info.unwrap_or(HKDF_INFO), &mut key_bytes)
+    hk.expand(HKDF_INFO, &mut key_bytes)
         .map_err(|e| Error::Internal {
             details: format!("HKDF expansion failed: {e}"),
         })?;
     Ok(key_bytes.into())
 }
 
-/// Encrypt `data` for VSS storage. `info` domain-separates the derived key via
-/// HKDF; pass `None` to use the default wallet-backup tag (`HKDF_INFO`), or a
-/// distinct tag (e.g. for an LDK KV stream) so its keys never collide with the
-/// wallet-backup stream even under the same signing key.
-pub fn encrypt_data(
+pub(crate) fn encrypt_data(
     data: &[u8],
     signing_key: &SecretKey,
     metadata: &VssEncryptionMetadata,
-    info: Option<&[u8]>,
 ) -> Result<Vec<u8>, Error> {
-    let key = derive_encryption_key(signing_key, metadata, info)?;
+    let key = derive_encryption_key(signing_key, metadata)?;
     let aead = XChaCha20Poly1305::new(&key);
     let nonce = metadata.nonce_bytes()?;
 
@@ -390,15 +377,12 @@ pub fn encrypt_data(
     Ok(encrypted)
 }
 
-/// Decrypt VSS-stored `encrypted` data. `info` must match the tag passed to
-/// [`encrypt_data`] (`None` = default `HKDF_INFO`) for the round-trip to succeed.
-pub fn decrypt_data(
+pub(crate) fn decrypt_data(
     encrypted: &[u8],
     signing_key: &SecretKey,
     metadata: &VssEncryptionMetadata,
-    info: Option<&[u8]>,
 ) -> Result<Vec<u8>, Error> {
-    let key = derive_encryption_key(signing_key, metadata, info)?;
+    let key = derive_encryption_key(signing_key, metadata)?;
     let aead = XChaCha20Poly1305::new(&key);
     let nonce = metadata.nonce_bytes()?;
 
@@ -412,12 +396,11 @@ pub fn decrypt_data(
         .enumerate()
     {
         let chunk_nonce = XNonce::from(chunk_nonce(&nonce, position as u32, is_last));
-        decrypted.extend(
-            aead.decrypt(&chunk_nonce, chunk)
-                .map_err(|_| Error::VssError {
-                    details: "Decryption failed: wrong signing key or corrupted data".to_string(),
-                })?,
-        );
+        decrypted.extend(aead.decrypt(&chunk_nonce, chunk).map_err(|_| {
+            Error::BackupStoreError {
+                details: "Decryption failed: wrong signing key or corrupted data".to_string(),
+            }
+        })?);
     }
     Ok(decrypted)
 }
@@ -440,16 +423,6 @@ impl VssBackupConfig {
     }
 }
 
-/// Info returned by vss_backup_info().
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VssBackupInfo {
-    pub backup_exists: bool,
-    pub server_version: Option<i64>,
-    pub backup_required: bool,
-    /// Error of the most recent failed backup upload, cleared on success
-    pub last_backup_error: Option<String>,
-}
-
 /// The VSS adapter of [`KvStore`]. It stores `namespace/key` in one VSS store.
 pub struct VssStore {
     client: WasmVssClient,
@@ -467,14 +440,15 @@ impl VssStore {
     }
 
     /// Set the page size of `list` calls.
-    pub fn with_list_page_size(mut self, size: i32) -> Self {
+    #[cfg(all(test, target_arch = "wasm32"))]
+    pub(crate) fn with_list_page_size(mut self, size: i32) -> Self {
         self.page_size = Some(size);
         self
     }
 }
 
 fn vss_store_err(details: &str) -> Error {
-    Error::VssError {
+    Error::BackupStoreError {
         details: details.to_string(),
     }
 }
@@ -500,7 +474,7 @@ impl KvStore for VssStore {
             };
             let kv = match self.client.get_object(&request).await {
                 Ok(GetObjectResponse { value: Some(kv) }) => kv,
-                Ok(GetObjectResponse { value: None }) | Err(VssError::NoSuchKey(_)) => {
+                Ok(GetObjectResponse { value: None }) | Err(VssError::NoSuchKey) => {
                     return Ok(None);
                 }
                 Err(e) => return Err(e.into()),
@@ -639,36 +613,27 @@ mod tests {
     }
 
     #[test]
-    fn encrypt_decrypt_roundtrip() {
-        let data = b"Hello, VSS backup!".to_vec();
+    fn encrypt_decrypt_lengths() {
         let key = test_signing_key();
         let metadata = VssEncryptionMetadata::new().unwrap();
-        let encrypted = encrypt_data(&data, &key, &metadata, None).unwrap();
-        assert_ne!(encrypted, data);
-        let decrypted = decrypt_data(&encrypted, &key, &metadata, None).unwrap();
-        assert_eq!(decrypted, data);
-    }
-
-    #[test]
-    fn encrypt_decrypt_large_data() {
-        let data: Vec<u8> = (0..1000).map(|i| (i % 256) as u8).collect();
-        let key = test_signing_key();
-        let metadata = VssEncryptionMetadata::new().unwrap();
-        let encrypted = encrypt_data(&data, &key, &metadata, None).unwrap();
-        let decrypted = decrypt_data(&encrypted, &key, &metadata, None).unwrap();
-        assert_eq!(decrypted, data);
-    }
-
-    #[test]
-    fn encrypt_decrypt_exact_buffer_boundary() {
-        let data: Vec<u8> = (0..BACKUP_BUFFER_LEN_ENCRYPT)
-            .map(|i| (i % 256) as u8)
-            .collect();
-        let key = test_signing_key();
-        let metadata = VssEncryptionMetadata::new().unwrap();
-        let encrypted = encrypt_data(&data, &key, &metadata, None).unwrap();
-        let decrypted = decrypt_data(&encrypted, &key, &metadata, None).unwrap();
-        assert_eq!(decrypted, data);
+        for (name, data) in [
+            ("short", b"Hello, VSS backup!".to_vec()),
+            ("large", (0..1000).map(|i| (i % 256) as u8).collect()),
+            (
+                "buffer boundary",
+                (0..BACKUP_BUFFER_LEN_ENCRYPT)
+                    .map(|i| (i % 256) as u8)
+                    .collect(),
+            ),
+            ("empty", vec![]),
+        ] {
+            let encrypted = encrypt_data(&data, &key, &metadata).unwrap();
+            if !data.is_empty() {
+                assert_ne!(encrypted, data, "{name}");
+            }
+            let decrypted = decrypt_data(&encrypted, &key, &metadata).unwrap();
+            assert_eq!(decrypted, data, "{name}");
+        }
     }
 
     #[test]
@@ -678,24 +643,14 @@ mod tests {
             .collect();
         let key = test_signing_key();
         let metadata = VssEncryptionMetadata::new().unwrap();
-        let mut encrypted = encrypt_data(&data, &key, &metadata, None).unwrap();
-        let decrypted = decrypt_data(&encrypted, &key, &metadata, None).unwrap();
+        let mut encrypted = encrypt_data(&data, &key, &metadata).unwrap();
+        let decrypted = decrypt_data(&encrypted, &key, &metadata).unwrap();
         assert_eq!(decrypted, data);
 
         // Each chunk has its own nonce, so swapped chunks fail.
         let (first, rest) = encrypted.split_at_mut(BACKUP_BUFFER_LEN_DECRYPT);
         first.swap_with_slice(&mut rest[..BACKUP_BUFFER_LEN_DECRYPT]);
-        assert!(decrypt_data(&encrypted, &key, &metadata, None).is_err());
-    }
-
-    #[test]
-    fn encrypt_decrypt_empty() {
-        let data: Vec<u8> = vec![];
-        let key = test_signing_key();
-        let metadata = VssEncryptionMetadata::new().unwrap();
-        let encrypted = encrypt_data(&data, &key, &metadata, None).unwrap();
-        let decrypted = decrypt_data(&encrypted, &key, &metadata, None).unwrap();
-        assert_eq!(decrypted, data);
+        assert!(decrypt_data(&encrypted, &key, &metadata).is_err());
     }
 
     #[test]
@@ -704,8 +659,8 @@ mod tests {
         let key1 = test_signing_key();
         let key2 = test_signing_key();
         let metadata = VssEncryptionMetadata::new().unwrap();
-        let encrypted = encrypt_data(&data, &key1, &metadata, None).unwrap();
-        let result = decrypt_data(&encrypted, &key2, &metadata, None);
+        let encrypted = encrypt_data(&data, &key1, &metadata).unwrap();
+        let result = decrypt_data(&encrypted, &key2, &metadata);
         assert!(result.is_err());
     }
 
@@ -714,12 +669,12 @@ mod tests {
         let data = b"Test data".to_vec();
         let key = test_signing_key();
         let metadata = VssEncryptionMetadata::new().unwrap();
-        let mut encrypted = encrypt_data(&data, &key, &metadata, None).unwrap();
+        let mut encrypted = encrypt_data(&data, &key, &metadata).unwrap();
         if !encrypted.is_empty() {
             let mid = encrypted.len() / 2;
             encrypted[mid] ^= 0xFF;
         }
-        assert!(decrypt_data(&encrypted, &key, &metadata, None).is_err());
+        assert!(decrypt_data(&encrypted, &key, &metadata).is_err());
     }
 
     #[test]
@@ -731,11 +686,11 @@ mod tests {
                 ..VssEncryptionMetadata::new().unwrap()
             };
             assert!(matches!(
-                decrypt_data(&[], &key, &metadata, None),
+                decrypt_data(&[], &key, &metadata),
                 Err(Error::InvalidBackup)
             ));
             assert!(matches!(
-                encrypt_data(&[], &key, &metadata, None),
+                encrypt_data(&[], &key, &metadata),
                 Err(Error::InvalidBackup)
             ));
         }
@@ -746,8 +701,8 @@ mod tests {
         let key = test_signing_key();
         let m1 = VssEncryptionMetadata::new().unwrap();
         let m2 = VssEncryptionMetadata::new().unwrap();
-        let k1 = derive_encryption_key(&key, &m1, None).unwrap();
-        let k2 = derive_encryption_key(&key, &m2, None).unwrap();
+        let k1 = derive_encryption_key(&key, &m1).unwrap();
+        let k2 = derive_encryption_key(&key, &m2).unwrap();
         assert_ne!(k1, k2);
     }
 

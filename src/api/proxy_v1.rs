@@ -22,9 +22,6 @@ pub(crate) const INVOICE_UNKNOWN_CODES: &[i64] = &[-101];
 // the transfer is deleted or its consignment is not available
 pub(crate) const CONSIGNMENT_GONE_CODES: &[i64] = &[-113, -400, -402, -403];
 
-/// Number of transfers an invoice is reserved for: invoices are single-use.
-pub(crate) const INVOICE_QUOTA: u32 = 1;
-
 pub struct ProxyClient {
     client: RestClient,
     base_url: String,
@@ -60,7 +57,7 @@ impl JsonRpcError {
     }
 
     /// The error message, followed by the offending fields (`data.fields`) when reported.
-    fn details(&self) -> String {
+    pub(crate) fn details(&self) -> String {
         let fields: Vec<&str> = self
             .data
             .as_ref()
@@ -170,7 +167,9 @@ pub struct PostAckResponse {
 pub(crate) struct GetAckResponse {
     // transfers that have not been responded to yet (pending) are absent from both maps
     pub(crate) acks: HashMap<String, bool>,
-    pub(crate) signatures: HashMap<String, String>,
+    // A missing or null map or entry still deserializes.
+    #[serde(default)]
+    pub(crate) signatures: Option<HashMap<String, Option<String>>>,
 }
 
 /// Per-transfer data registered with `ack.prepare`, whose signed TX travels in the uploaded file.
@@ -217,8 +216,9 @@ pub(crate) fn prepare_invoice_auth_message(
     invoice_id: &str,
     expires_at: &str,
     recipient_pk: &str,
+    quota: u32,
 ) -> String {
-    format!("{invoice_id}{expires_at}{recipient_pk}{INVOICE_QUOTA}")
+    format!("{invoice_id}{expires_at}{recipient_pk}{quota}")
 }
 
 /// Message authenticating an `ack.prepare` call on a proxy with proxy-level authentication
@@ -276,11 +276,17 @@ pub(crate) fn transfer_retrieved_message(transfer_id: &str) -> String {
     format!("{transfer_id}retrieved")
 }
 
+/// Message the recipient signs to delete a transfer: `transfer_id ‖ "delete"`.
+pub(crate) fn delete_transfer_message(transfer_id: &str) -> String {
+    format!("{transfer_id}delete")
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 struct PrepareInvoiceParams {
     invoice_id: String,
     expires_at: String,
     recipient_pk: String,
+    quota: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     signature: Option<String>,
 }
@@ -310,7 +316,7 @@ struct ListTransfersParams {
 }
 
 #[derive(Debug, Serialize)]
-struct TransferRetrievedParams {
+struct TransferIDSignatureParams {
     transfer_id: String,
     signature: String,
 }
@@ -446,6 +452,12 @@ async fn answer<R: serde::de::DeserializeOwned>(
     request: RequestBuilder,
 ) -> Result<JsonRpcResponse<R>, CallFailure> {
     let resp = request.send().await.map_err(CallFailure::from_request)?;
+    read_answer(resp).await
+}
+
+async fn read_answer<R: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+) -> Result<JsonRpcResponse<R>, CallFailure> {
     let status = resp.status();
     let bytes = resp.bytes().await.map_err(CallFailure::from_request)?;
     serde_json::from_slice(&bytes).map_err(|e| {
@@ -469,7 +481,7 @@ pub(crate) fn lookup_answer<R>(
         (Some(err), _) => match i32::try_from(err.code) {
             Ok(code) => Err(Error::ProxyJsonRpcError {
                 endpoint,
-                code,
+                json_rpc_code: code,
                 details: err.details(),
             }),
             Err(_) => Err(Error::ProxyInvalidResponse {
@@ -487,8 +499,9 @@ pub(crate) fn lookup_answer<R>(
 
 impl ProxyClient {
     pub(crate) fn new(base_url: &str) -> Result<Self, Error> {
+        let client = RestClient::builder().build()?;
         Ok(Self {
-            client: RestClient::new(),
+            client,
             base_url: base_url.to_string(),
         })
     }
@@ -547,6 +560,22 @@ impl ProxyClient {
         params_json: String,
         file: multipart::Part,
     ) -> Result<JsonRpcResponse<R>, Error> {
+        self.call_multipart_tracked(method, params_json, file, &mut false)
+            .await
+    }
+
+    /// Like [`call_multipart`](Self::call_multipart). Sets `maybe_received` unless the connection
+    /// fails. The proxy answer does not matter: a malicious proxy can make it up.
+    ///
+    /// It can also be set when the proxy was not reached, which is safe: a browser fetch error does
+    /// not tell a refused connection apart.
+    async fn call_multipart_tracked<R: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params_json: String,
+        file: multipart::Part,
+        maybe_received: &mut bool,
+    ) -> Result<JsonRpcResponse<R>, Error> {
         let form = multipart::Form::new()
             .text("method", method.to_string())
             .text("jsonrpc", "2.0")
@@ -558,7 +587,23 @@ impl ProxyClient {
             .post(&self.base_url)
             .timeout(Duration::from_secs(READ_WRITE_TIMEOUT))
             .multipart(form);
-        crate::abort::write(async { answer(req).await.map_err(CallFailure::into_error) }).await
+        crate::abort::write(async {
+            #[cfg(not(target_arch = "wasm32"))]
+            let received_before = *maybe_received;
+            // set before the send: a cut write can drop the call after the proxy gets the request
+            *maybe_received = true;
+            let resp = req.send().await.map_err(|e| {
+                // only a failed connection proves the proxy got nothing; a browser fetch error
+                // does not show it
+                #[cfg(not(target_arch = "wasm32"))]
+                if e.is_connect() {
+                    *maybe_received = received_before;
+                }
+                CallFailure::from_request(e).into_error()
+            })?;
+            read_answer(resp).await.map_err(CallFailure::into_error)
+        })
+        .await
     }
 
     pub(crate) async fn get_info(&self) -> Result<JsonRpcResponse<ServerInfoResponse>, Error> {
@@ -583,6 +628,7 @@ impl ProxyClient {
         invoice_id: &str,
         expiration: &str,
         recipient_pk: &str,
+        quota: u32,
         signature: Option<String>,
     ) -> Result<JsonRpcResponse<bool>, Error> {
         self.write_call(
@@ -591,6 +637,7 @@ impl ProxyClient {
                 invoice_id: invoice_id.to_string(),
                 expires_at: expiration.to_string(),
                 recipient_pk: recipient_pk.to_string(),
+                quota: quota.to_string(),
                 signature,
             }),
         )
@@ -610,12 +657,14 @@ impl ProxyClient {
         .await
     }
 
+    /// Post a consignment. Sets `maybe_received` if the proxy may have it, even if the call fails.
     pub(crate) async fn post_consignment(
         &self,
         data: &PostConsignmentData,
         consignment: &[u8],
         pow_timestamp: &str,
         pow_nonce: &str,
+        maybe_received: &mut bool,
     ) -> Result<JsonRpcResponse<bool>, Error> {
         let file_size = consignment.len();
         let params = serde_json::to_string(&PostConsignmentParams {
@@ -625,10 +674,11 @@ impl ProxyClient {
             pow_nonce: pow_nonce.to_string(),
         })
         .expect("serializable");
-        self.call_multipart(
+        self.call_multipart_tracked(
             "consignment.post",
             params,
             multipart::Part::bytes(consignment.to_vec()).file_name("consignment"),
+            maybe_received,
         )
         .await
     }
@@ -695,7 +745,22 @@ impl ProxyClient {
     ) -> Result<JsonRpcResponse<bool>, Error> {
         self.write_call(
             "transfer.retrieved",
-            Some(TransferRetrievedParams {
+            Some(TransferIDSignatureParams {
+                transfer_id: transfer_id.to_string(),
+                signature: signature.to_string(),
+            }),
+        )
+        .await
+    }
+
+    pub(crate) async fn delete_transfer(
+        &self,
+        transfer_id: &str,
+        signature: &str,
+    ) -> Result<JsonRpcResponse<bool>, Error> {
+        self.write_call(
+            "transfer.delete",
+            Some(TransferIDSignatureParams {
                 transfer_id: transfer_id.to_string(),
                 signature: signature.to_string(),
             }),
@@ -797,6 +862,34 @@ impl ProxyClient {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn get_ack_response_missing_signatures() {
+        let parse = |signatures: &str| -> GetAckResponse {
+            serde_json::from_str(&format!(r#"{{"acks":{{"tid":true}}{signatures}}}"#)).unwrap()
+        };
+
+        // signature provided
+        let res = parse(r#","signatures":{"tid":"00"}"#);
+        assert_eq!(res.acks.get("tid"), Some(&true));
+        assert_eq!(res.signatures.unwrap().get("tid"), Some(&Some(s!("00"))));
+
+        // entry missing from the map
+        let res = parse(r#","signatures":{}"#);
+        assert!(res.signatures.unwrap().is_empty());
+
+        // null entry
+        let res = parse(r#","signatures":{"tid":null}"#);
+        assert_eq!(res.signatures.unwrap().get("tid"), Some(&None));
+
+        // null map
+        let res = parse(r#","signatures":null"#);
+        assert!(res.signatures.is_none());
+
+        // key absent
+        let res = parse("");
+        assert!(res.signatures.is_none());
+    }
 
     fn assert_proxy_errors<T, F, Fut>(f: F)
     where
@@ -938,7 +1031,10 @@ mod tests {
         assert!(matches!(read(res(Some(-400), None)), Ok(None)));
         assert!(matches!(
             read(res(Some(-32603), None)),
-            Err(Error::ProxyJsonRpcError { code: -32603, .. })
+            Err(Error::ProxyJsonRpcError {
+                json_rpc_code: -32603,
+                ..
+            })
         ));
         assert!(matches!(
             read(res(Some(i64::from(i32::MAX) + 1), None)),
@@ -1032,7 +1128,9 @@ mod tests {
 
     #[test]
     fn prepare_invoice_error() {
-        assert_proxy_errors(|c| async move { c.prepare_invoice("123", "999", "pk", None).await });
+        assert_proxy_errors(
+            |c| async move { c.prepare_invoice("123", "999", "pk", 1, None).await },
+        );
     }
 
     #[test]
@@ -1043,6 +1141,11 @@ mod tests {
     #[test]
     fn transfer_retrieved_error() {
         assert_proxy_errors(|c| async move { c.transfer_retrieved("123", "00").await });
+    }
+
+    #[test]
+    fn delete_transfer_error() {
+        assert_proxy_errors(|c| async move { c.delete_transfer("123", "00").await });
     }
 
     #[test]
@@ -1116,8 +1219,28 @@ mod tests {
             batch: false,
             signature: s!("00"),
         };
-        let data = &data;
-        assert_proxy_errors(|c| async move { c.post_consignment(data, b"", "999", "0").await });
+        let seen = std::cell::RefCell::new(vec![]);
+        let (data, seen_ref) = (&data, &seen);
+        assert_proxy_errors(|c| async move {
+            let mut maybe_received = false;
+            let res = c
+                .post_consignment(data, b"", "999", "0", &mut maybe_received)
+                .await;
+            seen_ref.borrow_mut().push(maybe_received);
+            res
+        });
+        // only a failed connection proves the proxy got nothing
+        assert_eq!(*seen.borrow(), vec![false, true, true]);
+
+        // a failed connection keeps an earlier possible receipt
+        let client = ProxyClient::new("http://127.0.0.1:1").unwrap();
+        let mut maybe_received = true;
+        assert!(matches!(
+            block_on(client.post_consignment(data, b"", "999", "0", &mut maybe_received))
+                .unwrap_err(),
+            Error::Proxy { .. }
+        ));
+        assert!(maybe_received);
     }
 
     #[test]
@@ -1135,9 +1258,14 @@ mod tests {
     #[test]
     fn signed_messages() {
         assert_eq!(
-            prepare_invoice_auth_message("iid", "999", "rpk"),
+            prepare_invoice_auth_message("iid", "999", "rpk", 1),
             "iid999rpk1"
         );
+        assert_eq!(
+            prepare_invoice_auth_message("iid", "999", "rpk", 3),
+            "iid999rpk3"
+        );
+        assert_eq!(delete_transfer_message("tid"), "tiddelete");
         let transfer = |pk: &str, hash: &str| AckTransferData {
             recipient_pk: pk.to_string(),
             consignment_hash: hash.to_string(),
@@ -1191,8 +1319,11 @@ mod tests {
             signature: s!("00"),
         };
         let client = ProxyClient::new(&server.url()).unwrap();
-        let res = block_on(client.post_consignment(&data, b"abc", "999", "7")).unwrap();
+        let mut maybe_received = false;
+        let res = block_on(client.post_consignment(&data, b"abc", "999", "7", &mut maybe_received))
+            .unwrap();
         assert_eq!(res.result, Some(true));
+        assert!(maybe_received);
         mock.assert();
     }
 }

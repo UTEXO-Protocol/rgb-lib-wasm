@@ -5,6 +5,10 @@ use super::*;
 pub enum AssetSchema {
     /// NIA schema
     Nia = 1,
+    /// UDA schema
+    Uda = 2,
+    /// CFA schema
+    Cfa = 3,
     /// IFA schema
     Ifa = 4,
     /// BFA schema
@@ -23,6 +27,8 @@ impl TryFrom<String> for AssetSchema {
     fn try_from(schema_id: String) -> Result<Self, Self::Error> {
         Ok(match &schema_id[..] {
             SCHEMA_ID_NIA => AssetSchema::Nia,
+            SCHEMA_ID_UDA => AssetSchema::Uda,
+            SCHEMA_ID_CFA => AssetSchema::Cfa,
             SCHEMA_ID_IFA => AssetSchema::Ifa,
             SCHEMA_ID_BFA => AssetSchema::Bfa,
             _ => return Err(Error::UnknownRgbSchema { schema_id }),
@@ -39,25 +45,19 @@ impl TryFrom<SchemaId> for AssetSchema {
 }
 
 impl AssetSchema {
-    pub(crate) const VALUES: [Self; NUM_KNOWN_SCHEMAS] = [Self::Nia, Self::Ifa, Self::Bfa];
-
-    fn from_schema_id_str(schema_id: String) -> Result<Self, Error> {
-        Ok(match &schema_id[..] {
-            SCHEMA_ID_NIA => AssetSchema::Nia,
-            SCHEMA_ID_IFA => AssetSchema::Ifa,
-            SCHEMA_ID_BFA => AssetSchema::Bfa,
-            _ => return Err(Error::UnknownRgbSchema { schema_id }),
-        })
-    }
+    pub(crate) const VALUES: [Self; NUM_KNOWN_SCHEMAS] =
+        [Self::Nia, Self::Uda, Self::Cfa, Self::Ifa, Self::Bfa];
 
     /// Get [`AssetSchema`] from [`SchemaId`].
     pub fn from_schema_id(schema_id: SchemaId) -> Result<Self, Error> {
-        Self::from_schema_id_str(schema_id.to_string())
+        schema_id.try_into()
     }
 
     pub(crate) fn schema(&self) -> Schema {
         match self {
             Self::Nia => NonInflatableAsset::schema(),
+            Self::Uda => UniqueDigitalAsset::schema(),
+            Self::Cfa => CollectibleFungibleAsset::schema(),
             Self::Ifa => InflatableFungibleAsset::schema(),
             Self::Bfa => BridgedFungibleAsset::schema(),
         }
@@ -66,11 +66,26 @@ impl AssetSchema {
     /// Whether the schema has state the given concrete `assignment` can refer to.
     pub(crate) fn supports_assignment(&self, assignment: &Assignment) -> bool {
         match assignment {
-            Assignment::Fungible(_) => true,
-            Assignment::NonFungible => false,
-            Assignment::InflationRight(_) => matches!(self, Self::Ifa),
-            Assignment::LinkRight => matches!(self, Self::Ifa | Self::Bfa),
-            Assignment::MintRight => matches!(self, Self::Bfa),
+            Assignment::Fungible(_) => match self {
+                Self::Nia | Self::Cfa | Self::Ifa | Self::Bfa => true,
+                Self::Uda => false,
+            },
+            Assignment::NonFungible => match self {
+                Self::Uda => true,
+                Self::Nia | Self::Cfa | Self::Ifa | Self::Bfa => false,
+            },
+            Assignment::InflationRight(_) => match self {
+                Self::Ifa => true,
+                Self::Nia | Self::Uda | Self::Cfa | Self::Bfa => false,
+            },
+            Assignment::LinkRight => match self {
+                Self::Ifa | Self::Bfa => true,
+                Self::Nia | Self::Uda | Self::Cfa => false,
+            },
+            Assignment::MintRight => match self {
+                Self::Bfa => true,
+                Self::Nia | Self::Uda | Self::Cfa | Self::Ifa => false,
+            },
             Assignment::Any => false,
         }
     }
@@ -91,27 +106,39 @@ impl AssetSchema {
     pub(crate) fn supports_link(&self) -> bool {
         match self {
             Self::Ifa | Self::Bfa => true,
-            Self::Nia => false,
+            Self::Nia | Self::Uda | Self::Cfa => false,
         }
     }
 
     pub(crate) fn supports_mint(&self) -> bool {
         match self {
             Self::Bfa => true,
-            Self::Nia | Self::Ifa => false,
+            Self::Nia | Self::Uda | Self::Cfa | Self::Ifa => false,
         }
     }
 
     pub(crate) fn allowed_on_mainnet(&self) -> bool {
         match self {
-            Self::Nia => true,
+            Self::Nia | Self::Uda | Self::Cfa => true,
             Self::Ifa | Self::Bfa => false,
+        }
+    }
+
+    /// What a request for [`Assignment::Any`] of the schema refers to: the only kind of state it
+    /// can be requested for, or [`Assignment::Any`] itself if there is more than one.
+    pub(crate) fn any_assignment(&self) -> Assignment {
+        match self {
+            Self::Nia | Self::Cfa => Assignment::Fungible(0),
+            Self::Uda => Assignment::NonFungible,
+            Self::Ifa | Self::Bfa => Assignment::Any,
         }
     }
 
     pub(crate) fn schema_rules(&self) -> SchemaRules {
         match self {
             Self::Nia => NonInflatableAsset::schema_rules(),
+            Self::Uda => UniqueDigitalAsset::schema_rules(),
+            Self::Cfa => CollectibleFungibleAsset::schema_rules(),
             Self::Ifa => InflatableFungibleAsset::schema_rules(),
             Self::Bfa => BridgedFungibleAsset::schema_rules(),
         }
@@ -120,6 +147,8 @@ impl AssetSchema {
     pub(crate) fn schema_definition(&self) -> SchemaDefinition {
         match self {
             Self::Nia => NonInflatableAsset::schema_definition(),
+            Self::Uda => UniqueDigitalAsset::schema_definition(),
+            Self::Cfa => CollectibleFungibleAsset::schema_definition(),
             Self::Ifa => InflatableFungibleAsset::schema_definition(),
             Self::Bfa => BridgedFungibleAsset::schema_definition(),
         }
@@ -134,8 +163,10 @@ impl AssetSchema {
 impl From<AssetSchema> for SchemaId {
     fn from(asset_schema: AssetSchema) -> Self {
         match asset_schema {
+            AssetSchema::Cfa => SchemaId::from_str(SCHEMA_ID_CFA).unwrap(),
             AssetSchema::Ifa => SchemaId::from_str(SCHEMA_ID_IFA).unwrap(),
             AssetSchema::Nia => SchemaId::from_str(SCHEMA_ID_NIA).unwrap(),
+            AssetSchema::Uda => SchemaId::from_str(SCHEMA_ID_UDA).unwrap(),
             AssetSchema::Bfa => SchemaId::from_str(SCHEMA_ID_BFA).unwrap(),
         }
     }
@@ -152,6 +183,23 @@ pub enum ColoringType {
 impl ColoringType {
     /// The types of the colorings that assign allocations to a TXO.
     pub(crate) const INCOMING: [Self; 3] = [Self::Receive, Self::Change, Self::Issue];
+}
+
+/// How the received RGB amount is checked.
+///
+/// A mint must pay exactly the requested amount, whatever the policy. A donation is not checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub enum ReceiveAmountPolicy {
+    /// The wallet accepts any received amount, whatever the invoice requests.
+    Whatever = 1,
+    /// The wallet refuses the transfer if the received amount differs from the requested one.
+    /// This policy needs a non-zero amount, otherwise [`Error::NoReceiveAmount`](crate::Error::NoReceiveAmount)
+    /// is returned.
+    Exact = 2,
+    /// The wallet refuses the transfer if the received amount is lower than the requested one.
+    /// This policy needs a non-zero amount, otherwise [`Error::NoReceiveAmount`](crate::Error::NoReceiveAmount)
+    /// is returned.
+    AtLeast = 3,
 }
 
 /// The type of an RGB recipient
@@ -314,7 +362,6 @@ pub enum Assignment {
 }
 
 impl Assignment {
-    #[cfg(feature = "esplora")]
     pub(crate) fn from_opout_and_state(opout: Opout, state: &AllocatedState) -> Self {
         match state {
             AllocatedState::Amount(amt) if opout.ty == OS_ASSET => Self::Fungible(amt.as_u64()),
@@ -338,6 +385,29 @@ impl Assignment {
             Self::MintRight => assignments.mint += 1,
             _ => unreachable!("when using this method we should know the assignment type"),
         }
+    }
+
+    pub(crate) fn amount(&self) -> Option<u64> {
+        match self {
+            Self::Fungible(amt) | Self::InflationRight(amt) => Some(*amt),
+            _ => None,
+        }
+    }
+
+    /// The name of the contract state the assignment refers to, if it is a concrete one.
+    pub(crate) fn state_name(&self) -> Option<&'static str> {
+        match self {
+            Self::Fungible(_) | Self::NonFungible => Some(RGB_STATE_ASSET_OWNER),
+            Self::InflationRight(_) => Some(RGB_STATE_INFLATION_ALLOWANCE),
+            Self::LinkRight => Some(RGB_STATE_LINK_RIGHT),
+            Self::MintRight => Some(RGB_STATE_MINT_RIGHT),
+            Self::Any => None,
+        }
+    }
+
+    // the amount requested by an invoice, if any (a zero amount means any amount)
+    pub(crate) fn requested_amount(&self) -> Option<u64> {
+        self.amount().filter(|a| *a > 0)
     }
 
     pub(crate) fn main_amount(&self) -> u64 {
@@ -480,13 +550,126 @@ mod tests {
     // fail with UnknownRgbSchema before the ack/refuse step (issue #126).
     #[test]
     fn schema_id_constants_match_rgb_schemas_crate() {
+        let mut seen = HashSet::new();
         for asset_schema in AssetSchema::VALUES {
+            let id = SchemaId::from(asset_schema);
             assert_eq!(
-                SchemaId::from(asset_schema),
+                id,
                 asset_schema.schema_definition().schema.schema_id(),
                 "SCHEMA_ID constant for {asset_schema} is stale"
             );
+            assert_eq!(asset_schema.schema().schema_id(), id);
+            assert_eq!(AssetSchema::try_from(id).unwrap(), asset_schema);
+            assert!(seen.insert(id));
         }
+        assert_eq!(seen.len(), 5);
+    }
+
+    #[test]
+    fn schema_predicates() {
+        use AssetSchema::*;
+        let assignments = [
+            Assignment::Fungible(1),
+            Assignment::NonFungible,
+            Assignment::InflationRight(1),
+            Assignment::LinkRight,
+            Assignment::MintRight,
+            Assignment::Any,
+        ];
+        // supported assignments in the order above, then link, mint, reject list, mainnet
+        let cases = [
+            (
+                Nia,
+                [true, false, false, false, false, false],
+                [false, false, false, true],
+            ),
+            (
+                Uda,
+                [false, true, false, false, false, false],
+                [false, false, false, true],
+            ),
+            (
+                Cfa,
+                [true, false, false, false, false, false],
+                [false, false, false, true],
+            ),
+            (
+                Ifa,
+                [true, false, true, true, false, false],
+                [true, false, true, false],
+            ),
+            (
+                Bfa,
+                [true, false, false, true, true, false],
+                [true, true, true, false],
+            ),
+        ];
+        for (schema, supported, rules) in cases {
+            for (assignment, expected) in assignments.iter().zip(supported) {
+                assert_eq!(
+                    schema.supports_assignment(assignment),
+                    expected,
+                    "{schema} {assignment:?}"
+                );
+            }
+            assert_eq!(
+                [
+                    schema.supports_link(),
+                    schema.supports_mint(),
+                    schema.supports_reject_list(),
+                    schema.allowed_on_mainnet(),
+                ],
+                rules,
+                "{schema}"
+            );
+        }
+        assert_eq!(Nia.any_assignment(), Assignment::Fungible(0));
+        assert_eq!(Uda.any_assignment(), Assignment::NonFungible);
+        assert_eq!(Cfa.any_assignment(), Assignment::Fungible(0));
+        assert_eq!(Ifa.any_assignment(), Assignment::Any);
+        assert_eq!(Bfa.any_assignment(), Assignment::Any);
+    }
+
+    #[test]
+    fn assignment_amounts() {
+        assert_eq!(Assignment::Fungible(100).amount(), Some(100));
+        assert_eq!(Assignment::Fungible(0).amount(), Some(0));
+        assert_eq!(Assignment::InflationRight(500).amount(), Some(500));
+        assert_eq!(Assignment::NonFungible.amount(), None);
+        assert_eq!(Assignment::LinkRight.amount(), None);
+        assert_eq!(Assignment::MintRight.amount(), None);
+        assert_eq!(
+            Assignment::Fungible(1).state_name(),
+            Some(RGB_STATE_ASSET_OWNER)
+        );
+        assert_eq!(
+            Assignment::NonFungible.state_name(),
+            Some(RGB_STATE_ASSET_OWNER)
+        );
+        assert_eq!(
+            Assignment::InflationRight(1).state_name(),
+            Some(RGB_STATE_INFLATION_ALLOWANCE)
+        );
+        assert_eq!(
+            Assignment::LinkRight.state_name(),
+            Some(RGB_STATE_LINK_RIGHT)
+        );
+        assert_eq!(
+            Assignment::MintRight.state_name(),
+            Some(RGB_STATE_MINT_RIGHT)
+        );
+        assert_eq!(Assignment::Any.state_name(), None);
+        assert_eq!(Assignment::Any.amount(), None);
+
+        assert_eq!(Assignment::Fungible(100).requested_amount(), Some(100));
+        assert_eq!(Assignment::Fungible(0).requested_amount(), None);
+        assert_eq!(
+            Assignment::InflationRight(500).requested_amount(),
+            Some(500)
+        );
+        assert_eq!(Assignment::InflationRight(0).requested_amount(), None);
+        assert_eq!(Assignment::NonFungible.requested_amount(), None);
+        assert_eq!(Assignment::Any.requested_amount(), None);
     }
 
     #[test]

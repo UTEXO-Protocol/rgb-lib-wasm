@@ -16,6 +16,24 @@ pub enum Error {
     #[error("Allocations already available")]
     AllocationsAlreadyAvailable,
 
+    /// The backup store holds no backup of the wallet
+    #[error("Backup not found in the backup store")]
+    BackupNotFound,
+
+    /// The backup store failed or returned an invalid answer
+    #[error("Backup store error: {details}")]
+    BackupStoreError {
+        /// Error details
+        details: String,
+    },
+
+    /// The stored backup changed since the wallet last read it
+    #[error("Backup store version conflict: {details}")]
+    BackupStoreVersionConflict {
+        /// Error details
+        details: String,
+    },
+
     /// The asset is already known to the wallet
     #[error("Asset with id {asset_id} is already known")]
     AssetAlreadyKnown {
@@ -23,20 +41,20 @@ pub enum Error {
         asset_id: String,
     },
 
+    /// The consignment is not for the expected asset
+    #[error("Consignment is for asset {actual} instead of the expected {expected}")]
+    AssetIdMismatch {
+        /// The expected asset ID
+        expected: String,
+        /// The asset ID of the consignment
+        actual: String,
+    },
+
     /// Requested asset was not found
     #[error("Asset with id {asset_id} not found")]
     AssetNotFound {
         /// Asset ID
         asset_id: String,
-    },
-
-    /// The backup is for another bitcoin network than the wallet
-    #[error("Backup network {backup_network} does not match the wallet network {wallet_network}")]
-    BackupNetworkMismatch {
-        /// The network of the backup
-        backup_network: BitcoinNetwork,
-        /// The network of the wallet
-        wallet_network: BitcoinNetwork,
     },
 
     /// The requested batch transfer was not found
@@ -85,6 +103,27 @@ pub enum Error {
     #[error("An asset cannot be linked to itself")]
     CannotLinkToItself,
 
+    /// An out-of-band ACK cannot be provided for this transfer
+    #[error("Cannot provide out-of-band ACK: {details}")]
+    CannotProvideOutOfBandAck {
+        /// Error details
+        details: String,
+    },
+
+    /// An out-of-band consignment cannot be provided
+    #[error("Cannot provide out-of-band consignment: {details}")]
+    CannotProvideOutOfBandConsignment {
+        /// Error details
+        details: String,
+    },
+
+    /// The address passed to a witness receive cannot be reused
+    #[error("Cannot reuse address: {details}")]
+    CannotReuseAddress {
+        /// Error details
+        details: String,
+    },
+
     /// The schema cannot be used on mainnet, unless `allow_reckless_schemas` is set (see `WalletData`)
     #[error("Cannot use {asset_schema} schema on mainnet")]
     CannotUseSchemaOnMainnet {
@@ -106,6 +145,13 @@ pub enum Error {
         details: String,
     },
 
+    /// A database error has been encountered
+    #[error("Database error: {details}")]
+    Database {
+        /// Error details
+        details: String,
+    },
+
     /// Two proxy authentication key entries resolve to the same proxy URL
     #[error("Duplicate proxy authentication key: {details}")]
     DuplicateProxyAuthKey {
@@ -113,12 +159,17 @@ pub enum Error {
         details: String,
     },
 
-    /// The EVM RPC endpoint is on a chain other than the configured one
-    #[error("EVM chain ID mismatch: expected {expected}, the RPC endpoint is on {actual}")]
+    /// An EVM RPC endpoint being configured (see
+    /// [`OnlineOptions::evm_chains`](crate::wallet::OnlineOptions::evm_chains))
+    /// is connected to a chain other than the one it is configured for
+    #[error(
+        "EVM chain ID mismatch: the bridge lives on chain ID {expected}, the RPC endpoint is on \
+         chain ID {actual}"
+    )]
     EvmChainIdMismatch {
-        /// Configured chain ID
+        /// Chain ID of the bridge contract, as committed in the asset's genesis
         expected: u64,
-        /// Chain ID reported by the EVM RPC endpoint
+        /// Chain ID reported by the configured EVM RPC endpoint
         actual: u64,
     },
 
@@ -235,13 +286,6 @@ pub enum Error {
     /// The proxy operation was not found
     #[error("Operation not found")]
     OperationNotFound,
-
-    /// Durable wallet persistence failed
-    #[error("Persistence error: {details}")]
-    Persistence {
-        /// Error details
-        details: String,
-    },
 
     /// An error was received from the indexer
     #[error("Indexer error: {details}")]
@@ -509,6 +553,13 @@ pub enum Error {
         details: String,
     },
 
+    /// The provided invoice quota is invalid
+    #[error("Invalid quota: {details}")]
+    InvalidQuota {
+        /// Error details
+        details: String,
+    },
+
     /// The provided recipient data is invalid
     #[error("The provided recipient data is invalid: {details}")]
     InvalidRecipientData {
@@ -527,6 +578,13 @@ pub enum Error {
     /// The provided recipient ID is for a different network than the wallet's one
     #[error("The provided recipient ID is for a different network than the wallet's one")]
     InvalidRecipientNetwork,
+
+    /// The reject list resolver returned an invalid reject list
+    #[error("Invalid reject list: {details}")]
+    InvalidRejectList {
+        /// Error details
+        details: String,
+    },
 
     /// The provided reject list URL is invalid
     #[error("Invalid reject list URL: {details}")]
@@ -608,10 +666,10 @@ pub enum Error {
         opid: String,
     },
 
-    /// The signed PSBT of a transfer is missing, so the transfer has failed
-    #[error("Signed PSBT not found for transfer with TXID: {txid}, the transfer has failed")]
+    /// The signed TX of a transfer is missing
+    #[error("Signed TX not found for transfer with TXID: {txid}")]
     MissingTransferArtifacts {
-        /// TXID of the failed transfer
+        /// TXID of the transfer
         txid: String,
     },
 
@@ -625,6 +683,11 @@ pub enum Error {
     /// Cannot burn an asset with zero amount
     #[error("Burn request with zero amount")]
     NoBurnAmount,
+
+    /// The consignment has claims (mint locks) to confirm, but no claim resolver was provided (see
+    /// [`validate_consignment_with_resolver`](crate::no_wallet::validate_consignment_with_resolver))
+    #[error("No claim resolver provided to confirm the consignment's claims")]
+    NoClaimResolver,
 
     /// No consignment found
     #[error("No consignment found")]
@@ -653,6 +716,15 @@ pub enum Error {
     #[error("Issuance request with zero mint rights")]
     NoMintRights,
 
+    /// A receive amount policy different from `Whatever` requires a non-zero amount in the invoice
+    #[error("The receive amount policy requires a non-zero amount to be specified")]
+    NoReceiveAmount,
+
+    /// The asset has a reject list, but no reject list resolver was provided to read it (see
+    /// [`validate_consignment_with_resolver`](crate::no_wallet::validate_consignment_with_resolver))
+    #[error("No reject list resolver provided to read the asset's reject list")]
+    NoRejectListResolver,
+
     /// Cannot create a wallet with no supported schemas
     #[error("Cannot create a wallet with no supported schemas")]
     NoSupportedSchemas,
@@ -660,6 +732,13 @@ pub enum Error {
     /// No valid transport endpoint found
     #[error("No valid transport endpoint found")]
     NoValidTransportEndpoint,
+
+    /// No witness transaction in the consignment has the offchain TXID
+    #[error("Offchain TXID {txid} not found in the consignment")]
+    OffchainTxidNotFound {
+        /// TXID
+        txid: String,
+    },
 
     /// Trying to perform an online operation with offline wallet
     #[error("Wallet is offline. Hint: call go_online")]
@@ -710,12 +789,12 @@ pub enum Error {
     },
 
     /// A receive lookup got a JSON-RPC error from a proxy
-    #[error("Proxy {endpoint} answered with JSON-RPC error {code}: {details}")]
+    #[error("Proxy {endpoint} answered with JSON-RPC error {json_rpc_code}: {details}")]
     ProxyJsonRpcError {
         /// Proxy URL
         endpoint: String,
         /// JSON-RPC error code
-        code: i32,
+        json_rpc_code: i32,
         /// Error details
         details: String,
     },
@@ -782,7 +861,15 @@ pub enum Error {
         details: String,
     },
 
-    /// The proxy's registered signed TX for this operation was previously cleared
+    /// An earlier attempt to end the send could not post a consignment and revoked the signed TX
+    /// on the sender proxy. The send cannot complete: a new send is needed.
+    #[error("Send cancelled")]
+    SendCancelled,
+
+    /// The proxy's registered signed TX for this operation was previously cleared.
+    ///
+    /// The wallet does not return it: ending a send whose signed TX was cleared returns
+    /// [`Error::SendCancelled`].
     #[error("Signed TX was cleared")]
     SignedTxCleared,
 
@@ -825,6 +912,13 @@ pub enum Error {
     UnknownTransfer {
         /// Transfer TXID
         txid: String,
+    },
+
+    /// Address reuse is not supported in the requested context
+    #[error("Address reuse is not supported: {details}")]
+    UnsupportedAddressReuse {
+        /// Error details
+        details: String,
     },
 
     /// The backup version is not supported
@@ -880,27 +974,16 @@ pub enum Error {
     #[error("Transport type is not supported")]
     UnsupportedTransportType,
 
+    /// The wallet manifest version is not supported
+    #[error("Wallet manifest version not supported")]
+    UnsupportedWalletManifestVersion {
+        /// Wallet manifest version
+        version: String,
+    },
+
     /// VSS authentication failed
     #[error("VSS authentication failed: {details}")]
     VssAuth {
-        /// Error details
-        details: String,
-    },
-
-    /// VSS backup not found on server
-    #[error("VSS backup not found")]
-    VssBackupNotFound,
-
-    /// VSS server communication error
-    #[error("VSS error: {details}")]
-    VssError {
-        /// Error details
-        details: String,
-    },
-
-    /// VSS version conflict (concurrent modification)
-    #[error("VSS version conflict: {details}")]
-    VssVersionConflict {
         /// Error details
         details: String,
     },
@@ -1053,6 +1136,7 @@ impl From<IndexerError> for Error {
     fn from(e: IndexerError) -> Self {
         match e {
             IndexerError::Aborted => Error::Aborted,
+            #[cfg(feature = "esplora")]
             e => Error::Indexer {
                 details: e.to_string(),
             },
@@ -1118,9 +1202,22 @@ impl From<rgbinvoice::TransportParseError> for Error {
     }
 }
 
+impl From<bdk_wallet::LoadError> for Error {
+    fn from(e: bdk_wallet::LoadError) -> Self {
+        match e {
+            bdk_wallet::LoadError::Mismatch(bdk_wallet::LoadMismatch::Genesis { .. }) => {
+                Error::BitcoinNetworkMismatch
+            }
+            _ => Error::Internal {
+                details: e.to_string(),
+            },
+        }
+    }
+}
+
 impl From<bdk_wallet::CreateWithPersistError<std::convert::Infallible>> for Error {
     fn from(e: bdk_wallet::CreateWithPersistError<std::convert::Infallible>) -> Self {
-        Error::IO {
+        Error::Internal {
             details: e.to_string(),
         }
     }
@@ -1129,12 +1226,17 @@ impl From<bdk_wallet::CreateWithPersistError<std::convert::Infallible>> for Erro
 impl From<bdk_wallet::LoadWithPersistError<std::convert::Infallible>> for Error {
     fn from(e: bdk_wallet::LoadWithPersistError<std::convert::Infallible>) -> Self {
         match e {
-            bdk_wallet::LoadWithPersistError::InvalidChangeSet(
-                bdk_wallet::LoadError::Mismatch(bdk_wallet::LoadMismatch::Genesis { .. }),
-            ) => Error::BitcoinNetworkMismatch,
-            _ => Error::IO {
-                details: e.to_string(),
-            },
+            bdk_wallet::LoadWithPersistError::Persist(e) => match e {},
+            bdk_wallet::LoadWithPersistError::InvalidChangeSet(e) => Error::from(e),
+        }
+    }
+}
+
+#[cfg(feature = "esplora")]
+impl From<reqwest::Error> for Error {
+    fn from(e: reqwest::Error) -> Self {
+        Error::RestClientBuild {
+            details: e.to_string(),
         }
     }
 }
@@ -1192,6 +1294,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn js_shape_error_fields_not_renamed() {
+        assert_eq!(
+            serde_json::to_value(Error::AssetAlreadyKnown { asset_id: s!("a") }).unwrap(),
+            serde_json::json!({ "AssetAlreadyKnown": { "asset_id": "a" } })
+        );
+        assert_eq!(
+            serde_json::to_value(Error::ProxyJsonRpcError {
+                endpoint: s!("e"),
+                json_rpc_code: -1,
+                details: s!("d")
+            })
+            .unwrap(),
+            serde_json::json!({
+                "ProxyJsonRpcError": { "endpoint": "e", "json_rpc_code": -1, "details": "d" }
+            })
+        );
+    }
+
+    #[test]
     fn stock_errors_map_to_rgb_lib_errors() {
         type StockErr = rgbstd::persistence::StockError<MemRgbStore, std::convert::Infallible>;
 
@@ -1225,6 +1346,29 @@ mod tests {
     }
 
     #[test]
+    fn bdk_errors_map() {
+        use bdk_wallet::CreateWithPersistError;
+        use std::convert::Infallible;
+
+        assert!(matches!(
+            Error::from(CreateWithPersistError::<Infallible>::Descriptor(
+                bdk_wallet::descriptor::DescriptorError::InvalidDescriptorCharacter(0)
+            )),
+            Error::Internal { .. }
+        ));
+    }
+
+    #[cfg(feature = "esplora")]
+    #[test]
+    fn reqwest_errors_map() {
+        let e = reqwest::Client::new().get("not a url").build().unwrap_err();
+        assert!(matches!(
+            Error::from(e),
+            Error::RestClientBuild { ref details } if !details.is_empty()
+        ));
+    }
+
+    #[test]
     fn claim_resolver_errors_map() {
         let e: Error = ClaimResolverError::WrongChainId {
             expected: 1,
@@ -1237,6 +1381,10 @@ mod tests {
                 expected: 1,
                 actual: 2
             }
+        );
+        assert_eq!(
+            e.to_string(),
+            "EVM chain ID mismatch: the bridge lives on chain ID 1, the RPC endpoint is on chain ID 2"
         );
         let opid = OpId::from([1u8; 32]);
         let e: Error = ClaimResolverError::Unconfirmed(opid).into();
@@ -1255,5 +1403,21 @@ mod tests {
         );
         let e: Error = ClaimResolverError::Validation(ValidationError::UnknownClaim).into();
         assert!(matches!(e, Error::Internal { .. }));
+    }
+
+    #[test]
+    fn error_codes_in_ts() {
+        const TYPES_TS: &str = include_str!("../bindings/wasm/src/types.d.ts");
+        for (e, code) in [
+            (Error::NoClaimResolver, "NoClaimResolver"),
+            (Error::NoRejectListResolver, "NoRejectListResolver"),
+            (Error::SendCancelled, "SendCancelled"),
+        ] {
+            assert_eq!(serde_json::to_value(&e).unwrap().as_str(), Some(code));
+            assert!(
+                TYPES_TS.contains(&format!("| \"{code}\"")),
+                "{code} missing from types.d.ts"
+            );
+        }
     }
 }

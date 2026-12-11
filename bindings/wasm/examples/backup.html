@@ -113,10 +113,10 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       <div>
         <label for="gen-network">Network</label>
         <select id="gen-network">
-          <option value="regtest" selected>Regtest</option>
-          <option value="testnet">Testnet</option>
-          <option value="signet">Signet</option>
-          <option value="mainnet">Mainnet</option>
+          <option value="Regtest" selected>Regtest</option>
+          <option value="Testnet">Testnet</option>
+          <option value="Signet">Signet</option>
+          <option value="Mainnet">Mainnet</option>
         </select>
       </div>
       <button id="btn-generate" disabled>Generate Keys</button>
@@ -239,44 +239,6 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
   </div>
 
   <!-- ================================================================== -->
-  <!-- Validate Consignment Offchain -->
-  <!-- ================================================================== -->
-  <div class="section">
-    <h2>Validate Consignment Offchain</h2>
-    <p class="hint">
-      Validate an RGB consignment using witness data bundled inside it (works before the TX is broadcast).
-      Upload a strict-encoded consignment file and provide the witness transaction ID.
-    </p>
-    <div class="field-row">
-      <div>
-        <label for="consignment-file">Consignment file (strict-encoded binary)</label>
-        <input id="consignment-file" type="file" />
-      </div>
-    </div>
-    <div class="field-row">
-      <div>
-        <label for="consignment-txid">Witness Transaction ID</label>
-        <input id="consignment-txid" type="text" placeholder="e.g. abcd1234..." />
-      </div>
-      <div>
-        <label for="consignment-network">Network</label>
-        <select id="consignment-network">
-          <option value="Regtest" selected>Regtest</option>
-          <option value="Testnet">Testnet</option>
-          <option value="Signet">Signet</option>
-          <option value="Mainnet">Mainnet</option>
-        </select>
-      </div>
-      <button id="btn-validate-consignment" disabled>Validate</button>
-    </div>
-
-    <div class="output" id="consignment-output" style="display:none;">
-      <div class="output-label">Result <button class="copy-btn" onclick="copyOutput('consignment-result')">Copy</button></div>
-      <pre id="consignment-result"></pre>
-    </div>
-  </div>
-
-  <!-- ================================================================== -->
   <!-- Error Handling Tests -->
   <!-- ================================================================== -->
   <div class="section">
@@ -310,9 +272,8 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       initWasm, state, log, json,
       showResult, showJson, showError,
       requireWallet, enableBtns, copyOutput,
-      generateKeys, restoreKeys, checkProxyUrl,
-      validateConsignmentOffchain,
-      WasmWallet,
+      generateKeys, restoreKeys, restoreBackup, checkProxyUrl,
+      Wallet,
       fillWalletData,
       fillWalletKeys,
       PROXY_URL, VSS_URL,
@@ -325,7 +286,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
     if (ok) {
       enableBtns([
         'btn-auto-setup', 'btn-generate', 'btn-create-wallet',
-        'btn-check-proxy', 'btn-validate-consignment',
+        'btn-check-proxy',
         'btn-error-tests',
       ]);
     }
@@ -343,11 +304,11 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
     document.getElementById('btn-auto-setup').addEventListener('click', async () => {
       try {
         log('Auto-setup: generating keys...', 'log-info');
-        const keys = generateKeys('regtest', 'Taproot');
-        const wd = fillWalletData('regtest');
+        const keys = generateKeys('Regtest', 'Taproot');
+        const wd = fillWalletData('Regtest');
         const sk = fillWalletKeys(keys);
         log('Auto-setup: creating wallet...', 'log-info');
-        state.wallet = await WasmWallet.create(JSON.stringify(wd), JSON.stringify(sk));
+        state.wallet = await Wallet.create(wd, sk);
         const walletData = state.wallet.getWalletData();
         showResult('setup-output', 'setup-result',
           'Wallet created (auto-setup)\n\nMnemonic: ' + keys.mnemonic + '\n\n' + json(walletData));
@@ -387,7 +348,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       }
       try {
         log('Creating wallet...', 'log-info');
-        state.wallet = await WasmWallet.create(walletDataJson, keysJson);
+        state.wallet = await Wallet.create(JSON.parse(walletDataJson), JSON.parse(keysJson));
         const wd = state.wallet.getWalletData();
         showResult('setup-output', 'setup-result',
           'Wallet created successfully\n\n' + json(wd));
@@ -470,10 +431,19 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
         const arrayBuffer = await file.arrayBuffer();
         const bytes = new Uint8Array(arrayBuffer);
         log('Restoring backup (' + bytes.length + ' bytes)...', 'log-info');
-        state.wallet.restoreBackup(bytes, password);
+        const sk = JSON.parse(document.getElementById('wallet-keys').value);
+        const dir = state.wallet.getWalletData().dataDir + '-restored-' + Date.now();
+        await restoreBackup(bytes, password, dir);
+        try {
+          state.wallet = await Wallet.load(dir, sk.masterFingerprint, sk.mnemonic ?? null);
+        } catch (e) {
+          showError('backup-output', 'backup-result',
+            'Restored into ' + dir + '. Load it with the fingerprint of the wallet that made the backup.', e);
+          return;
+        }
         showResult('backup-output', 'backup-result',
-          'Backup restored successfully from "' + file.name + '" (' + bytes.length + ' bytes)');
-        log('Backup restored from "' + file.name + '"', 'log-ok');
+          'Backup restored from "' + file.name + '" (' + bytes.length + ' bytes) into ' + dir);
+        log('Backup restored from "' + file.name + '" into ' + dir, 'log-ok');
       } catch (e) {
         showError('backup-output', 'backup-result', 'Restore failed', e);
       }
@@ -493,7 +463,9 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
         return;
       }
       try {
-        state.wallet.configureVssBackup(url, storeId, signingKey);
+        const key = Uint8Array.from(signingKey.match(/../g) || [], h => parseInt(h, 16));
+        state.wallet.configureVssBackup(url, storeId, key);
+        key.fill(0);
         showResult('vss-output', 'vss-result',
           'VSS backup configured\n  Server: ' + url + '\n  Store ID: ' + storeId);
         log('VSS configured: ' + url + ' / ' + storeId, 'log-ok');
@@ -507,7 +479,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
     // -----------------------------------------------------------------
     document.getElementById('btn-vss-disable').addEventListener('click', () => {
       if (!requireWallet('vss-output', 'vss-result')) return;
-      state.wallet.disableVssBackup();
+      state.wallet.disableBackupStore();
       showResult('vss-output', 'vss-result', 'VSS backup disabled');
       log('VSS backup disabled', 'log-ok');
     });
@@ -519,7 +491,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       if (!requireWallet('vss-output', 'vss-result')) return;
       try {
         log('VSS backup in progress...', 'log-info');
-        const version = await state.wallet.vssBackup();
+        const version = await state.wallet.backupToStore();
         showResult('vss-output', 'vss-result',
           'VSS backup complete\n  Server version: ' + version);
         log('VSS backup OK, version=' + version, 'log-ok');
@@ -535,7 +507,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       if (!requireWallet('vss-output', 'vss-result')) return;
       try {
         log('VSS restore in progress...', 'log-info');
-        await state.wallet.vssRestoreBackup();
+        await state.wallet.restoreFromStore();
         showResult('vss-output', 'vss-result', 'VSS restore complete');
         log('VSS restore OK', 'log-ok');
       } catch (e) {
@@ -550,7 +522,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       if (!requireWallet('vss-output', 'vss-result')) return;
       try {
         log('Querying VSS info...', 'log-info');
-        const info = await state.wallet.vssBackupInfo();
+        const info = await state.wallet.backupStoreInfo();
         showJson('vss-output', 'vss-result', info);
         log('VSS info retrieved', 'log-ok');
       } catch (e) {
@@ -579,39 +551,6 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
     });
 
     // -----------------------------------------------------------------
-    // Validate Consignment Offchain
-    // -----------------------------------------------------------------
-    document.getElementById('btn-validate-consignment').addEventListener('click', async () => {
-      const fileInput = document.getElementById('consignment-file');
-      const txid = document.getElementById('consignment-txid').value.trim();
-      const network = document.getElementById('consignment-network').value;
-      if (!fileInput.files || fileInput.files.length === 0) {
-        showResult('consignment-output', 'consignment-result', 'Please select a consignment file');
-        return;
-      }
-      if (!txid) {
-        showResult('consignment-output', 'consignment-result', 'Please enter a witness transaction ID');
-        return;
-      }
-      try {
-        log('Reading consignment file...', 'log-info');
-        const file = fileInput.files[0];
-        const arrayBuffer = await file.arrayBuffer();
-        const bytes = new Uint8Array(arrayBuffer);
-        log('Validating consignment (' + bytes.length + ' bytes, txid=' + txid + ')...', 'log-info');
-        const result = validateConsignmentOffchain(bytes, txid, network);
-        showJson('consignment-output', 'consignment-result', result);
-        if (result.valid) {
-          log('Consignment is VALID', 'log-ok');
-        } else {
-          log('Consignment is INVALID: ' + result.error, 'log-warn');
-        }
-      } catch (e) {
-        showError('consignment-output', 'consignment-result', 'Validation failed', e);
-      }
-    });
-
-    // -----------------------------------------------------------------
     // Error Handling Tests
     // -----------------------------------------------------------------
     document.getElementById('btn-error-tests').addEventListener('click', () => {
@@ -635,7 +574,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
 
       // Test 2: bad mnemonic in restoreKeys
       try {
-        restoreKeys('regtest', 'not a valid mnemonic phrase at all', 'Taproot');
+        restoreKeys('Regtest', 'not a valid mnemonic phrase at all', 'Taproot');
         record(false, 'restoreKeys(bad mnemonic)', 'expected error but succeeded');
       } catch (e) {
         record(true, 'restoreKeys(bad mnemonic)', 'rejected: ' + e);
@@ -643,14 +582,14 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
 
       // Test 3: empty mnemonic in restoreKeys
       try {
-        restoreKeys('regtest', '', 'Taproot');
+        restoreKeys('Regtest', '', 'Taproot');
         record(false, 'restoreKeys(empty mnemonic)', 'expected error but succeeded');
       } catch (e) {
         record(true, 'restoreKeys(empty mnemonic)', 'rejected: ' + e);
       }
 
       // Test 4: round-trip verification for all networks
-      const networks = ['regtest', 'testnet', 'signet', 'mainnet'];
+      const networks = ['Regtest', 'Testnet', 'Signet', 'Mainnet'];
       for (const net of networks) {
         try {
           const generated = generateKeys(net, 'Taproot');

@@ -3,13 +3,15 @@ pub(crate) mod rgb_store;
 
 use super::*;
 
+#[cfg(all(test, target_arch = "wasm32"))]
+pub(crate) use crate::database::memory_db::DbWalletTransaction;
 pub(crate) use crate::database::memory_db::{
     ActiveValue, DbAsset, DbAssetActMod, DbAssetTransfer, DbAssetTransferActMod, DbBackupInfo,
-    DbBackupInfoActMod, DbBatchTransfer, DbBatchTransferActMod, DbColoring, DbColoringActMod,
-    DbMedia, DbMediaActMod, DbPendingWitnessScript, DbPendingWitnessScriptActMod, DbTransfer,
-    DbTransferActMod, DbTransferTransportEndpoint, DbTransferTransportEndpointActMod,
-    DbTransportEndpoint, DbTransportEndpointActMod, DbTxo, DbTxoActMod, DbWalletTransaction,
-    DbWalletTransactionActMod,
+    DbBatchTransfer, DbBatchTransferActMod, DbColoring, DbColoringActMod, DbInvoice,
+    DbInvoiceActMod, DbMedia, DbMediaActMod, DbPendingWitnessScriptActMod, DbReservedTxo, DbToken,
+    DbTokenActMod, DbTokenMedia, DbTokenMediaActMod, DbTransfer, DbTransferActMod,
+    DbTransferTransportEndpoint, DbTransferTransportEndpointActMod, DbTransportEndpoint,
+    DbTransportEndpointActMod, DbTxo, DbTxoActMod, DbWalletTransactionActMod,
 };
 
 #[derive(Clone, Debug)]
@@ -123,7 +125,24 @@ pub(crate) struct DbData {
     pub(crate) txos: Vec<DbTxo>,
 }
 
+impl DbInvoice {
+    /// Whether the invoice can still receive transfers.
+    /// Until the deadline, a transfer created before expiration can still be discovered.
+    pub(crate) fn live(&self, now: i64) -> bool {
+        now < self.deadline
+    }
+}
+
 impl DbTransfer {
+    /// Whether the receive uses the out-of-band exchange: its invoice has no transports.
+    pub(crate) fn uses_out_of_band_exchange(&self) -> bool {
+        self.invoice_string
+            .as_deref()
+            .and_then(|s| RgbInvoice::from_str(s).ok())
+            .map(|invoice| invoice.transports.is_empty())
+            .unwrap_or(false)
+    }
+
     pub(crate) fn related_transfers(
         &self,
         asset_transfers: &[DbAssetTransfer],
@@ -213,17 +232,6 @@ pub(crate) enum LocalRecipientData {
     Witness(LocalWitnessData),
 }
 
-impl LocalRecipientData {
-    #[cfg_attr(not(feature = "esplora"), allow(dead_code))]
-    pub(crate) fn vout(&self) -> Option<u32> {
-        match &self {
-            LocalRecipientData::Blind(_) => None,
-            LocalRecipientData::Witness(d) => Some(d.vout),
-        }
-    }
-}
-
-#[cfg(feature = "esplora")]
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct LocalRecipient {
     pub recipient_id: String,
@@ -286,7 +294,6 @@ pub(crate) struct TransferData {
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
     pub(crate) expiration: Option<i64>,
-    pub(crate) consignment_path: Option<String>,
     pub(crate) psbt: Option<Vec<u8>>,
 }
 

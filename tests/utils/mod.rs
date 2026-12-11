@@ -1,8 +1,12 @@
+use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
 use rgb_lib_wasm::wallet::{
-    AssetFilter, IndexerConfig, Online, OnlineOptions, ReceiveData, Recipient, SyncKeychain,
-    SyncOptions, SyncStrategy, Transfer, TransferScope, Wallet, WitnessData,
+    AssetFilter, DatabaseType, IndexerConfig, Online, OnlineOptions, Outpoint, ReceiveData,
+    Recipient, SinglesigKeys, SyncKeychain, SyncOptions, SyncStrategy, Transfer, TransferScope,
+    Utxo, Wallet, WalletData, WitnessData,
 };
-use rgb_lib_wasm::{Assignment, Encryption, Error, TransferStatus};
+use rgb_lib_wasm::{
+    AssetSchema, Assignment, BitcoinNetwork, Encryption, Error, ReceiveAmountPolicy, TransferStatus,
+};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -18,6 +22,7 @@ pub const PROXY_AUTH_URL: &str = "http://127.0.0.1:3020/json-rpc";
 #[allow(dead_code)]
 pub const PROXY_AUTH_SEED: &str =
     "c01959890b0f215ff37637c58762a4eab0a2ec8be09c6a8436034c8f34b1c07e";
+#[allow(dead_code)]
 pub const VSS_SERVER_URL: &str = "http://127.0.0.1:8082/vss";
 #[allow(dead_code)]
 pub const EVM_RPC_URL: &str = "http://127.0.0.1:8545";
@@ -45,11 +50,31 @@ pub fn go_online_options(skip_consistency_check: bool) -> OnlineOptions {
 /// Load what the wallet saved in IndexedDB as a second wallet, with no flush.
 #[allow(dead_code)]
 pub async fn saved_wallet(wallet: &Wallet) -> (Wallet, Online) {
-    let mut saved = Wallet::restore(wallet.get_wallet_data(), wallet.get_keys())
+    let mut saved = Wallet::new(wallet.get_wallet_data(), wallet.get_keys())
         .await
         .unwrap();
     let online = saved.go_online(go_online_options(true)).await.unwrap();
     (saved, online)
+}
+
+/// Restore a backup into `data_dir` and load it.
+#[allow(dead_code)]
+pub async fn restore_and_load(
+    bytes: &[u8],
+    password: &str,
+    data_dir: &str,
+    keys: &rgb_lib_wasm::wallet::SinglesigKeys,
+) -> Wallet {
+    rgb_lib_wasm::wallet::restore_backup(bytes, password, data_dir)
+        .await
+        .unwrap();
+    Wallet::load(
+        data_dir,
+        &keys.master_fingerprint,
+        keys.mnemonic.as_deref().map(|m| m.to_string()),
+    )
+    .await
+    .unwrap()
 }
 
 #[allow(dead_code)]
@@ -90,7 +115,8 @@ struct HeightResponse {
     height: u64,
 }
 
-async fn mine_raw(n: u32) -> u64 {
+/// Mine exactly n blocks.
+pub async fn mine_raw(n: u32) -> u64 {
     let client = reqwest::Client::new();
     let resp: MineResponse = client
         .post(format!("{}/mine", REGTEST_HELPER_URL))
@@ -130,6 +156,55 @@ pub async fn mine_blocks(n: u32) -> u64 {
     panic!("esplora mempool did not drain");
 }
 
+/// Mine single blocks until the first one holds `txid`, so the TX has exactly 1 confirmation.
+/// Esplora runs its own node, so a TX it has can reach the miner one block late.
+#[allow(dead_code)]
+pub async fn mine_until_confirmed(txid: &str) {
+    for _ in 0..20 {
+        mine_raw(1).await;
+        wait_for_esplora_sync().await;
+        if tx_confirmed(txid).await == Some(true) {
+            return;
+        }
+        sleep_ms(500).await;
+    }
+    panic!("{txid} not mined");
+}
+
+/// Whether esplora has the TX `txid` in a block, or `None` when esplora does not know it.
+#[allow(dead_code)]
+pub async fn tx_confirmed(txid: &str) -> Option<bool> {
+    let request = reqwest::Client::new().get(format!("{ESPLORA_URL}/tx/{txid}"));
+    #[cfg(target_arch = "wasm32")]
+    let request = request.fetch_cache_no_store();
+    let resp = request.send().await.expect("tx status request failed");
+    if !resp.status().is_success() {
+        return None;
+    }
+    let tx: serde_json::Value = resp.json().await.expect("tx parse failed");
+    Some(
+        tx["status"]["confirmed"]
+            .as_bool()
+            .expect("tx has no confirmed status"),
+    )
+}
+
+/// Whether esplora knows a TX that spends `outpoint`.
+#[allow(dead_code)]
+pub async fn outpoint_spent(outpoint: &Outpoint) -> bool {
+    let request = reqwest::Client::new().get(format!(
+        "{ESPLORA_URL}/tx/{}/outspend/{}",
+        outpoint.txid, outpoint.vout
+    ));
+    #[cfg(target_arch = "wasm32")]
+    let request = request.fetch_cache_no_store();
+    let resp = request.send().await.expect("outspend request failed");
+    let outspend: serde_json::Value = resp.json().await.expect("outspend parse failed");
+    outspend["spent"]
+        .as_bool()
+        .expect("outspend has no spent field")
+}
+
 pub async fn fund_address(addr: &str, amount: &str) -> String {
     let client = reqwest::Client::new();
     let resp: FundResponse = client
@@ -163,24 +238,21 @@ pub async fn get_block_height() -> u64 {
 pub async fn wait_for_esplora_sync() {
     let target = get_block_height().await;
     let client = reqwest::Client::new();
-    // 120 iterations × 500ms = 60s timeout
-    for _ in 0..120 {
+    let synced = poll_until(60_000, || async {
         let request = client.get(format!("{}/blocks/tip/height", ESPLORA_URL));
         // Never use the browser HTTP cache.
         #[cfg(target_arch = "wasm32")]
         let request = request.fetch_cache_no_store();
-        if let Ok(resp) = request.send().await {
-            if let Ok(text) = resp.text().await {
-                if let Ok(h) = text.trim().parse::<u64>() {
-                    if h >= target {
-                        return;
-                    }
-                }
-            }
-        }
-        sleep_ms(500).await;
-    }
-    panic!("Esplora did not sync to height {} within 60s", target);
+        let Ok(resp) = request.send().await else {
+            return false;
+        };
+        let Ok(text) = resp.text().await else {
+            return false;
+        };
+        text.trim().parse::<u64>().is_ok_and(|h| h >= target)
+    })
+    .await;
+    assert!(synced, "Esplora did not sync to height {target} within 60s");
 }
 
 pub async fn sleep_ms(ms: u32) {
@@ -200,6 +272,47 @@ pub fn run_js(body: &str) -> JsValue {
         .unwrap()
 }
 
+async fn wallet_db() -> idb::Database {
+    idb::Database::builder("rgb_lib_wallet")
+        .version(1)
+        .add_object_store(idb::ObjectStore::builder("snapshots"))
+        .build()
+        .await
+        .unwrap()
+}
+
+/// Write `value` under `key` in the wallet store of IndexedDB.
+#[allow(dead_code)]
+pub async fn put_raw_value(key: &str, value: &str) {
+    let db = wallet_db().await;
+    let tx = db
+        .transaction(&["snapshots"], idb::TransactionMode::ReadWrite)
+        .unwrap();
+    tx.object_store("snapshots")
+        .unwrap()
+        .put(&value.into(), Some(&key.into()))
+        .unwrap()
+        .await
+        .unwrap();
+    tx.await.unwrap();
+}
+
+/// Read the raw value under `key` in the wallet store of IndexedDB.
+#[allow(dead_code)]
+pub async fn raw_value(key: &str) -> Option<String> {
+    let db = wallet_db().await;
+    let tx = db
+        .transaction(&["snapshots"], idb::TransactionMode::ReadOnly)
+        .unwrap();
+    tx.object_store("snapshots")
+        .unwrap()
+        .get(JsValue::from_str(key))
+        .unwrap()
+        .await
+        .unwrap()
+        .and_then(|value| value.as_string())
+}
+
 /// Return `None` when `fut` is not ready within `ms`.
 #[allow(dead_code)]
 pub async fn within<F: std::future::Future>(ms: u32, fut: F) -> Option<F::Output> {
@@ -212,6 +325,22 @@ pub async fn within<F: std::future::Future>(ms: u32, fut: F) -> Option<F::Output
         timer.as_mut().poll(cx).map(|()| None)
     })
     .await
+}
+
+/// Poll `done` every 100 ms until it gives true. Return false when `ms` pass first.
+#[allow(dead_code)]
+pub async fn poll_until<F, Fut>(ms: u32, mut done: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    within(ms, async {
+        while !done().await {
+            sleep_ms(100).await;
+        }
+    })
+    .await
+    .is_some()
 }
 
 thread_local! {
@@ -248,10 +377,13 @@ pub async fn witness_rcv_enc(
             Some(online.clone()),
             asset_id,
             assignment,
+            ReceiveAmountPolicy::Whatever,
             expiration,
             endpoints,
             1,
             encryption,
+            None,
+            None,
         )
         .await?;
     register_receive(&data, encryption.unwrap_or(Encryption::Required));
@@ -288,10 +420,12 @@ pub async fn blind_rcv_enc(
             Some(online.clone()),
             asset_id,
             assignment,
+            ReceiveAmountPolicy::Whatever,
             expiration,
             endpoints,
             1,
             encryption,
+            None,
         )
         .await?;
     register_receive(&data, encryption.unwrap_or(Encryption::Required));
@@ -311,6 +445,35 @@ pub async fn blind_rcv(
         wallet, online, asset_id, assignment, expiration, endpoints, None,
     )
     .await
+}
+
+/// A receive of `assignment` with `policy` through `PROXY_URL`, blind or witness.
+#[allow(dead_code)]
+pub async fn rcv_with_policy(
+    wallet: &mut Wallet,
+    online: &Online,
+    witness: bool,
+    assignment: Assignment,
+    policy: ReceiveAmountPolicy,
+) -> Result<ReceiveData, Error> {
+    let (online, exp, endpoints) = (
+        Some(*online),
+        default_rcv_expiration(),
+        vec![transport_endpoint(PROXY_URL)],
+    );
+    let data = if witness {
+        let rcv = wallet.witness_receive(
+            online, None, assignment, policy, exp, endpoints, 1, None, None, None,
+        );
+        rcv.await?
+    } else {
+        let rcv = wallet.blind_receive(
+            online, None, assignment, policy, exp, endpoints, 1, None, None,
+        );
+        rcv.await?
+    };
+    register_receive(&data, Encryption::Required);
+    Ok(data)
 }
 
 /// Install the interposer on `fetch`, which records the proxy calls.
@@ -353,7 +516,7 @@ pub fn spy_rpc() {
                 } catch (e) {
                     method = null;
                 }
-                if (method === null) {
+                if (method == null) {
                     const reason = globalThis.__rgbBroadcastRejection;
                     if (!reason || !url.endsWith('/tx')) return orig();
                     const resp = new Response(reason, { status: 400 });
@@ -518,6 +681,16 @@ pub fn rpc_count(method: &str) -> u32 {
     rpc_calls(method).len() as u32
 }
 
+/// The number of proxy calls seen since the last [`clear_rpc_hooks`], 0 without the spy.
+#[allow(dead_code)]
+pub fn rpc_total() -> u32 {
+    let calls = js_sys::Reflect::get(&js_sys::global(), &"__rgbCalls".into()).unwrap();
+    if calls.is_undefined() {
+        return 0;
+    }
+    js_sys::Array::from(&calls).length()
+}
+
 /// Call a JSON-RPC method of a proxy directly.
 #[allow(dead_code)]
 pub async fn rpc_post(url: &str, method: &str, params: serde_json::Value) -> serde_json::Value {
@@ -540,16 +713,19 @@ pub async fn rpc_post(url: &str, method: &str, params: serde_json::Value) -> ser
 /// Sync all revealed scripts of both keychains.
 #[allow(dead_code)]
 pub async fn full_sync(wallet: &mut Wallet, online: &Online) {
+    sync_keychains(wallet, online, SyncStrategy::FullSync).await;
+}
+
+/// Sync both keychains with `strategy`.
+#[allow(dead_code)]
+pub async fn sync_keychains(wallet: &mut Wallet, online: &Online, strategy: SyncStrategy) {
     for keychain in [
         SyncKeychain::Colored,
         SyncKeychain::Vanilla {
             lookback: INDEXER_SYNC_LOOKBACK,
         },
     ] {
-        let options = SyncOptions {
-            keychain,
-            strategy: SyncStrategy::FullSync,
-        };
+        let options = SyncOptions { keychain, strategy };
         wallet.sync(online.clone(), options).await.unwrap();
     }
 }
@@ -558,6 +734,68 @@ pub async fn full_sync(wallet: &mut Wallet, online: &Online) {
 pub async fn fund_and_sync(wallet: &mut Wallet, online: &Online, amount: &str) {
     let addr = wallet.get_address().unwrap();
     fund_address(&addr, amount).await;
+    wait_for_esplora_sync().await;
+    full_sync(wallet, &online).await;
+}
+
+#[allow(dead_code)]
+pub fn test_wallet_data(
+    keys: &rgb_lib_wasm::keys::Keys,
+    schemas: Vec<AssetSchema>,
+    data_dir: &str,
+) -> (WalletData, SinglesigKeys) {
+    let wd = WalletData {
+        data_dir: data_dir.to_string(),
+        bitcoin_network: BitcoinNetwork::Regtest,
+        database_type: DatabaseType::Sqlite,
+        max_allocations_per_utxo: 5,
+        supported_schemas: schemas,
+        allow_reckless_schemas: false,
+        address_reuse_vanilla: false,
+        address_reuse_colored_auto: false,
+    };
+    (wd, SinglesigKeys::from_keys(keys, None))
+}
+
+#[allow(dead_code)]
+pub fn config_data(name: &str, bitcoin_network: BitcoinNetwork) -> WalletData {
+    WalletData {
+        data_dir: format!("/tmp/config-{name}-{}", js_sys::Date::now()),
+        bitcoin_network,
+        database_type: DatabaseType::Sqlite,
+        max_allocations_per_utxo: 5,
+        supported_schemas: vec![AssetSchema::Nia],
+        allow_reckless_schemas: false,
+        address_reuse_vanilla: false,
+        address_reuse_colored_auto: false,
+    }
+}
+
+#[allow(dead_code)]
+pub async fn flushed_empty_wallet(name: &str) -> (WalletData, SinglesigKeys) {
+    let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
+    let (wd, sk) = test_wallet_data(
+        &keys,
+        vec![AssetSchema::Nia],
+        &format!("/tmp/{name}-{}", js_sys::Date::now()),
+    );
+    let wallet = Wallet::new(wd.clone(), sk.clone()).await.unwrap();
+    wallet.flush().await.unwrap();
+    (wd, sk)
+}
+
+#[allow(dead_code)]
+pub async fn create_utxos(wallet: &mut Wallet, online: &Online, num: u8) {
+    let unsigned = wallet
+        .create_utxos_begin(online.clone(), true, false, Some(num), None, 1, true, false)
+        .await
+        .unwrap();
+    let signed = wallet.sign_psbt(unsigned, None).unwrap();
+    wallet
+        .create_utxos_end(online.clone(), signed)
+        .await
+        .unwrap();
+    mine_blocks(1).await;
     wait_for_esplora_sync().await;
     full_sync(wallet, &online).await;
 }
@@ -697,4 +935,156 @@ pub fn reject_list_fetches(url: &str) -> u32 {
     .unwrap()
     .as_f64()
     .unwrap() as u32
+}
+
+/// A witness receive that reuses `address` when given. It registers nothing.
+#[allow(dead_code)]
+pub async fn witness_rcv_at(
+    wallet: &mut Wallet,
+    online: &Online,
+    address: Option<String>,
+) -> Result<ReceiveData, Error> {
+    wallet
+        .witness_receive(
+            Some(online.clone()),
+            None,
+            Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
+            default_rcv_expiration(),
+            vec![transport_endpoint(PROXY_URL)],
+            1,
+            None,
+            None,
+            address,
+        )
+        .await
+}
+
+/// A witness recipient built from its own receive data.
+#[allow(dead_code)]
+pub fn recipient_for(data: &ReceiveData, amount: u64, sat: u64) -> Recipient {
+    Recipient {
+        recipient_id: data.recipient_id.clone(),
+        witness_data: Some(WitnessData {
+            amount_sat: sat,
+            blinding: None,
+        }),
+        assignment: Assignment::Fungible(amount),
+        transport_endpoints: vec![transport_endpoint(PROXY_URL)],
+        public_key: Some(data.public_key.clone()),
+        encryption: Encryption::Required,
+        expiration_timestamp: Some(data.expiration_timestamp),
+    }
+}
+
+/// The transfer of the batch `batch_transfer_idx`.
+#[allow(dead_code)]
+pub fn transfer_at(wallet: &Wallet, batch_transfer_idx: i32) -> Transfer {
+    wallet
+        .list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.batch_transfer_idx == batch_transfer_idx)
+        .unwrap()
+}
+
+/// Hide the TX `txid` in esplora answers until the guard drops.
+/// Script TX lists omit it and its lookups return 404.
+#[allow(dead_code)]
+#[must_use]
+pub fn hide_tx(txid: &str) -> HiddenTx {
+    js_sys::Function::new_with_args(
+        "txid, esplora",
+        "if (globalThis.__rgbHiddenTx === undefined) {
+            const next = globalThis.fetch;
+            globalThis.fetch = async function (input, init) {
+                const url = input instanceof Request ? input.url : String(input);
+                const hidden = globalThis.__rgbHiddenTx;
+                if (!hidden || !url.startsWith(esplora)) return next.call(this, input, init);
+                if (url.includes('/tx/' + hidden)) {
+                    const r = new Response('Transaction not found', { status: 404 });
+                    Object.defineProperty(r, 'url', { value: url });
+                    return r;
+                }
+                const res = await next.call(this, input, init);
+                if (!res.ok || !url.includes('/scripthash/') || !url.includes('/txs')) return res;
+                const list = (await res.json()).filter((tx) => tx.txid !== hidden);
+                const r = new Response(JSON.stringify(list), {
+                    status: res.status,
+                    headers: { 'content-type': 'application/json' },
+                });
+                // reqwest parses the response URL.
+                Object.defineProperty(r, 'url', { value: res.url });
+                return r;
+            };
+        }
+        globalThis.__rgbHiddenTx = txid;",
+    )
+    .call2(&JsValue::NULL, &txid.into(), &ESPLORA_URL.into())
+    .unwrap();
+    HiddenTx
+}
+
+/// Esplora reports the hidden TX again when this drops.
+#[allow(dead_code)]
+pub struct HiddenTx;
+
+impl Drop for HiddenTx {
+    fn drop(&mut self) {
+        run_js("globalThis.__rgbHiddenTx = null;");
+    }
+}
+
+/// The first UTXO the wallet lists that matches `wanted`, if any.
+#[allow(dead_code)]
+pub async fn listed_utxo(wallet: &mut Wallet, wanted: impl Fn(&Utxo) -> bool) -> Option<Utxo> {
+    wallet
+        .list_unspents(None, false, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|u| u.utxo)
+        .find(wanted)
+}
+
+/// FastSync until the wallet lists a UTXO of the TX `txid` with `exists`.
+#[allow(dead_code)]
+pub async fn sync_until_utxo_of_tx(
+    wallet: &mut Wallet,
+    online: &Online,
+    txid: &str,
+    exists: bool,
+) -> Utxo {
+    for _ in 0..60 {
+        sync_keychains(wallet, online, SyncStrategy::FastSync).await;
+        if let Some(utxo) = listed_utxo(wallet, |u| u.outpoint.txid == txid).await
+            && utxo.exists == exists
+        {
+            return utxo;
+        }
+        sleep_ms(500).await;
+    }
+    panic!("the UTXO of {txid} never had exists == {exists}");
+}
+
+/// Wait until the esplora mempool has the TX `txid`.
+#[allow(dead_code)]
+pub async fn wait_unconfirmed(txid: &str) {
+    let seen = poll_until(
+        30_000,
+        || async move { tx_confirmed(txid).await == Some(false) },
+    )
+    .await;
+    assert!(seen, "{txid} not in the esplora mempool");
+}
+
+/// Save the wallet, load it again and go online with the consistency check.
+#[allow(dead_code)]
+pub async fn reopened_checked(wallet: Wallet) -> (Wallet, Online) {
+    wallet.flush().await.unwrap();
+    let (wallet_data, keys) = (wallet.get_wallet_data(), wallet.get_keys());
+    drop(wallet);
+    let mut wallet = Wallet::new(wallet_data, keys).await.unwrap();
+    let online = wallet.go_online(go_online_options(false)).await.unwrap();
+    (wallet, online)
 }

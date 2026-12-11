@@ -12,16 +12,15 @@
 import init, {
   generateKeys,
   restoreKeys,
+  restoreBackup,
   checkProxyUrl,
-  validateConsignmentOffchain,
-  WasmWallet,
-  WasmInvoice,
+  Wallet,
+  Invoice,
 } from '/pkg/rgb_lib_wasm_bindings.js';
 
 export {
-  generateKeys, restoreKeys, checkProxyUrl,
-  validateConsignmentOffchain,
-  WasmWallet, WasmInvoice,
+  generateKeys, restoreKeys, restoreBackup, checkProxyUrl,
+  Wallet, Invoice,
 };
 
 // ---------------------------------------------------------------------------
@@ -292,7 +291,8 @@ export function fillWalletData(network) {
     bitcoinNetwork: netCapitalized,
     databaseType: 'Sqlite',
     maxAllocationsPerUtxo: 5,
-    supportedSchemas: ['Nia', 'Ifa'],
+    supportedSchemas: ['Nia', 'Ifa', 'Uda', 'Cfa'],
+    allowRecklessSchemas: false,
   };
   const el = document.getElementById('wallet-data');
   if (el) el.value = json(wd);

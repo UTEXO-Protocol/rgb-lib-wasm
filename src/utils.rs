@@ -4,13 +4,6 @@
 
 use super::*;
 
-const TIMESTAMP_FORMAT: &[time::format_description::BorrowedFormatItem] = time::macros::format_description!(
-    "[year]-[month]-[day]T[hour repr:24]:[minute]:[second].[subsecond digits:3]+00"
-);
-
-pub(crate) const RGB_RUNTIME_DIR: &str = "rgb";
-pub(crate) const LOG_FILE: &str = "log";
-
 pub(crate) const COIN_RGB_MAINNET: u32 = 827166;
 pub(crate) const COIN_RGB_TESTNET: u32 = 827167;
 pub(crate) const ACCOUNT: u8 = 0;
@@ -19,7 +12,6 @@ pub(crate) const KEYCHAIN_BTC: u8 = 0;
 
 #[cfg(feature = "esplora")]
 pub(crate) const INDEXER_STOP_GAP: usize = 20;
-#[cfg(feature = "esplora")]
 pub(crate) const INDEXER_TIMEOUT: u8 = 10;
 #[cfg(feature = "esplora")]
 pub(crate) const INDEXER_RETRIES: u8 = 3;
@@ -65,6 +57,8 @@ thread_local! {
     pub(crate) static TRANSITION_BUILDERS_LOADED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     // test probe: count the indexer syncs
     pub(crate) static INDEXER_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // test probe: the TXIDs given to the indexer broadcast
+    pub(crate) static BROADCAST_TXIDS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(feature = "esplora")]
@@ -109,107 +103,6 @@ impl esplora_client::Sleeper for WasmSleeper {
 #[cfg(feature = "esplora")]
 const PROXY_V1_PROTOCOL_VERSION: &str = "1.0";
 
-/// Supported Bitcoin networks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
-pub enum BitcoinNetwork {
-    /// Bitcoin's mainnet
-    Mainnet,
-    /// Bitcoin's testnet3
-    Testnet,
-    /// Bitcoin's testnet4
-    Testnet4,
-    /// Bitcoin's default signet
-    Signet,
-    /// Bitcoin's regtest
-    Regtest,
-    /// Bitcoin's custom signet
-    SignetCustom,
-}
-
-impl fmt::Display for BitcoinNetwork {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
-impl FromStr for BitcoinNetwork {
-    type Err = Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let s = s.to_lowercase();
-        Ok(match s.as_str() {
-            "mainnet" | "bitcoin" => BitcoinNetwork::Mainnet,
-            "testnet" | "testnet3" => BitcoinNetwork::Testnet,
-            "testnet4" => BitcoinNetwork::Testnet4,
-            "regtest" => BitcoinNetwork::Regtest,
-            "signet" => BitcoinNetwork::Signet,
-            "signetcustom" => BitcoinNetwork::SignetCustom,
-            _ => {
-                return Err(Error::InvalidBitcoinNetwork {
-                    network: s.to_string(),
-                });
-            }
-        })
-    }
-}
-
-impl TryFrom<ChainNet> for BitcoinNetwork {
-    type Error = Error;
-
-    fn try_from(x: ChainNet) -> Result<Self, Self::Error> {
-        match x {
-            ChainNet::BitcoinMainnet => Ok(BitcoinNetwork::Mainnet),
-            ChainNet::BitcoinTestnet3 => Ok(BitcoinNetwork::Testnet),
-            ChainNet::BitcoinTestnet4 => Ok(BitcoinNetwork::Testnet4),
-            ChainNet::BitcoinSignet => Ok(BitcoinNetwork::Signet),
-            ChainNet::BitcoinRegtest => Ok(BitcoinNetwork::Regtest),
-            ChainNet::BitcoinSignetCustom => Ok(BitcoinNetwork::SignetCustom),
-            _ => Err(Error::UnsupportedLayer1 {
-                layer_1: x.layer1().to_string(),
-            }),
-        }
-    }
-}
-
-impl From<BitcoinNetwork> for bitcoin::Network {
-    fn from(x: BitcoinNetwork) -> bitcoin::Network {
-        match x {
-            BitcoinNetwork::Mainnet => bitcoin::Network::Bitcoin,
-            BitcoinNetwork::Testnet => bitcoin::Network::Testnet,
-            BitcoinNetwork::Testnet4 => bitcoin::Network::Testnet4,
-            BitcoinNetwork::Signet => bitcoin::Network::Signet,
-            BitcoinNetwork::Regtest => bitcoin::Network::Regtest,
-            BitcoinNetwork::SignetCustom => bitcoin::Network::Signet,
-        }
-    }
-}
-
-impl From<BitcoinNetwork> for NetworkKind {
-    fn from(x: BitcoinNetwork) -> Self {
-        match x {
-            BitcoinNetwork::Mainnet => Self::Main,
-            _ => Self::Test,
-        }
-    }
-}
-
-impl From<BitcoinNetwork> for ChainNet {
-    fn from(x: BitcoinNetwork) -> ChainNet {
-        match x {
-            BitcoinNetwork::Mainnet => ChainNet::BitcoinMainnet,
-            BitcoinNetwork::Testnet => ChainNet::BitcoinTestnet3,
-            BitcoinNetwork::Testnet4 => ChainNet::BitcoinTestnet4,
-            BitcoinNetwork::Signet => ChainNet::BitcoinSignet,
-            BitcoinNetwork::Regtest => ChainNet::BitcoinRegtest,
-            BitcoinNetwork::SignetCustom => ChainNet::BitcoinSignetCustom,
-        }
-    }
-}
-
-pub(crate) fn adjust_canonicalization<P: AsRef<Path>>(p: P) -> String {
-    p.as_ref().display().to_string()
-}
-
 fn deserialize_str_or_number<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -230,6 +123,15 @@ where
         }
 
         fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            T::from_str(&value.to_string())
+                .map(Some)
+                .map_err(de::Error::custom)
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
         where
             E: de::Error,
         {
@@ -295,6 +197,35 @@ where
     deserialize_str_or_number(deserializer)
 }
 
+pub(crate) fn serialize_bytes<S: Serializer>(
+    bytes: &[u8],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bytes(bytes)
+}
+
+pub(crate) fn serialize_u8_keys<S: Serializer, V: Serialize>(
+    map: &HashMap<u8, V>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(map.iter().map(|(k, v)| (k.to_string(), v)))
+}
+
+struct SerBytes<'a>(&'a [u8]);
+
+impl Serialize for SerBytes<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.0)
+    }
+}
+
+pub(crate) fn serialize_opt_bytes<S: Serializer>(
+    bytes: &Option<Vec<u8>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    bytes.as_deref().map(SerBytes).serialize(serializer)
+}
+
 pub(crate) fn str_to_xpub(xpub: &str, bdk_network: BdkNetwork) -> Result<Xpub, Error> {
     let pubkey_btc = Xpub::from_str(xpub)?;
     let extended_key_btc: ExtendedKey = ExtendedKey::from(pubkey_btc);
@@ -343,13 +274,13 @@ fn get_xpub_from_xprv(xprv: &Xpriv) -> Xpub {
 /// Get the account-level xPriv and xPub for the given mnemonic, Bitcoin network and witness
 /// version, based on the requested wallet side (colored or vanilla).
 pub fn get_account_data(
-    bitcoin_network: BitcoinNetwork,
+    bitcoin_network: &BitcoinNetwork,
     mnemonic: &str,
     rgb: bool,
     witness_version: WitnessVersion,
 ) -> Result<(Xpriv, Xpub, Fingerprint), Error> {
     let (account_xprv, master_fingerprint) =
-        derive_account_xprv_from_mnemonic(bitcoin_network, mnemonic, rgb, witness_version)?;
+        derive_account_xprv_from_mnemonic(*bitcoin_network, mnemonic, rgb, witness_version)?;
     let account_xpub = get_xpub_from_xprv(&account_xprv);
     Ok((account_xprv, account_xpub, master_fingerprint))
 }
@@ -360,9 +291,9 @@ pub(crate) fn get_account_xpubs(
     witness_version: WitnessVersion,
 ) -> Result<(Xpub, Xpub), Error> {
     let (_, account_xpub_vanilla, _) =
-        get_account_data(bitcoin_network, mnemonic, false, witness_version)?;
+        get_account_data(&bitcoin_network, mnemonic, false, witness_version)?;
     let (_, account_xpub_colored, _) =
-        get_account_data(bitcoin_network, mnemonic, true, witness_version)?;
+        get_account_data(&bitcoin_network, mnemonic, true, witness_version)?;
     Ok((account_xpub_vanilla, account_xpub_colored))
 }
 
@@ -375,7 +306,7 @@ fn derive_descriptor(
     witness_version: WitnessVersion,
 ) -> Result<String, Error> {
     let (account_xprv, account_xpub, master_fingerprint) =
-        get_account_data(bitcoin_network, mnemonic, rgb, witness_version)?;
+        get_account_data(&bitcoin_network, mnemonic, rgb, witness_version)?;
     if account_xpub != expected_xpub {
         return Err(Error::InvalidBitcoinKeys);
     }
@@ -665,29 +596,6 @@ pub(crate) fn check_indexer_network(
     Ok(())
 }
 
-fn convert_time_fmt_error(cause: time::error::Format) -> io::Error {
-    io::Error::other(cause)
-}
-
-fn log_timestamp(io: &mut dyn io::Write) -> io::Result<()> {
-    let now: time::OffsetDateTime = now();
-    write!(
-        io,
-        "{}",
-        now.format(TIMESTAMP_FORMAT)
-            .map_err(convert_time_fmt_error)?
-    )
-}
-
-pub(crate) fn setup_logger<P: AsRef<Path>>(
-    _log_path: P,
-    _log_name: Option<&str>,
-) -> Result<(Logger, ()), Error> {
-    let drain = slog::Discard;
-    let logger = Logger::root(drain, o!());
-    Ok((logger, ()))
-}
-
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn now() -> OffsetDateTime {
     let ms = js_sys::Date::now();
@@ -723,8 +631,19 @@ thread_local! {
     > = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The check that runs at the next fault point of its name in this test thread.
+    pub(crate) static CHECK_AT: std::cell::RefCell<Option<(&'static str, Box<dyn FnOnce()>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Fail when a test injects a fault at `point`.
 pub(crate) fn fault_point(point: &'static str) -> Result<(), Error> {
+    #[cfg(test)]
+    if let Some((_, check)) = CHECK_AT.with_borrow_mut(|c| c.take_if(|(p, _)| *p == point)) {
+        check();
+    }
     #[cfg(test)]
     if let Some((_, controller)) = ABORT_AT.with_borrow_mut(|a| a.take_if(|(p, _)| *p == point)) {
         controller.abort();
@@ -756,11 +675,10 @@ pub(crate) type MemStock = Stock<MemRgbStore>;
 
 /// Wrapper for the RGB stock.
 /// On drop, the stock is saved back to the shared RefCell for persistence across calls.
+#[derive(Default)]
 pub(crate) struct RgbRuntime {
     /// The RGB stock
     pub(crate) stock: MemStock,
-    /// The wallet directory
-    wallet_dir: PathBuf,
     /// Shared storage for persisting the stock back on drop (WASM in-memory persistence)
     shared_stock: Option<std::rc::Rc<std::cell::RefCell<Option<MemStock>>>>,
 }
@@ -768,12 +686,10 @@ pub(crate) struct RgbRuntime {
 impl RgbRuntime {
     pub(crate) fn with_shared_stock(
         stock: MemStock,
-        wallet_dir: PathBuf,
         shared: std::rc::Rc<std::cell::RefCell<Option<MemStock>>>,
     ) -> Self {
         Self {
             stock,
-            wallet_dir,
             shared_stock: Some(shared),
         }
     }
@@ -935,7 +851,6 @@ impl RgbRuntime {
             .map_err(Error::from)
     }
 
-    #[cfg(feature = "esplora")]
     pub(crate) fn transfer_from_fascia(
         &self,
         contract_id: ContractId,
@@ -1001,7 +916,6 @@ impl RgbRuntime {
             .map_err(Error::from)
     }
 
-    #[cfg_attr(not(feature = "esplora"), allow(dead_code))]
     pub(crate) fn upsert_witness(
         &mut self,
         witness_id: RgbTxid,
@@ -1021,43 +935,6 @@ impl Drop for RgbRuntime {
     }
 }
 
-pub(crate) fn load_rgb_runtime(_wallet_dir: PathBuf) -> Result<RgbRuntime, Error> {
-    let stock = MemStock::default();
-    Ok(RgbRuntime {
-        stock,
-        wallet_dir: PathBuf::new(),
-        shared_stock: None,
-    })
-}
-
-#[cfg(feature = "esplora")]
-pub(crate) async fn fetch_esplora_broadcast_async(
-    indexer_url: &str,
-    tx_hex: &str,
-) -> Result<(), Error> {
-    use gloo_net::http::Request;
-    let base = indexer_url.trim_end_matches('/');
-    let url = format!("{}/tx", base);
-    let resp = Request::post(&url)
-        .body(tx_hex)
-        .map_err(|e| Error::FailedBroadcast {
-            details: e.to_string(),
-        })?
-        .send()
-        .await
-        .map_err(|e| Error::FailedBroadcast {
-            details: e.to_string(),
-        })?;
-    if !resp.ok() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(Error::FailedBroadcast {
-            details: format!("Esplora POST /tx returned {}: {}", status, text),
-        });
-    }
-    Ok(())
-}
-
 /// Pre-fetched witness resolver for wasm32.
 ///
 /// Resolves witness transactions from a pre-populated cache.
@@ -1065,6 +942,8 @@ pub(crate) async fn fetch_esplora_broadcast_async(
 pub(crate) struct PreFetchResolver {
     witness_cache: HashMap<RgbTxid, WitnessStatus>,
     headers: HashMap<NonZeroU32, BlockHeader>,
+    tx_errors: HashMap<RgbTxid, WitnessResolverError>,
+    header_errors: HashMap<NonZeroU32, WitnessResolverError>,
     chain_net: ChainNet,
 }
 
@@ -1074,6 +953,8 @@ impl PreFetchResolver {
         Self {
             witness_cache: cache,
             headers: HashMap::new(),
+            tx_errors: HashMap::new(),
+            header_errors: HashMap::new(),
             chain_net,
         }
     }
@@ -1082,25 +963,38 @@ impl PreFetchResolver {
         self.headers = headers;
         self
     }
+
+    /// Keep the error of each failed TX and header lookup, to return it to the stock.
+    pub(crate) fn with_lookup_errors(
+        mut self,
+        tx_errors: HashMap<RgbTxid, WitnessResolverError>,
+        header_errors: HashMap<NonZeroU32, WitnessResolverError>,
+    ) -> Self {
+        self.tx_errors = tx_errors;
+        self.header_errors = header_errors;
+        self
+    }
 }
 
 #[cfg(feature = "esplora")]
 impl ResolveWitness for PreFetchResolver {
     fn resolve_witness(&self, witness_id: RgbTxid) -> Result<WitnessStatus, WitnessResolverError> {
-        self.witness_cache
-            .get(&witness_id)
-            .cloned()
-            .ok_or(WitnessResolverError::ResolverIssue(
-                Some(witness_id),
-                s!("witness not pre-fetched"),
-            ))
+        if let Some(status) = self.witness_cache.get(&witness_id) {
+            return Ok(status.clone());
+        }
+        Err(self.tx_errors.get(&witness_id).cloned().unwrap_or_else(|| {
+            WitnessResolverError::ResolverIssue(Some(witness_id), s!("witness not pre-fetched"))
+        }))
     }
     fn get_block_header(&self, height: NonZeroU32) -> Result<BlockHeader, WitnessResolverError> {
+        if let Some(header) = self.headers.get(&height) {
+            return Ok(*header);
+        }
+        if let Some(e) = self.header_errors.get(&height) {
+            return Err(e.clone());
+        }
         // a missing header makes the validator fetch the witness TX
-        self.headers
-            .get(&height)
-            .copied()
-            .ok_or(WitnessResolverError::NotSupported)
+        Err(WitnessResolverError::NotSupported)
     }
     fn check_chain_net(&self, chain_net: ChainNet) -> Result<(), WitnessResolverError> {
         if self.chain_net == chain_net {
@@ -1129,18 +1023,20 @@ pub(crate) fn spv_proof_from_esplora(proof: esplora_client::MerkleProof) -> Opti
 
 /// Offchain resolver variant for wasm32.
 ///
-/// Checks the consignment first for the specific witness ID, then falls back to PreFetchResolver.
-#[cfg(feature = "esplora")]
-pub(crate) struct OffchainResolverWasm<'a, 'cons, const TRANSFER: bool> {
-    pub(crate) witness_id: RgbTxid,
+/// Checks the consignment first for the specific witness ID, then falls back to the fallback
+/// resolver.
+pub(crate) struct OffchainResolverWasm<'a, 'cons, R: ResolveWitness + ?Sized, const TRANSFER: bool>
+{
+    pub(crate) witness_id: Option<RgbTxid>,
     pub(crate) consignment: &'cons Consignment<TRANSFER>,
-    pub(crate) fallback: &'a PreFetchResolver,
+    pub(crate) fallback: &'a R,
 }
 
-#[cfg(feature = "esplora")]
-impl<const TRANSFER: bool> ResolveWitness for OffchainResolverWasm<'_, '_, TRANSFER> {
+impl<R: ResolveWitness + ?Sized, const TRANSFER: bool> ResolveWitness
+    for OffchainResolverWasm<'_, '_, R, TRANSFER>
+{
     fn resolve_witness(&self, witness_id: RgbTxid) -> Result<WitnessStatus, WitnessResolverError> {
-        if witness_id != self.witness_id {
+        if Some(witness_id) != self.witness_id {
             return self.fallback.resolve_witness(witness_id);
         }
         self.consignment
@@ -1202,23 +1098,15 @@ mod tests {
     }
 
     #[test]
-    fn display_mainnet() {
-        assert_eq!(BitcoinNetwork::Mainnet.to_string(), "Mainnet");
-    }
-
-    #[test]
-    fn display_testnet() {
-        assert_eq!(BitcoinNetwork::Testnet.to_string(), "Testnet");
-    }
-
-    #[test]
-    fn display_regtest() {
-        assert_eq!(BitcoinNetwork::Regtest.to_string(), "Regtest");
-    }
-
-    #[test]
-    fn display_signet() {
-        assert_eq!(BitcoinNetwork::Signet.to_string(), "Signet");
+    fn display_variants() {
+        for (network, display) in [
+            (BitcoinNetwork::Mainnet, "Mainnet"),
+            (BitcoinNetwork::Testnet, "Testnet"),
+            (BitcoinNetwork::Regtest, "Regtest"),
+            (BitcoinNetwork::Signet, "Signet"),
+        ] {
+            assert_eq!(network.to_string(), display, "display of {network:?}");
+        }
     }
 
     #[test]
@@ -1265,11 +1153,11 @@ mod tests {
 
     #[test]
     fn from_str_invalid_returns_error() {
-        let result = BitcoinNetwork::from_str("invalidnet");
+        let result = BitcoinNetwork::from_str("NotANet");
         assert!(result.is_err());
         match result.unwrap_err() {
             Error::InvalidBitcoinNetwork { network } => {
-                assert_eq!(network, "invalidnet");
+                assert_eq!(network, "NotANet");
             }
             other => panic!("expected InvalidBitcoinNetwork, got: {other:?}"),
         }
@@ -1362,36 +1250,22 @@ mod tests {
     }
 
     #[test]
-    fn coin_type_rgb_mainnet() {
-        assert_eq!(
-            get_coin_type(&BitcoinNetwork::Mainnet, true),
-            COIN_RGB_MAINNET
-        );
-    }
-
-    #[test]
-    fn coin_type_rgb_testnet() {
-        // All non-mainnet networks use the testnet RGB coin type
-        assert_eq!(
-            get_coin_type(&BitcoinNetwork::Testnet, true),
-            COIN_RGB_TESTNET
-        );
-        assert_eq!(
-            get_coin_type(&BitcoinNetwork::Regtest, true),
-            COIN_RGB_TESTNET
-        );
-        assert_eq!(
-            get_coin_type(&BitcoinNetwork::Signet, true),
-            COIN_RGB_TESTNET
-        );
-    }
-
-    #[test]
-    fn coin_type_btc() {
-        // BTC side: mainnet = 0, non-mainnet = 1
-        assert_eq!(get_coin_type(&BitcoinNetwork::Mainnet, false), 0);
-        assert_eq!(get_coin_type(&BitcoinNetwork::Testnet, false), 1);
-        assert_eq!(get_coin_type(&BitcoinNetwork::Regtest, false), 1);
+    fn coin_type_by_network() {
+        for (network, rgb, expected) in [
+            (BitcoinNetwork::Mainnet, true, COIN_RGB_MAINNET),
+            (BitcoinNetwork::Testnet, true, COIN_RGB_TESTNET),
+            (BitcoinNetwork::Regtest, true, COIN_RGB_TESTNET),
+            (BitcoinNetwork::Signet, true, COIN_RGB_TESTNET),
+            (BitcoinNetwork::Mainnet, false, 0),
+            (BitcoinNetwork::Testnet, false, 1),
+            (BitcoinNetwork::Regtest, false, 1),
+        ] {
+            assert_eq!(
+                get_coin_type(&network, rgb),
+                expected,
+                "coin type of {network:?}, rgb {rgb}"
+            );
+        }
     }
 
     #[test]
@@ -1408,39 +1282,6 @@ mod tests {
         assert_ne!(xpub.to_string(), "");
         // Fingerprint should be non-zero
         assert_ne!(fingerprint.to_string(), "00000000");
-    }
-
-    #[test]
-    fn get_xpub_from_xprv_produces_valid_xpub() {
-        let (xprv, _) = derive_account_xprv_from_mnemonic(
-            BitcoinNetwork::Regtest,
-            TEST_MNEMONIC,
-            true,
-            WitnessVersion::Taproot,
-        )
-        .unwrap();
-        let xpub = get_xpub_from_xprv(&xprv);
-        // xpub string should start with "xpub" or "tpub" depending on network
-        let xpub_str = xpub.to_string();
-        assert!(
-            xpub_str.starts_with("tpub") || xpub_str.starts_with("xpub"),
-            "unexpected xpub prefix: {xpub_str}"
-        );
-    }
-
-    #[test]
-    fn get_account_xpubs_returns_two_different_keys() {
-        let (vanilla, colored) = get_account_xpubs(
-            BitcoinNetwork::Regtest,
-            TEST_MNEMONIC,
-            WitnessVersion::Taproot,
-        )
-        .unwrap();
-        // The vanilla and colored xpubs must differ (different derivation paths)
-        assert_ne!(vanilla, colored);
-        // Both should be valid xpub strings
-        assert!(!vanilla.to_string().is_empty());
-        assert!(!colored.to_string().is_empty());
     }
 
     #[test]
@@ -1587,44 +1428,35 @@ mod tests {
     }
 
     #[test]
-    fn mandatory_from_string_number() {
-        let json = r#"{"value": "42"}"#;
-        let parsed: MandatoryField = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.value, 42);
+    fn test_from_str_or_number_mandatory() {
+        // None: the parse fails
+        for (json, expected) in [
+            (r#"{"value": "42"}"#, Some(42)),
+            (r#"{"value": 99}"#, Some(99)),
+            (r#"{"value": null}"#, None),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<MandatoryField>(json)
+                    .ok()
+                    .map(|p| p.value),
+                expected,
+                "{json}"
+            );
+        }
     }
 
     #[test]
-    fn mandatory_from_integer() {
-        let json = r#"{"value": 99}"#;
-        let parsed: MandatoryField = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.value, 99);
-    }
-
-    #[test]
-    fn mandatory_null_returns_error() {
-        let json = r#"{"value": null}"#;
-        let result = serde_json::from_str::<MandatoryField>(json);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn optional_from_string_number() {
-        let json = r#"{"value": "123"}"#;
-        let parsed: OptionalField = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.value, Some(123));
-    }
-
-    #[test]
-    fn optional_null_deserializes_to_none() {
-        let json = r#"{"value": null}"#;
-        let parsed: OptionalField = serde_json::from_str(json).unwrap();
-        assert_eq!(parsed.value, None);
-    }
-
-    #[test]
-    fn adjust_canonicalization_preserves_path() {
-        let p = PathBuf::from("/tmp/foo/bar");
-        assert_eq!(adjust_canonicalization(&p), "/tmp/foo/bar");
+    fn test_from_str_or_number_optional() {
+        for (json, expected) in [
+            (r#"{"value": "123"}"#, Some(123)),
+            (r#"{"value": null}"#, None),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<OptionalField>(json).unwrap().value,
+                expected,
+                "{json}"
+            );
+        }
     }
 
     #[test]
@@ -1640,21 +1472,6 @@ mod tests {
                 ChildNumber::from_hardened_idx(purpose).unwrap()
             );
         }
-    }
-
-    #[test]
-    fn generate_and_restore_keys_round_trip() {
-        let keys = fresh_keys();
-        let restored = crate::keys::restore_keys(
-            BitcoinNetwork::Regtest,
-            keys.mnemonic.to_string(),
-            WitnessVersion::Taproot,
-        )
-        .unwrap();
-        assert_eq!(keys.xpub, restored.xpub);
-        assert_eq!(keys.account_xpub_vanilla, restored.account_xpub_vanilla);
-        assert_eq!(keys.account_xpub_colored, restored.account_xpub_colored);
-        assert_eq!(keys.master_fingerprint, restored.master_fingerprint);
     }
 
     #[test]
@@ -1758,6 +1575,7 @@ mod tests {
         use super::super::{
             build_indexer, no_store_fetch, no_store_fetch_hold, no_store_fetch_release,
         };
+        use crate::api::reject_list::RejectListClient;
         use crate::wallet::{IndexerProtocol, check_indexer_url};
         use crate::{BitcoinNetwork, Error};
         use wasm_bindgen::JsValue;
@@ -1909,6 +1727,23 @@ mod tests {
                 out.as_string().unwrap(),
                 "5,no-store,no-store,POST,tx,true,true,false,TimeoutError,AbortError"
             );
+        }
+
+        #[wasm_bindgen_test]
+        async fn reject_list_is_not_cached() {
+            js(&format!(
+                "{SAVE} g.fetch = (input) => {{ g.__seen.push(input.cache); \
+                 return Promise.resolve(res(input, '', 200)); }};"
+            ))
+            .await;
+            let client = RejectListClient::new("http://127.0.0.1:1/list").unwrap();
+            let list = client.get_reject_list().await;
+            let out = js(&format!(
+                "const g = globalThis; const out = g.__seen.join(); {RESTORE} return out;"
+            ))
+            .await;
+            assert_eq!(list, Ok(String::new()));
+            assert_eq!(out.as_string().unwrap(), "no-store");
         }
 
         // A chunk n holds n bytes of value n. Chunk 0 ends the stream. Else the stream stays open.

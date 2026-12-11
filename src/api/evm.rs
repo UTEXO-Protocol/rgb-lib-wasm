@@ -5,7 +5,7 @@ use reqwest::StatusCode;
 /// Selector of `getFundsInBlock(uint256,uint256)` on a bridge contract (`MinimalBridge`)
 const FUNDS_IN_BLOCK_SELECTOR: &str = "0x2ce06e2d";
 /// Selector of `circulatingSupply()` on a bridge contract (`MinimalBridge`)
-const CIRCULATING_SUPPLY_SELECTOR: &str = "0x9358928b";
+pub(crate) const CIRCULATING_SUPPLY_SELECTOR: &str = "0x9358928b";
 
 /// Selector of `length()` on a reject list contract (`IRgbRejectList`)
 pub(crate) const REJECT_LIST_LENGTH_SELECTOR: &str = "0x1f7b6d32";
@@ -44,26 +44,26 @@ pub(crate) struct EvmClient {
 
 fn strip_hex_prefix<'a>(value: &'a str, what: &str) -> Result<&'a str, Error> {
     value.strip_prefix("0x").ok_or_else(|| Error::Network {
-        details: format!("invalid EVM {what}: missing 0x prefix"),
+        details: format!("invalid EVM {what} {value}: missing 0x prefix"),
     })
 }
 
 fn parse_quantity(value: &str, what: &str) -> Result<u64, Error> {
     u64::from_str_radix(strip_hex_prefix(value, what)?, 16).map_err(|e| Error::Network {
-        details: format!("invalid EVM {what}: {e}"),
+        details: format!("invalid EVM {what} {value}: {e}"),
     })
-}
-
-fn parse_block_number(hex_block: &str) -> Result<u64, Error> {
-    parse_quantity(hex_block, "block number")
 }
 
 /// Decode the ABI word (32 bytes) at word `index` of the `0x`-prefixed hex `data`.
 fn abi_word(data: &str, index: usize) -> Result<[u8; 32], Error> {
     // slice bytes: a str slice can split a multi-byte char and panic
     let hex = strip_hex_prefix(data, "ABI data")?.as_bytes();
-    let start = index * 64;
-    let end = start + 64;
+    // the index can come from the data, as an array offset
+    let end = index
+        .checked_add(1)
+        .and_then(|words| words.checked_mul(64))
+        .ok_or_else(|| abi_error("word index out of range"))?;
+    let start = end - 64;
     if hex.len() < end {
         return Err(Error::Network {
             details: format!("ABI data too short: expected at least {end} hex chars"),
@@ -82,52 +82,7 @@ fn abi_word_u64(data: &str, index: usize) -> Result<Option<u64>, Error> {
     if word[..24].iter().any(|b| *b != 0) {
         return Ok(None);
     }
-    Ok(Some(u64::from_be_bytes(word[24..32].try_into().unwrap())))
-}
-
-/// An entry of a reject list kept by an EVM contract (`IRgbRejectList.Entry`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RejectListEntry {
-    pub opout: Opout,
-    /// Whether the opout is rejected (`true`) or allowed (`false`)
-    pub reject: bool,
-}
-
-/// The entries of a reject list kept by an EVM contract, in append order.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct RejectListLog {
-    /// All the entries, as of the latest block
-    pub entries: Vec<RejectListEntry>,
-    /// How many of the leading entries are in finalized blocks
-    pub finalized: usize,
-}
-
-impl RejectListLog {
-    /// The opouts currently rejected and allowed, as `(reject, allow)`.
-    ///
-    /// The latest finalized entry for an opout wins. A reject counts as soon as it is seen. An
-    /// allow counts only when it is finalized and no later entry rejects the opout.
-    pub(crate) fn decisions(&self) -> (HashSet<Opout>, HashSet<Opout>) {
-        let (finalized, pending) = self.entries.split_at(self.finalized);
-        let finalized = finalized
-            .iter()
-            .map(|e| (e.opout, e.reject))
-            .collect::<HashMap<_, _>>();
-        let mut reject = pending
-            .iter()
-            .filter(|e| e.reject)
-            .map(|e| e.opout)
-            .collect::<HashSet<_>>();
-        let mut allow = HashSet::new();
-        for (opout, rejected) in finalized {
-            if rejected {
-                reject.insert(opout);
-            } else if !reject.contains(&opout) {
-                allow.insert(opout);
-            }
-        }
-        (reject, allow)
-    }
+    Ok(word.last_chunk().copied().map(u64::from_be_bytes))
 }
 
 fn abi_error(details: &str) -> Error {
@@ -144,14 +99,24 @@ fn abi_word_u16(data: &str, index: usize) -> Result<u16, Error> {
 
 /// Decode the result of `entries(uint256,uint256)`, an ABI-encoded
 /// `(bytes32, uint16, uint16, bool)[]`: the array offset, its length, then four words per entry.
-fn decode_reject_list_entries(data: &str) -> Result<Vec<RejectListEntry>, Error> {
-    let offset = abi_word_u64(data, 0)?
+fn decode_reject_list_entries(data: &str) -> Result<Vec<EvmRejectListEntry>, Error> {
+    // check the offset and the length against the data size before they make an index
+    let words = strip_hex_prefix(data, "ABI data")?.len() / 64;
+    let len_index = abi_word_u64(data, 0)?
         .filter(|o| o % 32 == 0)
+        .and_then(|o| usize::try_from(o / 32).ok())
+        .filter(|i| *i < words)
         .ok_or_else(|| abi_error("bad array offset"))?;
-    let len_index = (offset / 32) as usize;
-    let len = abi_word_u64(data, len_index)?.ok_or_else(|| abi_error("bad array length"))?;
+    let len = abi_word_u64(data, len_index)?
+        .and_then(|l| usize::try_from(l).ok())
+        .filter(|l| {
+            l.checked_mul(4)
+                .and_then(|entry_words| entry_words.checked_add(len_index + 1))
+                .is_some_and(|end| end <= words)
+        })
+        .ok_or_else(|| abi_error("bad array length"))?;
     let mut entries = vec![];
-    for i in 0..len as usize {
+    for i in 0..len {
         let base = len_index + 1 + 4 * i;
         let opout = Opout {
             op: OpId::from(abi_word(data, base)?),
@@ -163,7 +128,10 @@ fn decode_reject_list_entries(data: &str) -> Result<Vec<RejectListEntry>, Error>
             Some(1) => true,
             _ => return Err(abi_error("bad bool")),
         };
-        entries.push(RejectListEntry { opout, reject });
+        entries.push(EvmRejectListEntry {
+            opout: opout.to_string(),
+            reject,
+        });
     }
     Ok(entries)
 }
@@ -295,6 +263,24 @@ impl EvmClient {
         Error::Network { details }
     }
 
+    /// Hide the value in `err` when the value repeats part of the RPC URL.
+    fn hide_node_value(&self, value: &str, what: &str, err: Error) -> Error {
+        if self.url_parts().iter().any(|p| value.contains(p.as_str())) {
+            Error::Network {
+                details: format!(
+                    "invalid EVM {what}: <value hidden: it holds part of the RPC URL>"
+                ),
+            }
+        } else {
+            err
+        }
+    }
+
+    /// Parse a quantity from the node. Hide the value when it repeats part of the RPC URL.
+    fn node_quantity(&self, value: &str, what: &str) -> Result<u64, Error> {
+        parse_quantity(value, what).map_err(|e| self.hide_node_value(value, what, e))
+    }
+
     fn null_result(method: &str) -> Error {
         Error::Network {
             details: format!("{method} returned null result"),
@@ -343,7 +329,7 @@ impl EvmClient {
 
     /// EIP-155 chain ID of the chain the node is on (`eth_chainId`).
     pub(crate) async fn chain_id(&self) -> Result<u64, Error> {
-        parse_quantity(
+        self.node_quantity(
             &self.rpc::<_, String>("eth_chainId", NO_PARAMS).await?,
             "chain ID",
         )
@@ -351,15 +337,23 @@ impl EvmClient {
 
     /// Number of the latest block (`eth_blockNumber`).
     pub(crate) async fn block_number(&self) -> Result<u64, Error> {
-        parse_block_number(&self.rpc::<_, String>("eth_blockNumber", NO_PARAMS).await?)
+        self.node_quantity(
+            &self.rpc::<_, String>("eth_blockNumber", NO_PARAMS).await?,
+            "block number",
+        )
     }
 
     /// Number of the latest finalized block.
     pub(crate) async fn finalized_block_number(&self) -> Result<u64, Error> {
-        let header: BlockHeader = self
-            .rpc("eth_getBlockByNumber", ("finalized", false))
-            .await?;
-        parse_block_number(&header.number)
+        let method = "eth_getBlockByNumber";
+        let header: Option<BlockHeader> = self
+            .try_rpc(method, ("finalized", false))
+            .await?
+            .map_err(|err| self.rpc_error(method, err))?;
+        let header = header.ok_or_else(|| Error::Network {
+            details: s!("the node reports no finalized block"),
+        })?;
+        self.node_quantity(&header.number, "block number")
     }
 
     /// Check that the node serves what confirming mints needs: the latest finalized block and the
@@ -371,7 +365,7 @@ impl EvmClient {
                 .map_err(|e| Error::InvalidEvmRpcUrl {
                     details: format!("cannot get the latest finalized block: {e}"),
                 })?;
-        self.eth_call(&EvmAddress::default(), s!("0x"), finalized_block)
+        self.eth_call(&EvmAddress::default(), s!("0x"), Some(finalized_block))
             .await
             .map_err(|e| Error::InvalidEvmRpcUrl {
                 details: format!(
@@ -392,7 +386,7 @@ impl EvmClient {
         contract: &EvmAddress,
         lock_id: &LockId,
         amount: u64,
-        block: u64,
+        block: Option<u64>,
     ) -> Result<Option<u64>, Error> {
         let data = format!(
             "{FUNDS_IN_BLOCK_SELECTOR}{}{amount:064x}",
@@ -405,7 +399,9 @@ impl EvmClient {
             return Ok(None);
         }
         // compare the exact hex length: trailing data is refused
-        if strip_hex_prefix(&result, "ABI data")?.len() != 64 {
+        let hex = strip_hex_prefix(&result, "ABI data")
+            .map_err(|e| self.hide_node_value(&result, "ABI data", e))?;
+        if hex.len() != 64 {
             return Err(abi_error("unexpected getFundsInBlock result size"));
         }
         // the record is the block plus one, zero means there is none
@@ -428,7 +424,7 @@ impl EvmClient {
     ) -> Result<MintLockStatus, Error> {
         Ok(
             match self
-                .funds_in_block(contract, lock_id, amount, finalized_block)
+                .funds_in_block(contract, lock_id, amount, Some(finalized_block))
                 .await?
             {
                 Some(block) if block < before_block => MintLockStatus::Confirmed,
@@ -451,9 +447,8 @@ impl EvmClient {
         amount: u64,
         before_block: u64,
     ) -> Result<bool, Error> {
-        let latest_block = self.block_number().await?;
         Ok(matches!(
-            self.funds_in_block(contract, lock_id, amount, latest_block).await?,
+            self.funds_in_block(contract, lock_id, amount, None).await?,
             Some(block) if block < before_block
         ))
     }
@@ -465,9 +460,8 @@ impl EvmClient {
         &self,
         contract: &EvmAddress,
     ) -> Result<Option<u64>, Error> {
-        let block = self.block_number().await?;
         let Some(result) = self
-            .eth_call_unless_reverted(contract, CIRCULATING_SUPPLY_SELECTOR.to_string(), block)
+            .eth_call_unless_reverted(contract, CIRCULATING_SUPPLY_SELECTOR.to_string(), None)
             .await?
         else {
             return Ok(None);
@@ -484,13 +478,20 @@ impl EvmClient {
             .ok_or_else(|| abi_error("circulating supply doesn't fit in a u64"))
     }
 
-    /// The parameters of an `eth_call` of `contract` with `data` as of `block`.
-    fn call_params(contract: &EvmAddress, data: String, block: u64) -> (CallObject, String) {
+    /// The `eth_call` parameters. A `block` of `None` reads at `latest`.
+    fn call_params(
+        contract: &EvmAddress,
+        data: String,
+        block: Option<u64>,
+    ) -> (CallObject, String) {
         let call = CallObject {
             to: contract.to_string(),
             data,
         };
-        (call, format!("0x{block:x}"))
+        (
+            call,
+            block.map_or_else(|| s!("latest"), |b| format!("0x{b:x}")),
+        )
     }
 
     /// Call `contract` with `data` as of `block`. Return `None` if the call reverts.
@@ -498,7 +499,7 @@ impl EvmClient {
         &self,
         contract: &EvmAddress,
         data: String,
-        block: u64,
+        block: Option<u64>,
     ) -> Result<Option<String>, Error> {
         let method = "eth_call";
         match self
@@ -516,7 +517,7 @@ impl EvmClient {
         &self,
         contract: &EvmAddress,
         data: String,
-        block: u64,
+        block: Option<u64>,
     ) -> Result<String, Error> {
         self.rpc("eth_call", Self::call_params(contract, data, block))
             .await
@@ -530,7 +531,11 @@ impl EvmClient {
         block: u64,
     ) -> Result<Option<u64>, Error> {
         let len_data = self
-            .eth_call(contract, REJECT_LIST_LENGTH_SELECTOR.to_string(), block)
+            .eth_call(
+                contract,
+                REJECT_LIST_LENGTH_SELECTOR.to_string(),
+                Some(block),
+            )
             .await?;
         if len_data == "0x" {
             return Ok(None);
@@ -547,7 +552,7 @@ impl EvmClient {
     pub(crate) async fn reject_list_entries(
         &self,
         contract: &EvmAddress,
-    ) -> Result<RejectListLog, Error> {
+    ) -> Result<EvmRejectList, Error> {
         let block = self.block_number().await?;
         let finalized_block = min(self.finalized_block_number().await?, block);
         // a contract deployed in a non-finalized block has no finalized entries
@@ -578,14 +583,15 @@ impl EvmClient {
         while start < len {
             let end = min(start.saturating_add(REJECT_LIST_PAGE_SIZE), len);
             let data = format!("{REJECT_LIST_ENTRIES_SELECTOR}{start:064x}{end:064x}");
-            let page = decode_reject_list_entries(&self.eth_call(contract, data, block).await?)?;
+            let page =
+                decode_reject_list_entries(&self.eth_call(contract, data, Some(block)).await?)?;
             if page.len() as u64 != end - start {
                 return Err(abi_error("unexpected reject list page size"));
             }
             entries.extend(page);
             start = end;
         }
-        Ok(RejectListLog {
+        Ok(EvmRejectList {
             entries,
             finalized: finalized_len as usize,
         })
@@ -606,9 +612,8 @@ pub(crate) struct MintClaimResolver {
 }
 
 impl MintClaimResolver {
-    /// Fetch the lock status of each of `claims` from the bridge at `location`, as of one finalized
-    /// block read once for all the claims. Fetch none when
-    /// the node is on another chain, which the claim resolution then reports.
+    /// Read the locks in order at one finalized block. Stop at the first expired lock.
+    /// Fetch none when the node is on another chain.
     pub(crate) async fn fetch(
         client: &EvmClient,
         location: &BridgeLocation,
@@ -635,12 +640,13 @@ impl MintClaimResolver {
             let status = client
                 .mint_lock_status(address, &lock_id, *amount, *before_block, finalized_block)
                 .await?;
-            if status == MintLockStatus::Expired {
-                resolver.expired.insert(*opid);
-            }
             resolver
                 .statuses
                 .insert((lock_id, *amount, *before_block), status);
+            if status == MintLockStatus::Expired {
+                resolver.expired.insert(*opid);
+                break;
+            }
         }
         Ok(resolver)
     }
@@ -676,6 +682,24 @@ impl ResolveClaim for MintClaimResolver {
     }
 }
 
+/// Refuse an offset or a length past the data. It runs on wasm32 too, where `usize` is 32 bits.
+#[cfg(test)]
+pub(crate) fn check_abi_bounds() {
+    for offset in [1u64 << 63, u64::MAX - 31, 96] {
+        let bad_offset = format!("0x{offset:064x}{:064x}", 0);
+        assert!(
+            matches!(decode_reject_list_entries(&bad_offset), Err(Error::Network { ref details }) if details.contains("bad array offset"))
+        );
+    }
+    for len in [1u64 << 62, u64::MAX, 1] {
+        let bad_len = format!("0x{:064x}{len:064x}", 32);
+        assert!(
+            matches!(decode_reject_list_entries(&bad_len), Err(Error::Network { ref details }) if details.contains("bad array length"))
+        );
+    }
+    assert!(abi_word("0x", usize::MAX).is_err());
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod tests {
     use super::*;
@@ -697,9 +721,9 @@ pub(crate) mod tests {
         }
     }
 
-    fn test_entry(b: u8, reject: bool) -> RejectListEntry {
-        RejectListEntry {
-            opout: test_opout(b),
+    pub(crate) fn test_entry(b: u8, reject: bool) -> EvmRejectListEntry {
+        EvmRejectListEntry {
+            opout: test_opout(b).to_string(),
             reject,
         }
     }
@@ -799,36 +823,10 @@ pub(crate) mod tests {
         }
         // a truncated page
         assert!(decode_reject_list_entries(&page[..page.len() - 64]).is_err());
+        check_abi_bounds();
         // a multi-byte char across a word boundary
         let page = format!("0x{:063x}é{:063x}", 32, 0);
         assert!(decode_reject_list_entries(&page).is_err());
-    }
-
-    #[test]
-    fn reject_list_decisions() {
-        let log = |entries: &[(u8, bool)], finalized: usize| RejectListLog {
-            entries: entries
-                .iter()
-                .map(|(b, reject)| test_entry(*b, *reject))
-                .collect(),
-            finalized,
-        };
-        let set = |bytes: &[u8]| bytes.iter().map(|b| test_opout(*b)).collect::<HashSet<_>>();
-
-        // the latest finalized entry wins
-        let (reject, allow) = log(&[(1, true), (2, false), (3, false), (3, true)], 4).decisions();
-        assert_eq!(reject, set(&[1, 3]));
-        assert_eq!(allow, set(&[2]));
-
-        // a non-finalized reject counts at once
-        let (reject, allow) = log(&[(2, false), (1, true), (2, true)], 1).decisions();
-        assert_eq!(reject, set(&[1, 2]));
-        assert!(allow.is_empty());
-
-        // a non-finalized allow does not count
-        let (reject, allow) = log(&[(1, true), (2, false), (1, false)], 1).decisions();
-        assert_eq!(reject, set(&[1]));
-        assert!(allow.is_empty());
     }
 
     #[test]
@@ -855,6 +853,17 @@ pub(crate) mod tests {
         assert!(
             matches!(result, Err(Error::Network { ref details }) if details == "eth_chainId error -32601: not found")
         );
+
+        // a value that holds no part of the URL is reported
+        let client = EvmClient::new("http://node.example/v3/PATHKEY");
+        assert!(matches!(
+            client.node_quantity("7a69", "chain ID"),
+            Err(Error::Network { ref details }) if details == "invalid EVM chain ID 7a69: missing 0x prefix"
+        ));
+        assert!(matches!(
+            client.node_quantity("0xzz", "chain ID"),
+            Err(Error::Network { ref details }) if details.starts_with("invalid EVM chain ID 0xzz: ")
+        ));
     }
 
     #[test]
@@ -915,7 +924,7 @@ pub(crate) mod tests {
         ));
         assert_eq!(
             read(&server).unwrap(),
-            RejectListLog {
+            EvmRejectList {
                 entries: all.iter().map(|(b, r)| test_entry(*b, *r)).collect(),
                 finalized: 1,
             }
@@ -1138,6 +1147,28 @@ pub(crate) mod tests {
                 "{result:?}"
             );
         }
+        // an ABI result is not reported
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("POST", mockito::Matcher::Any)
+            .with_body(r#"{"jsonrpc":"2.0","id":1,"result":"PATHKEY"}"#)
+            .expect(1)
+            .create();
+        let url = format!(
+            "http://USERKEY:PASSKEY@{}/v3/PATHKEY?key=QUERYKEY",
+            server.host_with_port()
+        );
+        let result = block_on(EvmClient::new(&url).funds_in_block(
+            &EvmAddress::default(),
+            &LockId::from([1u8; 32]),
+            7,
+            None,
+        ));
+        mock.assert();
+        assert!(
+            matches!(result, Err(Error::Network { ref details }) if !details.contains("PATHKEY")),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -1184,11 +1215,17 @@ pub(crate) mod tests {
                 if details.contains("cannot read the state") && details.ends_with("missing trie node")),
             "{result:?}"
         );
+        let result = check(r#""result":null"#, no_code, 0);
+        assert!(
+            matches!(result, Err(Error::InvalidEvmRpcUrl { ref details })
+                if details.contains("the node reports no finalized block")),
+            "{result:?}"
+        );
         check(finalized, no_code, 1).unwrap();
     }
 
     /// The `getFundsInBlock` call data for the lock with ID `lock_id` and `amount`.
-    fn funds_in_call(lock_id: &LockId, amount: u64) -> String {
+    pub(crate) fn funds_in_call(lock_id: &LockId, amount: u64) -> String {
         format!(
             "{FUNDS_IN_BLOCK_SELECTOR}{}{amount:064x}",
             hex::encode(lock_id.to_byte_array())
@@ -1196,9 +1233,9 @@ pub(crate) mod tests {
     }
 
     /// Mock an `eth_call` at `block` with the given call `data`, expected `hits` times.
-    fn mock_eth_call_hits(
+    pub(crate) fn mock_eth_call_hits(
         server: &mut mockito::Server,
-        block: u64,
+        block: &str,
         data: &str,
         result: &str,
         hits: usize,
@@ -1206,7 +1243,7 @@ pub(crate) mod tests {
         server
             .mock("POST", "/")
             .match_body(mockito::Matcher::PartialJsonString(format!(
-                r#"{{"method":"eth_call","params":[{{"data":"{data}"}},"0x{block:x}"]}}"#
+                r#"{{"method":"eth_call","params":[{{"data":"{data}"}},"{block}"]}}"#
             )))
             .with_body(format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{result}"}}"#))
             .expect(hits)
@@ -1220,10 +1257,13 @@ pub(crate) mod tests {
         let funds_in_block = |result: &str| {
             let mut server = mockito::Server::new();
             let call =
-                mock_eth_call_hits(&mut server, 0x10, &funds_in_call(&lock_id, 7), result, 1);
-            let block = block_on(
-                EvmClient::new(&server.url()).funds_in_block(&contract, &lock_id, 7, 0x10),
-            );
+                mock_eth_call_hits(&mut server, "0x10", &funds_in_call(&lock_id, 7), result, 1);
+            let block = block_on(EvmClient::new(&server.url()).funds_in_block(
+                &contract,
+                &lock_id,
+                7,
+                Some(0x10),
+            ));
             call.assert();
             block
         };
@@ -1248,9 +1288,12 @@ pub(crate) mod tests {
                 )))
                 .with_body(format!(r#"{{"jsonrpc":"2.0","id":1,"error":{error}}}"#))
                 .create();
-            let block = block_on(
-                EvmClient::new(&server.url()).funds_in_block(&contract, &lock_id, 7, 0x10),
-            );
+            let block = block_on(EvmClient::new(&server.url()).funds_in_block(
+                &contract,
+                &lock_id,
+                7,
+                Some(0x10),
+            ));
             call.assert();
             block
         };
@@ -1279,7 +1322,7 @@ pub(crate) mod tests {
             let mut server = mockito::Server::new();
             let call = mock_eth_call_hits(
                 &mut server,
-                0x20,
+                "0x20",
                 &funds_in_call(&lock_id, 7),
                 &format!("0x{record:064x}"),
                 1,
@@ -1308,17 +1351,22 @@ pub(crate) mod tests {
     #[test]
     fn circulating_supply() {
         let contract = EvmAddress::default();
-        // the latest block is 0x10 and the finalized block is 0x20, which is never read
         let supply_of = |result: &str| {
             let mut server = mockito::Server::new();
             let latest = mock_rpc(
                 &mut server,
                 r#"{"method":"eth_blockNumber"}"#,
                 r#""result":"0x10""#,
-            );
+            )
+            .expect(0);
             let finalized = mock_finalized_block(&mut server, 0x20).expect(0);
-            let call =
-                mock_eth_call_hits(&mut server, 0x10, CIRCULATING_SUPPLY_SELECTOR, result, 1);
+            let call = mock_eth_call_hits(
+                &mut server,
+                "latest",
+                CIRCULATING_SUPPLY_SELECTOR,
+                result,
+                1,
+            );
             let supply = block_on(EvmClient::new(&server.url()).circulating_supply(&contract));
             latest.assert();
             finalized.assert();
@@ -1345,7 +1393,8 @@ pub(crate) mod tests {
             &mut server,
             r#"{"method":"eth_blockNumber"}"#,
             r#""result":"0x10""#,
-        );
+        )
+        .expect(0);
         let call = mock_rpc(
             &mut server,
             r#"{"method":"eth_call"}"#,
@@ -1355,6 +1404,41 @@ pub(crate) mod tests {
         latest.assert();
         call.assert();
         assert_eq!(supply.unwrap(), None);
+    }
+
+    #[test]
+    fn mint_lock_recorded_reads_latest() {
+        let contract = EvmAddress::default();
+        let lock_id = LockId::from([1u8; 32]);
+        let recorded = |before_block: u64| {
+            let mut server = mockito::Server::new();
+            let block_number = mock_rpc(
+                &mut server,
+                r#"{"method":"eth_blockNumber"}"#,
+                r#""result":"0x10""#,
+            )
+            .expect(0);
+            // the lock is in block 0x11
+            let call = mock_eth_call_hits(
+                &mut server,
+                "latest",
+                &funds_in_call(&lock_id, 7),
+                &format!("0x{:064x}", 0x12),
+                1,
+            );
+            let recorded = block_on(EvmClient::new(&server.url()).mint_lock_recorded(
+                &contract,
+                &lock_id,
+                7,
+                before_block,
+            ))
+            .unwrap();
+            call.assert();
+            block_number.assert();
+            recorded
+        };
+        assert!(recorded(0x12));
+        assert!(!recorded(0x11));
     }
 
     #[test]
@@ -1379,6 +1463,8 @@ pub(crate) mod tests {
             claim(8, 0x30),
             claim_in(other_witness_id, 7, 0x30),
             claim(7, 0x11),
+            // after the expired lock: not fetched
+            claim(9, 0x30),
         ];
         // the lock of 7 recorded in block 0x11, read as of the finalized block 0x20
         let mut server = mockito::Server::new();
@@ -1391,21 +1477,21 @@ pub(crate) mod tests {
         let finalized = mock_finalized_block(&mut server, 0x20);
         let record = mock_eth_call_hits(
             &mut server,
-            0x20,
+            "0x20",
             &funds_in_call(&lock_id, 7),
             &format!("0x{:064x}", 0x12),
             2,
         );
         let no_record = mock_eth_call_hits(
             &mut server,
-            0x20,
+            "0x20",
             &funds_in_call(&lock_id, 8),
             &format!("0x{:064x}", 0),
             1,
         );
         let other_tx_no_record = mock_eth_call_hits(
             &mut server,
-            0x20,
+            "0x20",
             &funds_in_call(&LockId::with(opid, other_witness_id), 7),
             &format!("0x{:064x}", 0),
             1,
@@ -1427,7 +1513,7 @@ pub(crate) mod tests {
         other_tx_no_record.assert();
         // a claim not fetched is an issue
         assert!(matches!(
-            resolver.is_confirmed(&location, &claim(9, 0x30)),
+            resolver.is_confirmed(&location, &claims[4]),
             Err(ClaimResolverError::ResolverIssue(_))
         ));
 

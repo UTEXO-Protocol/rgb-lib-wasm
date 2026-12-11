@@ -5,6 +5,7 @@ use super::*;
 pub(crate) mod inspection;
 #[cfg(feature = "esplora")]
 pub(crate) mod spv;
+pub(crate) mod validation;
 
 pub use inspection::{
     BundleFilter, ConsignmentInspection, Opout, RgbBridgeLocationInfo, RgbEvmContractInfo,
@@ -12,9 +13,158 @@ pub use inspection::{
     RgbRejectListInfo, RgbTransitionInfo, TransitionGlobal, TransitionMetadata,
     inspect_consignment, inspect_fascia,
 };
-pub(crate) use inspection::{bundle_info, fascia_inspection, parse_fascia};
+pub(crate) use inspection::{
+    BundleSelection, bundle_info, check_bundle_scripts, check_bundle_structure,
+    consignment_inspection, fascia_inspection, parse_fascia,
+};
 #[cfg(feature = "esplora")]
 pub use spv::{SpvProofFill, WitnessWithoutProof, fill_spv_proofs};
+#[cfg(feature = "esplora")]
+pub use validation::validate_consignment;
+pub use validation::{
+    ConsignmentValidation, EvmRejectList, EvmRejectListEntry, RejectListSource, ResolveRejectList,
+    ValidatedWitness, ValidationOptions, ValidationWarning, WitnessValidationStatus,
+    validate_consignment_with_resolver,
+};
+
+/// Indexer the wallet connects to. See [`OnlineOptions::indexer_config`](crate::wallet::OnlineOptions::indexer_config).
+#[cfg(feature = "esplora")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub enum IndexerConfig {
+    /// An indexer implementing the esplora protocol.
+    Esplora {
+        /// URL of the esplora server
+        url: String,
+    },
+}
+
+#[cfg(feature = "esplora")]
+impl IndexerConfig {
+    /// URL of the indexer.
+    pub fn url(&self) -> &str {
+        match self {
+            Self::Esplora { url } => url,
+        }
+    }
+
+    /// Protocol the indexer speaks.
+    pub fn protocol(&self) -> IndexerProtocol {
+        match self {
+            Self::Esplora { .. } => IndexerProtocol::Esplora,
+        }
+    }
+}
+
+/// Indexer protocol
+#[cfg(feature = "esplora")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub enum IndexerProtocol {
+    /// An indexer implementing the esplora protocol
+    Esplora,
+}
+
+#[cfg(feature = "esplora")]
+impl fmt::Display for IndexerProtocol {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+/// Supported Bitcoin networks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub enum BitcoinNetwork {
+    /// Bitcoin's mainnet
+    Mainnet,
+    /// Bitcoin's testnet3
+    Testnet,
+    /// Bitcoin's testnet4
+    Testnet4,
+    /// Bitcoin's default signet
+    Signet,
+    /// Bitcoin's regtest
+    Regtest,
+    /// Bitcoin's custom signet
+    SignetCustom,
+}
+
+impl fmt::Display for BitcoinNetwork {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl FromStr for BitcoinNetwork {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s.to_lowercase().as_str() {
+            "mainnet" | "bitcoin" => BitcoinNetwork::Mainnet,
+            "testnet" | "testnet3" => BitcoinNetwork::Testnet,
+            "testnet4" => BitcoinNetwork::Testnet4,
+            "regtest" => BitcoinNetwork::Regtest,
+            "signet" => BitcoinNetwork::Signet,
+            "signetcustom" => BitcoinNetwork::SignetCustom,
+            _ => {
+                return Err(Error::InvalidBitcoinNetwork {
+                    network: s.to_string(),
+                });
+            }
+        })
+    }
+}
+
+impl TryFrom<ChainNet> for BitcoinNetwork {
+    type Error = Error;
+
+    fn try_from(x: ChainNet) -> Result<Self, Self::Error> {
+        match x {
+            ChainNet::BitcoinMainnet => Ok(BitcoinNetwork::Mainnet),
+            ChainNet::BitcoinTestnet3 => Ok(BitcoinNetwork::Testnet),
+            ChainNet::BitcoinTestnet4 => Ok(BitcoinNetwork::Testnet4),
+            ChainNet::BitcoinSignet => Ok(BitcoinNetwork::Signet),
+            ChainNet::BitcoinRegtest => Ok(BitcoinNetwork::Regtest),
+            ChainNet::BitcoinSignetCustom => Ok(BitcoinNetwork::SignetCustom),
+            _ => Err(Error::UnsupportedLayer1 {
+                layer_1: x.layer1().to_string(),
+            }),
+        }
+    }
+}
+
+impl From<BitcoinNetwork> for bitcoin::Network {
+    fn from(x: BitcoinNetwork) -> bitcoin::Network {
+        match x {
+            BitcoinNetwork::Mainnet => bitcoin::Network::Bitcoin,
+            BitcoinNetwork::Testnet => bitcoin::Network::Testnet,
+            BitcoinNetwork::Testnet4 => bitcoin::Network::Testnet4,
+            BitcoinNetwork::Signet => bitcoin::Network::Signet,
+            BitcoinNetwork::Regtest => bitcoin::Network::Regtest,
+            BitcoinNetwork::SignetCustom => bitcoin::Network::Signet,
+        }
+    }
+}
+
+impl From<BitcoinNetwork> for NetworkKind {
+    fn from(x: BitcoinNetwork) -> Self {
+        match x {
+            BitcoinNetwork::Mainnet => Self::Main,
+            _ => Self::Test,
+        }
+    }
+}
+
+impl From<BitcoinNetwork> for ChainNet {
+    fn from(x: BitcoinNetwork) -> ChainNet {
+        match x {
+            BitcoinNetwork::Mainnet => ChainNet::BitcoinMainnet,
+            BitcoinNetwork::Testnet => ChainNet::BitcoinTestnet3,
+            BitcoinNetwork::Testnet4 => ChainNet::BitcoinTestnet4,
+            BitcoinNetwork::Signet => ChainNet::BitcoinSignet,
+            BitcoinNetwork::Regtest => ChainNet::BitcoinRegtest,
+            BitcoinNetwork::SignetCustom => ChainNet::BitcoinSignetCustom,
+        }
+    }
+}
 
 /// Bitcoin transaction outpoint.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
@@ -174,12 +324,24 @@ impl Invoice {
                     });
                 }
             },
-            Some(AssetSchema::Nia) => {
+            Some(AssetSchema::Nia) | Some(AssetSchema::Cfa) => {
                 match (decoded.assignment_state, assignment_name.as_deref()) {
                     (Some(InvoiceState::Amount(v)), Some(RGB_STATE_ASSET_OWNER) | None) => {
                         Assignment::Fungible(v.value())
                     }
                     (None, Some(RGB_STATE_ASSET_OWNER) | None) => Assignment::Fungible(0),
+                    (_, _) => {
+                        return Err(Error::InvalidInvoice {
+                            details: s!("invalid assignment"),
+                        });
+                    }
+                }
+            }
+            Some(AssetSchema::Uda) => {
+                match (decoded.assignment_state, assignment_name.as_deref()) {
+                    (Some(InvoiceState::Data(_)) | None, Some(RGB_STATE_ASSET_OWNER) | None) => {
+                        Assignment::NonFungible
+                    }
                     (_, _) => {
                         return Err(Error::InvalidInvoice {
                             details: s!("invalid assignment"),
@@ -382,6 +544,43 @@ mod tests {
             invoice_data.assignment_name.as_deref(),
             Some(RGB_STATE_MINT_RIGHT)
         );
+
+        let b = BLINDED_RECIPIENT_ID;
+        let cfa = SchemaId::from_str(SCHEMA_ID_CFA).unwrap();
+        let uda = SchemaId::from_str(SCHEMA_ID_UDA).unwrap();
+        let (f1, f0, nf) = (
+            Some(Assignment::Fungible(1)),
+            Some(Assignment::Fungible(0)),
+            Some(Assignment::NonFungible),
+        );
+        for (schema, state, query, expected) in [
+            (cfa, "ae", "?assignment_name=assetOwner", f1.clone()),
+            (cfa, "ae", "", f1),
+            (cfa, "~", "", f0),
+            (cfa, "~", "?assignment_name=inflationAllowance", None),
+            (uda, "1@0", "?assignment_name=assetOwner", nf.clone()),
+            (uda, "1@0", "", nf.clone()),
+            (uda, "~", "?assignment_name=assetOwner", nf.clone()),
+            (uda, "~", "", nf),
+            (uda, "~", "?assignment_name=inflationAllowance", None),
+            (uda, "ae", "", None),
+        ] {
+            let invoice = format!("rgb:~/{schema:-#}/{state}/{b}{query}");
+            let result = Invoice::new(invoice.clone());
+            match expected {
+                Some(assignment) => {
+                    assert_eq!(
+                        result.unwrap().invoice_data().assignment,
+                        assignment,
+                        "{invoice}"
+                    )
+                }
+                None => assert!(
+                    matches!(result, Err(Error::InvalidInvoice { ref details }) if details == "invalid assignment"),
+                    "{invoice}: {result:?}"
+                ),
+            }
+        }
 
         let result = Invoice::new(s!("invalid"));
         assert!(matches!(result, Err(Error::InvalidInvoice { details: _ })));

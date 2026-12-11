@@ -8,21 +8,17 @@ const SCHEMAS_SUPPORTING_INFLATION: [database::enums::AssetSchema; 1] = [AssetSc
 const SCHEMAS_SUPPORTING_BURN: [database::enums::AssetSchema; 2] =
     [AssetSchema::Ifa, AssetSchema::Bfa];
 
-const TRANSFER_DATA_FILE: &str = "transfer_data.txt";
-
 pub(crate) const UTXO_SIZE: u32 = 1000;
 pub(crate) const UTXO_NUM: u8 = 5;
 
 pub(crate) const MIN_FEE_RATE: u64 = 1;
 
-// how long a begun operation with no saved transfer and no expiration of its own keeps its inputs
-// reserved
-pub(crate) const DURATION_SEND_TRANSFER: i64 = 3600;
+/// How long FastSync watches the scripts of a dropped TX, in case the indexer reports it again.
+/// This is the default mempool expiry of Bitcoin Core.
+pub(crate) const DROPPED_TX_WATCH_SECS: u64 = 14 * 24 * 60 * 60;
 
 pub(crate) const MIN_BLOCK_ESTIMATION: u16 = 1;
 pub(crate) const MAX_BLOCK_ESTIMATION: u16 = 1008;
-
-const FASCIA_MAX_LEN: usize = amplify::confinement::U32;
 
 #[cfg(test)]
 thread_local! {
@@ -40,6 +36,9 @@ thread_local! {
         const { std::cell::RefCell::new(0) };
     // test mock: keep a processed receive in WaitingCounterparty with no ACK
     pub(crate) static MOCK_ACK_PENDING: std::cell::RefCell<bool> =
+        const { std::cell::RefCell::new(false) };
+    // test mock: fail the next broadcast with an error that is not a fee error
+    pub(crate) static MOCK_BROADCAST_FAIL: std::cell::RefCell<bool> =
         const { std::cell::RefCell::new(false) };
 }
 
@@ -114,29 +113,6 @@ struct BeginOperationData {
 enum PrepareTransferPsbtResult {
     Retry,
     Success(BeginOperationData),
-}
-
-type TransferEndData = (
-    Psbt,
-    String,
-    PathBuf,
-    InfoBatchTransfer,
-    BTreeMap<String, InfoAssetTransfer>,
-);
-
-/// Collection of different RGB assignments.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AssignmentsCollection {
-    /// Fungible assignments
-    pub fungible: u64,
-    /// Non-fungible assignments
-    pub non_fungible: bool,
-    /// Inflation assignments
-    pub inflation: u64,
-    /// Link right assignment
-    pub link: bool,
-    /// Mint rights
-    pub mint: u64,
 }
 
 impl AssignmentsCollection {
@@ -216,13 +192,6 @@ impl AssignmentsCollection {
         }
         true
     }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-struct AssetSpend {
-    txo_map: HashMap<i32, Outpoint>,
-    assignments_collected: AssignmentsCollection,
-    input_btc_amt: u64,
 }
 
 /// The UTXOs selected as inputs of an operation, with the number and the total amount of the
@@ -449,6 +418,7 @@ pub struct BurnBeginResult {
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct BurnDetails {
     /// Strict-encoded fascia, for inspection
+    #[serde(serialize_with = "serialize_bytes")]
     pub fascia: Vec<u8>,
     /// Minimum confirmations for the operation
     pub min_confirmations: u8,
@@ -475,6 +445,7 @@ pub struct LinkBeginResult {
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct LinkDetails {
     /// Strict-encoded fascia, for inspection
+    #[serde(serialize_with = "serialize_bytes")]
     pub fascia: Vec<u8>,
     /// Minimum confirmations for the operation
     pub min_confirmations: u8,
@@ -499,6 +470,7 @@ pub struct InflateBeginResult {
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct InflateDetails {
     /// Strict-encoded fascia, for inspection
+    #[serde(serialize_with = "serialize_bytes")]
     pub fascia: Vec<u8>,
     /// Minimum confirmations for the operation
     pub min_confirmations: u8,
@@ -523,6 +495,7 @@ pub struct MintBeginResult {
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct MintDetails {
     /// Strict-encoded fascia, for inspection
+    #[serde(serialize_with = "serialize_bytes")]
     pub fascia: Vec<u8>,
     /// Minimum confirmations for the operation
     pub min_confirmations: u8,
@@ -549,6 +522,7 @@ pub struct SendBeginResult {
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct SendDetails {
     /// Strict-encoded fascia, for inspection
+    #[serde(serialize_with = "serialize_bytes")]
     pub fascia: Vec<u8>,
     /// Minimum confirmations for the operation
     pub min_confirmations: u8,
@@ -558,212 +532,15 @@ pub struct SendDetails {
     pub is_donation: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct BtcChange {
-    vout: u32,
-    amount: u64,
-}
-
-// map txo idx to assignments
-type TxoAssignments = HashMap<i32, Vec<Assignment>>;
-
-#[derive(Clone, Deserialize, Serialize)]
-pub(crate) struct InfoBatchTransfer {
-    btc_change: Option<BtcChange>,
-    /// Allocations moved along by spending their UTXO, by asset ID and spent TXO idx, each with
-    /// where it goes
-    extra_allocations: ExtraAllocations,
-    donation: bool,
-    min_confirmations: u8,
-    expiration_timestamp: Option<i64>,
-    entropy: u64,
-    /// the key of the operation, one per operation and shared across all recipients
-    operation_secret_key: Option<Vec<u8>>,
-    /// the sender's own proxy endpoint, where the recipients post their ACK
-    sender_transport_endpoint: Option<String>,
-    /// BIP-174 bytes of the unsigned PSBT the _begin step returns
-    unsigned_psbt: Option<Vec<u8>>,
-}
-
-impl std::fmt::Debug for InfoBatchTransfer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InfoBatchTransfer")
-            .field("btc_change", &self.btc_change)
-            .field("extra_allocations", &self.extra_allocations)
-            .field("donation", &self.donation)
-            .field("min_confirmations", &self.min_confirmations)
-            .field("expiration_timestamp", &self.expiration_timestamp)
-            .field("entropy", &self.entropy)
-            .field(
-                "operation_secret_key",
-                &self.operation_secret_key.as_ref().map(|_| crate::REDACTED),
-            )
-            .field("sender_transport_endpoint", &self.sender_transport_endpoint)
-            .finish()
-    }
-}
-
-/// Where the reject list of an asset is kept.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) enum RejectListSource {
-    /// A list of opouts served at a URL
-    Url(String),
-    /// A list kept by an `IRgbRejectList` EVM contract
-    Evm(EvmContract),
-}
-
-impl From<RejectListLocation> for RejectListSource {
-    fn from(location: RejectListLocation) -> Self {
-        match location {
-            RejectListLocation::Url(url) => Self::Url(url.to_string()),
-            RejectListLocation::Evm(contract) => Self::Evm(contract),
-        }
-    }
-}
-
 /// The reject and allow opouts of each reject list fetched by an operation.
-type RejectLists = HashMap<RejectListSource, (HashSet<Opout>, HashSet<Opout>)>;
-
-/// Return where the reject list of the asset is published, if any.
-/// The genesis is already validated, so an invalid global is an internal error.
-fn genesis_reject_list_source_validated(
-    asset_schema: AssetSchema,
-    genesis: &Genesis,
-) -> Result<Option<RejectListSource>, Error> {
-    let global = |global_type: GlobalStateType| {
-        genesis
-            .globals
-            .get(&global_type)
-            .and_then(|values| values.first())
-            .map(|value| value.to_inner())
-    };
-    let source = match asset_schema {
-        AssetSchema::Bfa => global(GS_REJECT_LIST)
-            .map(RejectListLocation::from_strict_serialized)
-            .transpose()
-            .map(|location| location.map(RejectListSource::from)),
-        AssetSchema::Ifa => global(GS_REJECT_LIST_URL)
-            .map(RejectListUrl::from_strict_serialized)
-            .transpose()
-            .map(|url| url.map(|url| RejectListSource::Url(url.to_string()))),
-        AssetSchema::Nia => Ok(None),
-    };
-    source.map_err(|e| Error::Internal {
-        details: format!("invalid reject list in a validated genesis: {e}"),
-    })
-}
-
-/// Whether an opout the reject list rejects is on an unshielded path, caching each operation.
-fn history_rejected(
-    ops_dag: &OpsDag,
-    reject_opouts: &HashSet<Opout>,
-    allow_opouts: &HashSet<Opout>,
-    start: NodeIndex,
-    rejected: &mut HashMap<NodeIndex, bool>,
-) -> bool {
-    // Depth first. An operation settles after the operations it spends from.
-    let mut stack = vec![start];
-    while let Some(&node) = stack.last() {
-        if rejected.contains_key(&node) {
-            stack.pop();
-            continue;
-        }
-        let base = stack.len();
-        let mut node_rejected = false;
-        for (spent_opout, parent) in ops_dag.spent_opouts(node) {
-            // An allow opout shields this branch.
-            if allow_opouts.contains(&spent_opout) {
-                continue;
-            }
-            if reject_opouts.contains(&spent_opout) || rejected.get(&parent) == Some(&true) {
-                node_rejected = true;
-                break;
-            }
-            if !rejected.contains_key(&parent) {
-                stack.push(parent);
-            }
-        }
-        if node_rejected {
-            stack.truncate(base);
-        } else if stack.len() > base {
-            // Settle the parents first, then come back.
-            continue;
-        }
-        rejected.insert(node, node_rejected);
-        stack.pop();
-    }
-    rejected[&start]
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-struct AssetInfo {
-    contract_id: ContractId,
-    schema: AssetSchema,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub(crate) struct InfoAssetTransfer {
-    asset_info: AssetInfo,
-    recipients: Vec<LocalRecipient>,
-    asset_spend: AssetSpend,
-    original_assignments_needed: AssignmentsCollection,
-    assignments_needed: AssignmentsCollection,
-    assignments_spent: TxoAssignments,
-    main_transition: TypeOfTransition,
-    burn_reason: Option<BurnReason>,
-    /// External chain block the lock of a mint has to be included before
-    before_block: Option<u64>,
-    /// Contract a link links the asset to
-    linked_to_contract: Option<ContractId>,
-    beneficiaries_witness: Vec<ExplicitSeal<RgbTxid>>,
-    beneficiaries_blinded: Vec<SecretSeal>,
-    /// Where each allocation of the change of the asset goes
-    change_destinations: Vec<(Assignment, ChangeDestination)>,
-}
-
-/// Where an allocation moved to the RGB change of an operation goes.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
-pub(crate) enum ChangeDestination {
-    /// The new Bitcoin output created by the operation to hold RGB change
-    BtcChange,
-    /// A pre-existing UTXO
-    Utxo(Outpoint),
-}
-
-// asset ID -> spent TXO idx -> moved allocations, each with where it goes
-type ExtraAllocations = HashMap<String, HashMap<i32, Vec<(Assignment, ChangeDestination)>>>;
-
-impl InfoAssetTransfer {
-    /// OpIds of the transitions to explicitly request when consigning from `fascia`: a burn or a
-    /// link has no beneficiary, so its transition is selected by OpId, while the others are
-    /// selected by their beneficiaries
-    fn requested_opids(&self, fascia: &Fascia) -> Vec<OpId> {
-        let transition_type = match self.main_transition {
-            TypeOfTransition::Burn => TS_BURN,
-            TypeOfTransition::Link => TS_LINK,
-            _ => return vec![],
-        };
-        fascia
-            .bundles()
-            .get(&self.asset_info.contract_id)
-            .map(|bundle| {
-                bundle
-                    .known_transitions
-                    .iter()
-                    .filter(|kt| kt.transition.transition_type == transition_type)
-                    .map(|kt| kt.opid)
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-}
+type RejectLists = HashMap<RejectListSource, RejectList>;
 
 /// The outcome of [`Wallet::_resolve_claims`].
 enum ClaimsResolution {
     /// The consignment has no claims to resolve
     NoClaims,
     /// No usable EVM RPC endpoint for the chain of the bridge: retry later
-    Retry,
+    Retry(Error),
     /// The claims were resolved, except the `unconfirmed` ones
     Resolved {
         evm_client: EvmClient,
@@ -773,26 +550,7 @@ enum ClaimsResolution {
     },
 }
 
-/// In-memory storage for transfer artifacts (replaces filesystem directories).
-#[derive(Clone, Default, Deserialize, Serialize)]
-pub(crate) struct TransferArtifacts {
-    pub(crate) batch_info: Option<InfoBatchTransfer>,
-    pub(crate) asset_infos: BTreeMap<String, InfoAssetTransfer>,
-    pub(crate) consignment_bytes: HashMap<String, Vec<u8>>,
-    /// Signed TX of an outgoing transfer (consensus-encoded), saved to broadcast it once the transfer is accepted
-    pub(crate) signed_tx: Option<Vec<u8>>,
-    pub(crate) inputs: Vec<Outpoint>,
-    pub(crate) expiration: i64,
-    pub(crate) fascia: Option<Vec<u8>>,
-}
-
 impl TransferArtifacts {
-    fn fascia(&self) -> Result<Fascia, Error> {
-        fascia_from_bytes(self.fascia.clone().ok_or(Error::Internal {
-            details: s!("missing fascia in transfer artifacts"),
-        })?)
-    }
-
     /// Whether the main transition of every asset transfer of these artifacts is accepted.
     fn is_operation(&self, is_main_transition: impl Fn(&TypeOfTransition) -> bool) -> bool {
         !self.asset_infos.is_empty()
@@ -818,15 +576,8 @@ async fn get_ack_signed(
         .await
 }
 
-fn fascia_from_bytes(fascia_bytes: Vec<u8>) -> Result<Fascia, Error> {
-    Fascia::from_strict_serialized::<FASCIA_MAX_LEN>(Confined::try_from(fascia_bytes).map_err(
-        |e| Error::Internal {
-            details: e.to_string(),
-        },
-    )?)
-    .map_err(|e| Error::Internal {
-        details: e.to_string(),
-    })
+pub(crate) fn tx_inputs(tx: &BdkTransaction) -> Vec<Outpoint> {
+    tx.input.iter().map(|i| i.previous_output.into()).collect()
 }
 
 fn decode_signed_tx(tx_bytes: &[u8]) -> Result<BdkTransaction, Error> {
@@ -864,20 +615,107 @@ pub(crate) fn paying_mint_opid(
         .map(|kt| kt.opid)
 }
 
-/// Whether a consignment makes claims that its schema does not support.
-pub(crate) fn unsupported_claims(
-    asset_schema: AssetSchema,
-    pending: &mut PendingConsignment<true>,
-) -> bool {
-    !asset_schema.supports_mint() && pending.pending().unresolved_claims().next().is_some()
+/// Prefetch the SPV proof headers. Prefetch the status of each witness without a valid proof,
+/// except `skip`. Keep each failed lookup for the validator to report.
+pub(crate) async fn prefetch_proven(
+    indexer: &Indexer,
+    chain_net: ChainNet,
+    candidates: impl IntoIterator<Item = (RgbTxid, Option<SpvProof>)>,
+    skip: Option<RgbTxid>,
+) -> Result<PreFetchResolver, Error> {
+    let layer1 = chain_net.layer1();
+    let mut cache = HashMap::new();
+    let mut headers = HashMap::new();
+    let mut tx_errors = HashMap::new();
+    let mut header_errors = HashMap::new();
+    for (id, proof) in candidates {
+        if let Some(proof) = proof {
+            let height = proof.block_height;
+            if !headers.contains_key(&height) && !header_errors.contains_key(&height) {
+                match indexer.get_block_header(height).await {
+                    Ok(header) => {
+                        headers.insert(height, header);
+                    }
+                    Err(Error::Aborted) => return Err(Error::Aborted),
+                    Err(e) => {
+                        header_errors.insert(
+                            height,
+                            WitnessResolverError::ResolverIssue(None, e.to_string()),
+                        );
+                    }
+                }
+            }
+            // the validator reports a failed header lookup and does not fetch the TX
+            if header_errors.contains_key(&height) {
+                continue;
+            }
+            if matches!(
+                proof.verified_pos(id, &headers[&height], layer1),
+                Ok(Some(_))
+            ) {
+                continue;
+            }
+        }
+        if Some(id) == skip {
+            continue;
+        }
+        match witness_status(indexer, id).await? {
+            Ok(status) => {
+                cache.insert(id, status);
+            }
+            Err(e) => {
+                tx_errors.insert(id, e);
+            }
+        }
+    }
+    Ok(PreFetchResolver::new(cache, chain_net)
+        .with_headers(headers)
+        .with_lookup_errors(tx_errors, header_errors))
 }
 
-/// Whether a received mint pays what the invoice requests. A mint pays only a fungible amount.
-fn mint_pays_requested(requested: Option<&Assignment>, received: u64) -> bool {
-    match requested {
-        Some(Assignment::Fungible(requested)) if *requested > 0 => received == *requested,
-        Some(Assignment::Fungible(_) | Assignment::Any) | None => true,
-        Some(_) => false,
+/// The status of a witness, as rgb-ops' esplora resolver reports it.
+async fn witness_status(
+    indexer: &Indexer,
+    id: RgbTxid,
+) -> Result<Result<WitnessStatus, WitnessResolverError>, Error> {
+    let (tx, height, time) = match indexer.get_tx_with_status(&id).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return Ok(Ok(WitnessStatus::Unresolved)),
+        Err(Error::Aborted) => return Err(Error::Aborted),
+        Err(e) => {
+            return Ok(Err(WitnessResolverError::ResolverIssue(
+                Some(id),
+                e.to_string(),
+            )));
+        }
+    };
+    let ord = match height.zip(time) {
+        None => WitnessOrd::Tentative,
+        Some((h, t)) => match NonZeroU32::new(h).and_then(|h| WitnessPos::bitcoin(h, t as i64)) {
+            Some(pos) => WitnessOrd::Mined(pos),
+            None => return Ok(Err(WitnessResolverError::InvalidResolverData)),
+        },
+    };
+    Ok(Ok(WitnessStatus::Resolved(tx, ord)))
+}
+
+/// Whether a received assignment has the type of the requested one and an amount the policy
+/// accepts. A requested amount of zero accepts any amount.
+fn received_matches_requested(
+    requested: &Assignment,
+    receive_amount_policy: ReceiveAmountPolicy,
+    received: &Assignment,
+) -> bool {
+    if std::mem::discriminant(received) != std::mem::discriminant(requested) {
+        return false;
+    }
+    let Some(requested_amt) = requested.requested_amount() else {
+        return true;
+    };
+    match receive_amount_policy {
+        ReceiveAmountPolicy::Whatever => true,
+        ReceiveAmountPolicy::Exact => received.amount() == Some(requested_amt),
+        ReceiveAmountPolicy::AtLeast => received.amount().is_some_and(|a| a >= requested_amt),
     }
 }
 
@@ -891,6 +729,24 @@ fn proxy_lookup_failed(e: &Error) -> bool {
             | Error::ProxyTimeout { .. }
             | Error::ProxyUnreachable { .. }
     )
+}
+
+/// The fee error of a broadcast that the indexer refused.
+fn broadcast_fee_error(e: &esplora_client::Error, txid: &str) -> Option<Error> {
+    let esplora_client::Error::HttpResponse { message: msg, .. } = e else {
+        return None;
+    };
+    if msg.contains("min relay fee not met") {
+        Some(Error::MinFeeNotMet {
+            txid: txid.to_string(),
+        })
+    } else if msg.contains("Fee exceeds maximum configured") {
+        Some(Error::MaxFeeExceeded {
+            txid: txid.to_string(),
+        })
+    } else {
+        None
+    }
 }
 
 /// List the transfers to an invoice on a recipient proxy (`transfer.list`), signing the request
@@ -929,6 +785,20 @@ async fn sender_proxy_knows_operation(
             e => Err(e),
         },
     }
+}
+
+/// Revoke the signed TXs of `transfer_ids` with `ack.clean`, signed with the sender key.
+async fn clean_ack_signed(
+    proxy_client: &ProxyClient,
+    transfer_ids: &[String],
+    sender_sk: &SigningKey,
+) -> Result<CleanAckOutcome, Error> {
+    let mut transfer_ids = transfer_ids.to_vec();
+    transfer_ids.sort();
+    let digest = sha256_digest(transfer_ids.concat().as_bytes());
+    let sig = hex::encode(sign_ed25519(sender_sk, &digest));
+    let res = proxy_client.clean_ack(&transfer_ids, &sig).await?;
+    clean_ack_outcome(res.error)
 }
 
 /// Interpret the sender proxy's response to `ack.clean`, requested before deliberately failing
@@ -1033,9 +903,16 @@ fn broadcast_deadline(
 /// it dropped its data): the ACKs cannot be retrieved anymore, so the caller falls back to
 /// checking whether the TX was broadcast. That case returns `Ok(())`. Any other proxy response
 /// cannot be unambiguously interpreted safely and is surfaced as an error.
+///
+/// An invalid content signature is not a valid answer to `ack.get`, which carries no content, so
+/// it's surfaced as a generic proxy error: [`Error::InvalidContentSignature`] is only returned
+/// for a batch settled as untrusted (see `settle_untrusted_batch`), which is what denying its
+/// fail relies upon.
 fn check_get_ack_error(err: JsonRpcError) -> Result<(), Error> {
+    let details = err.details();
     match map_proxy_error(err) {
         Error::OperationNotFound => Ok(()),
+        Error::InvalidContentSignature => Err(Error::Proxy { details }),
         e => Err(e),
     }
 }
@@ -1064,6 +941,15 @@ pub(crate) enum TryFailBatchTransferOutcome {
 struct TransferSavepoint {
     database: RgbLibDb,
     stock: Option<MemRgbStore>,
+    releases: usize,
+}
+
+/// A proxy release that waits for a save of the state that holds it.
+pub(crate) struct PendingRelease {
+    proxy_url: String,
+    transfer_id: String,
+    recipient_seed: Vec<u8>,
+    delete: bool,
 }
 
 /// Proxy context needed to receive (and decrypt) a consignment via a proxy server.
@@ -1083,6 +969,15 @@ pub(crate) struct ProxyReceiveData {
     pub(crate) recipient_encryption: Encryption,
     /// whether the operation is a batch (multiple recipients)
     pub(crate) batch: bool,
+}
+
+/// A watched witness receive script.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WatchedWitnessScript {
+    /// whether a receive that it pays is pending
+    pub(crate) pending: bool,
+    /// whether more than one transfer can pay it (reusable invoice or reused address)
+    pub(crate) shared: bool,
 }
 
 /// The assignments of a type an operation moves with a transition of the type's default type,
@@ -1145,12 +1040,22 @@ pub(crate) struct ConsignmentPayment<'c> {
 
 pub(crate) enum ReceiveMatcher {
     Blind(SecretSeal),
-    /// the script paid and the blinding of the seal, derived from the keys of both parties
-    Witness(ScriptBuf, u64),
+    /// the script paid and the blinding of the seal, derived from the keys of both parties.
+    /// `None` (out-of-band) accepts any blinding.
+    Witness(ScriptBuf, Option<u64>),
+}
+
+/// How a receive gets its consignment.
+pub(crate) enum ReceiveMode<'a> {
+    Proxy(&'a ProxyReceiveData),
+    /// The consignment and its media come from the user.
+    OutOfBand {
+        media: &'a [Vec<u8>],
+    },
 }
 
 impl DbTransfer {
-    pub(crate) fn receive_matcher(&self, blinding: u64) -> Result<ReceiveMatcher, Error> {
+    pub(crate) fn receive_matcher(&self, blinding: Option<u64>) -> Result<ReceiveMatcher, Error> {
         let recipient_id = self
             .recipient_id
             .clone()
@@ -1194,12 +1099,9 @@ impl Indexer {
         .await
     }
 
-    pub(crate) async fn broadcast(&self, tx: &BdkTransaction) -> Result<(), IndexerError> {
+    pub(crate) async fn broadcast(&self, tx: &BdkTransaction) -> Result<(), esplora_client::Error> {
         match self {
-            Indexer::EsploraAsync(client) => {
-                client.broadcast(tx).await?;
-                Ok(())
-            }
+            Indexer::EsploraAsync(client) => client.broadcast(tx).await,
         }
     }
 
@@ -1340,20 +1242,24 @@ impl Indexer {
         .await
     }
 
+    /// The height of a mined TX, `None` if it is unknown or not mined, as rgb-lib's resolver.
     pub(crate) async fn get_tx_height(&self, txid: &str) -> Result<Option<u32>, Error> {
-        crate::abort::race(async move {
-            Ok(match self {
-                Indexer::EsploraAsync(client) => {
-                    let txid = Txid::from_str(txid).unwrap();
-                    let tx_status = client
-                        .get_tx_status(&txid)
-                        .await
-                        .map_err(IndexerError::from)?;
-                    tx_status.block_height
-                }
+        let txid = Txid::from_str(txid).map_err(|_| Error::InvalidTxid)?;
+        let tx = self.get_tx_with_status(&txid).await.map_err(|e| match e {
+            Error::Aborted => Error::Aborted,
+            e => Error::Network {
+                details: e.to_string(),
+            },
+        })?;
+        let Some((_, Some(height), Some(time))) = tx else {
+            return Ok(None);
+        };
+        NonZeroU32::new(height)
+            .and_then(|h| WitnessPos::bitcoin(h, time as i64))
+            .map(|pos| Some(pos.height().get()))
+            .ok_or_else(|| Error::Network {
+                details: WitnessResolverError::InvalidResolverData.to_string(),
             })
-        })
-        .await
     }
 
     pub(crate) async fn get_tx_with_status(
@@ -1488,10 +1394,14 @@ pub struct OnlineOptions {
     /// Whether to skip the consistency check when going online.
     ///
     /// When false, going online checks that each asset in the database is in the RGB stock. Then it
-    /// runs a full scan. An output the database holds as unspent must be unspent on the chain, or
-    /// spent by a transaction of this wallet. The same holds for the outputs that such a
-    /// transaction pays to this wallet. A mismatch returns [`Error::Inconsistency`].
+    /// runs a full scan. Each output that the database holds as unspent must be unspent after the
+    /// scan, unless it is an input of an outgoing transfer that waits for the counterparty. Each
+    /// media file in the database must be in the wallet. A mismatch returns
+    /// [`Error::Inconsistency`].
     pub skip_consistency_check: bool,
+    /// Number of addresses before the last used (or last revealed if none) address to sync when
+    /// doing an automatic FastSync for the vanilla keychain
+    pub vanilla_sync_lookback: u32,
     /// Seconds after a witness receive fails during which the wallet keeps its script.
     /// A payment to the script in that time becomes an ordinary UTXO.
     /// 0 drops the script at the next sync after the fail.
@@ -1511,11 +1421,7 @@ pub struct OnlineOptions {
     /// ([`Error::InvalidEvmChain`]).
     ///
     /// Only used when the wallet supports the [`AssetSchema::Bfa`] schema.
-    #[serde(default, deserialize_with = "deserialize_evm_chains")]
     pub evm_chains: HashMap<u64, EvmChain>,
-    /// Number of addresses before the last used (or last revealed if none) address to sync when
-    /// doing an automatic FastSync for the vanilla keychain
-    pub vanilla_sync_lookback: u32,
 }
 
 impl std::fmt::Debug for OnlineOptions {
@@ -1523,13 +1429,13 @@ impl std::fmt::Debug for OnlineOptions {
         f.debug_struct("OnlineOptions")
             .field("indexer_config", &self.indexer_config)
             .field("skip_consistency_check", &self.skip_consistency_check)
+            .field("vanilla_sync_lookback", &self.vanilla_sync_lookback)
             .field(
                 "failed_witness_receive_grace_secs",
                 &self.failed_witness_receive_grace_secs,
             )
             .field("proxy_auth_keys", &self.proxy_auth_keys.keys())
             .field("evm_chains", &self.evm_chains)
-            .field("vanilla_sync_lookback", &self.vanilla_sync_lookback)
             .finish()
     }
 }
@@ -1555,55 +1461,6 @@ pub struct EvmChain {
     /// A received mint further than this is refused, unless its lock is already recorded. Minting
     /// refuses it too (see [`Wallet::mint_begin`]). A value below 2 refuses every mint.
     pub max_mint_lock_blocks: u64,
-}
-
-/// Read the chain IDs of [`OnlineOptions::evm_chains`] from object keys, which are strings.
-fn deserialize_evm_chains<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<HashMap<u64, EvmChain>, D::Error> {
-    HashMap::<String, EvmChain>::deserialize(deserializer)?
-        .into_iter()
-        .map(|(chain_id, chain)| Ok((chain_id.parse().map_err(de::Error::custom)?, chain)))
-        .collect()
-}
-
-/// Indexer the wallet connects to, see [`OnlineOptions::indexer_config`].
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub enum IndexerConfig {
-    /// An indexer implementing the esplora protocol.
-    Esplora {
-        /// URL of the esplora server
-        url: String,
-    },
-}
-
-impl IndexerConfig {
-    /// URL of the indexer.
-    pub fn url(&self) -> &str {
-        match self {
-            Self::Esplora { url } => url,
-        }
-    }
-
-    /// Protocol the indexer speaks.
-    pub fn protocol(&self) -> IndexerProtocol {
-        match self {
-            Self::Esplora { .. } => IndexerProtocol::Esplora,
-        }
-    }
-}
-
-/// Indexer protocol
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub enum IndexerProtocol {
-    /// An indexer implementing the esplora protocol
-    Esplora,
-}
-
-impl fmt::Display for IndexerProtocol {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{self:?}")
-    }
 }
 
 pub(crate) async fn connect_indexer(
@@ -1752,13 +1609,13 @@ impl RefreshResultTrait for RefreshResult {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub enum RefreshTransferStatus {
     /// Waiting for the counterparty to take action
-    WaitingCounterparty = 1,
+    WaitingCounterparty,
     /// Waiting for the safe height to be reached
-    WaitingSafeHeight = 6,
+    WaitingSafeHeight,
     /// Waiting for the transfer transaction to be broadcasted
-    WaitingBroadcast = 7,
+    WaitingBroadcast,
     /// Waiting for the transfer transaction to reach the minimum number of confirmations
-    WaitingConfirmations = 2,
+    WaitingConfirmations,
 }
 
 impl TryFrom<TransferStatus> for RefreshTransferStatus {
@@ -1793,44 +1650,30 @@ impl Wallet {
             + 1)
     }
 
-    /// Fetch the status of each witness from the indexer.
-    pub(crate) async fn prefetch_witnesses(
+    /// Prefetch the witnesses the stock updates and the headers of their stored SPV proofs.
+    /// Keep a failed lookup for its witness, so the stock reports it.
+    pub(crate) async fn prefetch_witness_updates(
         &self,
-        witness_ids: impl IntoIterator<Item = RgbTxid>,
+        after_height: u32,
+        force_witnesses: &[RgbTxid],
     ) -> Result<PreFetchResolver, Error> {
-        let mut cache = HashMap::new();
-        for witness_id in witness_ids {
-            let txid = Txid::from_str(&witness_id.to_string()).map_err(|_| Error::InvalidTxid)?;
-            let status = match self.indexer().get_tx_with_status(&txid).await? {
-                Some((tx, block_height, block_time)) => {
-                    let witness_ord = block_height
-                        .zip(block_time)
-                        .and_then(|(h, t)| WitnessPos::bitcoin(NonZeroU32::new(h)?, t as i64))
-                        .map_or(WitnessOrd::Tentative, WitnessOrd::Mined);
-                    WitnessStatus::Resolved(tx, witness_ord)
-                }
-                None => WitnessStatus::Unresolved,
-            };
-            cache.insert(witness_id, status);
-        }
-        Ok(PreFetchResolver::new(cache, self.chain_net()))
-    }
-
-    /// Return the header at `height`, fetching it once.
-    async fn memo_header(
-        &self,
-        headers: &mut HashMap<NonZeroU32, Option<BlockHeader>>,
-        height: NonZeroU32,
-    ) -> Result<Option<BlockHeader>, Error> {
-        if let Some(header) = headers.get(&height) {
-            return Ok(*header);
-        }
-        let header = match self.indexer().get_block_header(height).await {
-            Err(Error::Aborted) => return Err(Error::Aborted),
-            res => res.ok(),
+        let candidates: Vec<(RgbTxid, Option<SpvProof>)> = {
+            let runtime = self.rgb_runtime()?;
+            let store = runtime.stock.as_store();
+            let min_height = NonZeroU32::new(after_height).unwrap_or(NonZeroU32::MIN);
+            let Ok(mut ids) = store.witness_ords_to_refresh(min_height);
+            let forced: BTreeSet<RgbTxid> = force_witnesses.iter().copied().collect();
+            let Ok(forced) = store.witness_ords(&forced);
+            ids.extend(forced.into_keys());
+            ids.into_iter()
+                .map(|id| {
+                    let Ok(tx) = store.witness_tx(id);
+                    let Ok(proof) = store.witness_spv_proof(id);
+                    (id, tx.and(proof))
+                })
+                .collect()
         };
-        headers.insert(height, header);
-        Ok(header)
+        prefetch_proven(self.indexer(), self.chain_net(), candidates, None).await
     }
 
     /// Add an SPV proof to each mined history witness of the consignment and store it.
@@ -1871,32 +1714,21 @@ impl Wallet {
     }
 
     /// Prefetch the headers of the SPV proofs a consignment carries and the witnesses they do
-    /// not prove.
+    /// not prove, except offchain. Keep each failed lookup for the validator to report.
     pub(crate) async fn prefetch_consignment_witnesses(
         &self,
         consignment: &RgbTransfer,
+        offchain: Option<RgbTxid>,
     ) -> Result<PreFetchResolver, Error> {
-        let layer1 = self.chain_net().layer1();
-        let mut headers = HashMap::new();
-        let mut fetch = vec![];
-        for bw in consignment.bundled_witnesses() {
-            let id = bw.witness_id();
-            let proven = match &bw.spv_proof {
-                Some(proof) => match self.memo_header(&mut headers, proof.block_height).await? {
-                    Some(header) => matches!(proof.verified_pos(id, &header, layer1), Ok(Some(_))),
-                    None => false,
-                },
-                None => false,
-            };
-            if !proven {
-                fetch.push(id);
-            }
-        }
-        let headers = headers
-            .into_iter()
-            .filter_map(|(height, header)| Some((height, header?)))
-            .collect();
-        Ok(self.prefetch_witnesses(fetch).await?.with_headers(headers))
+        prefetch_proven(
+            self.indexer(),
+            self.chain_net(),
+            consignment
+                .bundled_witnesses()
+                .map(|bw| (bw.witness_id(), bw.spv_proof.clone())),
+            offchain,
+        )
+        .await
     }
 
     fn _check_fee_rate(&self, fee_rate: u64) -> Result<FeeRate, Error> {
@@ -1915,8 +1747,7 @@ impl Wallet {
 
     pub(crate) fn check_online(&self, online: Online) -> Result<(), Error> {
         if let Some(online_data) = &self.online_data {
-            if online_data.id != online.id || online_data.indexer_config.url() != online.indexer_url
-            {
+            if online_data.id != online.id {
                 error!(self.logger, "Cannot change online object");
                 return Err(Error::CannotChangeOnline);
             }
@@ -1941,6 +1772,7 @@ impl Wallet {
         addresses: &Vec<ScriptBuf>,
         size: u32,
         fee_rate: FeeRate,
+        change: Option<ScriptBuf>,
     ) -> Result<Psbt, bdk_wallet::error::CreateTxError> {
         let mut tx_builder = self.bdk_wallet.build_tx();
         tx_builder
@@ -1950,6 +1782,9 @@ impl Wallet {
             .fee_rate(fee_rate);
         for address in addresses {
             tx_builder.add_recipient(address.clone(), BdkAmount::from_sat(size as u64));
+        }
+        if let Some(change) = change {
+            tx_builder.drain_to(change);
         }
         let mut psbt = tx_builder.finish()?;
         self.add_non_witness_utxos(&mut psbt);
@@ -1974,12 +1809,18 @@ impl Wallet {
     }
 
     fn _get_unspendable_bdk_outpoints(&self) -> Result<Vec<BdkOutPoint>, Error> {
-        Ok(self
+        let mut outpoints: Vec<BdkOutPoint> = self
             .database
             .iter_txos()?
             .into_iter()
             .map(BdkOutPoint::from)
-            .collect())
+            .collect();
+        // BDK can know a colored UTXO before the DB does. It can carry allocations.
+        outpoints.extend(
+            self.filter_unspents(KeychainKind::External)
+                .map(|u| u.outpoint),
+        );
+        Ok(outpoints)
     }
 
     fn _transfer_savepoint(&self) -> TransferSavepoint {
@@ -1990,6 +1831,7 @@ impl Wallet {
                 .borrow()
                 .as_ref()
                 .map(|s| s.as_store().clone()),
+            releases: self.pending_releases.len(),
         }
     }
 
@@ -1997,6 +1839,7 @@ impl Wallet {
     fn _rollback_transfer(&mut self, savepoint: TransferSavepoint) {
         self.database = Arc::new(savepoint.database);
         *self.rgb_stock.borrow_mut() = savepoint.stock.map(Stock::with);
+        self.pending_releases.truncate(savepoint.releases);
     }
 
     /// Clear the pending witness flag of the TXOs at `outpoints` or that pay one of `scripts`.
@@ -2051,7 +1894,10 @@ impl Wallet {
                     vout,
                 });
             }
-            if let Some(recipient_id) = transfer.recipient_id
+            // Pending witness reconciliation handles a shared script.
+            // Its other TXOs can belong to pending transfers.
+            if transfer.receive_dir.is_none()
+                && let Some(recipient_id) = transfer.recipient_id
                 && let Some(script) = script_buf_from_recipient_id(recipient_id)?
             {
                 scripts.insert(script);
@@ -2063,8 +1909,8 @@ impl Wallet {
     /// Drop the pending witness state of the witness receives that are not pending anymore and
     /// return the scripts still watched.
     ///
-    /// Returns the kept scripts, each mapped to whether its receive is pending.
-    fn _reconcile_pending_witness(&self) -> Result<HashMap<String, bool>, Error> {
+    /// Each returned script tells if its receive is pending and if it is shared.
+    fn _reconcile_pending_witness(&self) -> Result<HashMap<String, WatchedWitnessScript>, Error> {
         let pending_witness_scripts = self.database.iter_pending_witness_scripts()?;
         let pending_witness_txos = self.database.iter_pending_witness_txos()?;
         if pending_witness_scripts.is_empty() && pending_witness_txos.is_empty() {
@@ -2072,7 +1918,8 @@ impl Wallet {
         }
 
         // keep the receives that are pending or failed within the grace time
-        let failed_since = now().unix_timestamp()
+        let now = now().unix_timestamp();
+        let failed_since = now
             - i64::from(
                 self.online_data
                     .as_ref()
@@ -2080,8 +1927,37 @@ impl Wallet {
                     .failed_witness_receive_grace_secs,
             );
         let db_data = self.database.get_db_data(false)?;
-        let mut receives: HashMap<String, bool> = HashMap::new();
-        let mut pending_asset_transfers = HashSet::new();
+        // A shared script is pending if any of its transfers is pending.
+        let mut receives: HashMap<String, WatchedWitnessScript> = HashMap::new();
+        // The script of a live reusable invoice is always pending.
+        // A later transfer can pay it before its consignment is accepted.
+        for invoice in self
+            .database
+            .iter_invoices()?
+            .into_iter()
+            .filter(|i| i.live(now))
+        {
+            let Some(recipient_id) = db_data
+                .transfers
+                .iter()
+                .filter(|t| t.invoice_idx == Some(invoice.idx))
+                .filter(|t| matches!(t.recipient_type, Some(RecipientTypeFull::Witness { .. })))
+                .find_map(|t| t.recipient_id.clone())
+            else {
+                continue;
+            };
+            let Some(script) = script_buf_from_recipient_id(recipient_id)? else {
+                continue;
+            };
+            receives.insert(
+                script.to_hex_string(),
+                WatchedWitnessScript {
+                    pending: true,
+                    shared: true,
+                },
+            );
+        }
+        let mut receive_pending_by_asset_transfer = HashMap::new();
         for batch_transfer in &db_data.batch_transfers {
             let pending = batch_transfer.status.pending();
             let recently_failed = batch_transfer.status == TransferStatus::Failed
@@ -2107,10 +1983,10 @@ impl Wallet {
                 if let Some(recipient_id) = transfer.recipient_id
                     && let Some(script) = script_buf_from_recipient_id(recipient_id)?
                 {
-                    *receives.entry(script.to_hex_string()).or_insert(false) |= pending;
-                    if pending {
-                        pending_asset_transfers.insert(transfer.asset_transfer_idx);
-                    }
+                    let entry = receives.entry(script.to_hex_string()).or_default();
+                    entry.pending |= pending;
+                    entry.shared |= transfer.receive_dir.is_some();
+                    receive_pending_by_asset_transfer.insert(transfer.asset_transfer_idx, pending);
                 }
             }
         }
@@ -2126,20 +2002,22 @@ impl Wallet {
         }
 
         for txo in pending_witness_txos {
-            let has_pending_coloring = db_data.colorings.iter().any(|c| {
-                c.txo_idx == txo.idx
-                    && c.r#type == ColoringType::Receive
-                    && pending_asset_transfers.contains(&c.asset_transfer_idx)
-            });
-            let pays_pending_script = || {
-                self.bdk_wallet
+            // the tracked receive decides. The script is the fallback.
+            let receive_pending = match db_data
+                .colorings
+                .iter()
+                .filter(|c| c.txo_idx == txo.idx && c.r#type == ColoringType::Receive)
+                .find_map(|c| receive_pending_by_asset_transfer.get(&c.asset_transfer_idx))
+            {
+                Some(pending) => *pending,
+                None => self
+                    .bdk_wallet
                     .tx_graph()
                     .get_txout(txo.outpoint().into())
-                    .is_some_and(|txout| {
-                        receives.get(&txout.script_pubkey.to_hex_string()) == Some(&true)
-                    })
+                    .and_then(|txout| receives.get(&txout.script_pubkey.to_hex_string()))
+                    .is_some_and(|r| r.pending),
             };
-            if has_pending_coloring || pays_pending_script() {
+            if receive_pending {
                 continue;
             }
             let mut txo: DbTxoActMod = txo.into();
@@ -2155,56 +2033,13 @@ impl Wallet {
         batch_transfer: &DbBatchTransfer,
     ) -> Result<DbBatchTransfer, Error> {
         self._clean_failed_witness_receives(batch_transfer)?;
-        if let Some(artifacts) = batch_transfer
-            .txid
-            .as_ref()
-            .and_then(|txid| self.transfer_artifacts.get_mut(txid))
-        {
-            artifacts.inputs.clear();
-        }
+        self.database
+            .del_reserved_txos_for_batch_transfer(batch_transfer.idx)?;
         let mut updated_batch_transfer: DbBatchTransferActMod = batch_transfer.clone().into();
         updated_batch_transfer.status = ActiveValue::Set(TransferStatus::Failed);
-        updated_batch_transfer.expiration = ActiveValue::Set(Some(now().unix_timestamp()));
         Ok(self
             .database
             .update_batch_transfer(&mut updated_batch_transfer)?)
-    }
-
-    fn _fail_batch_transfer_if_no_endpoints(
-        &mut self,
-        batch_transfer: &DbBatchTransfer,
-        transfer_transport_endpoints_data: &[(DbTransferTransportEndpoint, DbTransportEndpoint)],
-    ) -> Result<Option<DbBatchTransfer>, Error> {
-        if transfer_transport_endpoints_data.is_empty() {
-            Ok(Some(self._fail_batch_transfer(batch_transfer)?))
-        } else {
-            Ok(None)
-        }
-    }
-
-    pub(crate) fn extract_received_assignments(
-        &self,
-        consignment: &RgbTransfer,
-        witness_id: RgbTxid,
-        vout: Option<u32>,
-        known_concealed: Option<SecretSeal>,
-    ) -> HashMap<Opout, Assignment> {
-        consignment
-            .bundles
-            .iter()
-            .find(|bundle| bundle.witness_id() == witness_id)
-            .map(|bundle| self.assignments_for_bundle(bundle, vout, known_concealed))
-            .unwrap_or_default()
-    }
-
-    /// Return the TX when every input is signed.
-    fn donation_signed_tx(tx: &BdkTransaction) -> Option<BdkTransaction> {
-        (!tx.input.is_empty()
-            && tx
-                .input
-                .iter()
-                .all(|i| !i.witness.is_empty() || !i.script_sig.is_empty()))
-        .then(|| tx.clone())
     }
 
     /// The outputs spent within the consignment by its known transitions. The validation checks
@@ -2264,7 +2099,7 @@ impl Wallet {
                         }
                         // the blinding is derived from the keys of both parties, so a seal with a
                         // different one doesn't pay this transfer
-                        if *blinding != seal.blinding {
+                        if blinding.is_some_and(|b| b != seal.blinding) {
                             continue;
                         }
                         let vout = seal.vout.into_u32();
@@ -2453,7 +2288,7 @@ impl Wallet {
         selected: &mut SelectedInputs,
         max_allocations: usize,
     ) -> (AssetSpend, bool) {
-        let mut txo_map: HashMap<i32, Outpoint> = HashMap::new();
+        let mut input_outpoints = Vec::new();
         let mut assignments_collected = AssignmentsCollection::default();
         let mut input_btc_amt: u64 = 0;
         let mut skipped = false;
@@ -2527,7 +2362,7 @@ impl Wallet {
             asset_allocations
                 .iter()
                 .for_each(|a| a.assignment.add_to_assignments(&mut assignments_collected));
-            txo_map.insert(unspent.utxo.idx, unspent.utxo.outpoint());
+            input_outpoints.push(unspent.utxo.outpoint());
 
             let utxo_btc_amt = unspent
                 .utxo
@@ -2546,7 +2381,7 @@ impl Wallet {
 
         (
             AssetSpend {
-                txo_map,
+                input_outpoints,
                 assignments_collected,
                 input_btc_amt,
             },
@@ -2561,7 +2396,9 @@ impl Wallet {
         fee_rate: FeeRate,
         lock_time: Option<u32>,
     ) -> Result<(Psbt, Option<BtcChange>), Error> {
-        let change_addr = self.get_new_address()?.script_pubkey();
+        let change_addr = self
+            .get_output_address(KeychainKind::External)?
+            .script_pubkey();
         let mut builder = self.bdk_wallet.build_tx();
         builder
             .add_data(&[0; 32])
@@ -2585,7 +2422,7 @@ impl Wallet {
         for (script_buf, amount_sat) in witness_recipients {
             builder.add_recipient(script_buf.clone(), BdkAmount::from_sat(*amount_sat));
         }
-        builder.drain_to(change_addr.clone());
+        builder.drain_to(change_addr);
 
         let mut psbt = builder.finish().map_err(|e| match e {
             bdk_wallet::error::CreateTxError::CoinSelection(InsufficientFunds {
@@ -2604,16 +2441,12 @@ impl Wallet {
         })?;
         self.add_non_witness_utxos(&mut psbt);
 
-        let btc_change = psbt
-            .unsigned_tx
-            .output
-            .iter()
-            .enumerate()
-            .find(|(_, o)| o.script_pubkey == change_addr)
-            .map(|(i, o)| BtcChange {
-                vout: i as u32,
-                amount: o.value.to_sat(),
-            });
+        // The change is the last output: ordering is untouched. A recipient can pay the same script.
+        let change_vout = witness_recipients.len() + 1;
+        let btc_change = psbt.unsigned_tx.output.get(change_vout).map(|o| BtcChange {
+            vout: change_vout as u32,
+            amount: o.value.to_sat(),
+        });
 
         Ok((psbt, btc_change))
     }
@@ -2659,7 +2492,7 @@ impl Wallet {
                         all_inputs.insert(a.utxo.into());
                         continue;
                     }
-                    return Err(self.detect_btc_unspendable_err()?);
+                    return Err(Error::InsufficientAllocationSlots);
                 }
                 Err(e) => return Err(e),
             };
@@ -2736,41 +2569,36 @@ impl Wallet {
         Ok((destination, seal))
     }
 
-    fn _check_dag(
-        &self,
-        ops_dag: &OpsDag,
-        reject_opouts: &HashSet<Opout>,
-        allow_opouts: &HashSet<Opout>,
-        check_opouts: &HashSet<Opout>,
-    ) -> Result<HashSet<Opout>, Error> {
-        let mut to_reject = HashSet::new();
-        // Shared by the walks: a common history is walked once.
-        let mut rejected = HashMap::new();
-
-        // for each opout we are checking, traverse its ancestor chain
-        for check_opout in check_opouts {
-            // allow shields this path upward: do not traverse this branch further
-            if allow_opouts.contains(check_opout) {
-                continue;
+    /// Register an output of a TX the wallet builds and return its TXO idx.
+    fn register_own_txo(&self, txid: &str, vout: u32, btc_amount: u64) -> Result<i32, Error> {
+        let outpoint = Outpoint {
+            txid: txid.to_string(),
+            vout,
+        };
+        if let Some(txo) = self.database.get_txo(&outpoint)? {
+            // An output of the wallet's own TX never pays a receive.
+            if txo.pending_witness {
+                self.database.update_txo(DbTxoActMod {
+                    idx: ActiveValue::Set(txo.idx),
+                    pending_witness: ActiveValue::Set(false),
+                    ..Default::default()
+                })?;
             }
-            // encountering a reject opout on an unshielded path: reject
-            if reject_opouts.contains(check_opout) {
-                to_reject.insert(*check_opout);
-                continue;
-            }
-            let op_node = ops_dag.op_node(&check_opout.op).ok_or(Error::Internal {
-                details: s!("opout not found in DAG"),
-            })?;
-
-            if history_rejected(ops_dag, reject_opouts, allow_opouts, op_node, &mut rejected) {
-                to_reject.insert(*check_opout);
-            }
+            return Ok(txo.idx);
         }
-        Ok(to_reject)
+        Ok(self.database.set_txo(DbTxoActMod {
+            txid: ActiveValue::Set(txid.to_string()),
+            vout: ActiveValue::Set(vout),
+            btc_amount: ActiveValue::Set(btc_amount.to_string()),
+            spent: ActiveValue::Set(false),
+            exists: ActiveValue::Set(false),
+            pending_witness: ActiveValue::Set(false),
+            ..Default::default()
+        })?)
     }
 
-    fn _save_transfers(
-        &self,
+    async fn _save_transfers(
+        &mut self,
         txid: String,
         transfer_info_map: &BTreeMap<String, InfoAssetTransfer>,
         extra_allocations: ExtraAllocations,
@@ -2778,12 +2606,28 @@ impl Wallet {
         status: TransferStatus,
         min_confirmations: u8,
         expiration_timestamp: Option<i64>,
+        created_at: i64,
         operation_secret_key: Option<Vec<u8>>,
         sender_transport_endpoint: Option<String>,
         unsigned_psbt: Option<Vec<u8>>,
         consignment_hashes: &HashMap<String, String>,
+        reserved_inputs: &[Outpoint],
     ) -> Result<i32, Error> {
-        let created_at = now().unix_timestamp();
+        // look up the inputs before the first insert, so a dropped call writes no row
+        let mut input_idxs = HashMap::new();
+        let spent = transfer_info_map
+            .values()
+            .flat_map(|t| t.assignments_spent.keys())
+            .chain(extra_allocations.values().flat_map(|m| m.keys()));
+        for outpoint in spent {
+            if !input_idxs.contains_key(outpoint) {
+                let idx = self.get_or_sync_txo_idx(&(*outpoint).into()).await?;
+                input_idxs.insert(*outpoint, idx);
+            }
+        }
+        let input_idx = |outpoint: &BdkOutPoint| -> Result<i32, Error> {
+            Ok(*input_idxs.get(outpoint).ok_or(InternalError::Unexpected)?)
+        };
 
         let batch_transfer = DbBatchTransferActMod {
             txid: ActiveValue::Set(Some(txid.clone())),
@@ -2796,6 +2640,12 @@ impl Wallet {
             ..Default::default()
         };
         let batch_transfer_idx = self.database.set_batch_transfer(batch_transfer)?;
+        // reserve the inputs until the TX is broadcast or the transfer fails
+        self.database.set_reserved_txos(
+            reserved_inputs.to_vec(),
+            None,
+            Some(batch_transfer_idx),
+        )?;
         let sender_pubkey_hex = match &operation_secret_key {
             Some(seed) => {
                 let seed: [u8; 32] = seed.clone().try_into().map_err(|_| Error::Internal {
@@ -2808,35 +2658,15 @@ impl Wallet {
             None => None,
         };
 
-        let btc_change_idx = if let Some(btc_change) = btc_change {
-            Some(
-                match self.database.get_txo(&Outpoint {
-                    txid: txid.clone(),
-                    vout: btc_change.vout,
-                })? {
-                    Some(txo) => txo.idx,
-                    None => {
-                        let db_utxo = DbTxoActMod {
-                            txid: ActiveValue::Set(txid.clone()),
-                            vout: ActiveValue::Set(btc_change.vout),
-                            btc_amount: ActiveValue::Set(btc_change.amount.to_string()),
-                            spent: ActiveValue::Set(false),
-                            exists: ActiveValue::Set(false),
-                            pending_witness: ActiveValue::Set(false),
-                            ..Default::default()
-                        };
-                        self.database.set_txo(db_utxo)?
-                    }
-                },
-            )
-        } else {
-            None
-        };
+        let btc_change_idx = btc_change
+            .map(|c| self.register_own_txo(&txid, c.vout, c.amount))
+            .transpose()?;
+        let database = self.database.clone();
         let change_idx = |destination: &ChangeDestination| -> Result<i32, Error> {
             Ok(match destination {
                 ChangeDestination::BtcChange => btc_change_idx.ok_or(InternalError::Unexpected)?,
                 ChangeDestination::Utxo(outpoint) => {
-                    self.database
+                    database
                         .get_txo(outpoint)?
                         .ok_or(InternalError::Unexpected)?
                         .idx
@@ -2857,14 +2687,14 @@ impl Wallet {
             };
             let asset_transfer_idx = self.database.set_asset_transfer(asset_transfer)?;
 
-            for (input_idx, assignments) in &transfer_info.assignments_spent {
+            for (outpoint, assignments) in &transfer_info.assignments_spent {
+                let txo_idx = input_idx(outpoint)?;
                 for assignment in assignments {
                     let db_coloring = DbColoringActMod {
-                        txo_idx: ActiveValue::Set(*input_idx),
+                        txo_idx: ActiveValue::Set(txo_idx),
                         asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                         r#type: ActiveValue::Set(ColoringType::Input),
                         assignment: ActiveValue::Set(assignment.clone()),
-                        ..Default::default()
                     };
                     self.database.set_coloring(db_coloring)?;
                 }
@@ -2875,7 +2705,6 @@ impl Wallet {
                     asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                     r#type: ActiveValue::Set(ColoringType::Change),
                     assignment: ActiveValue::Set(assignment.clone()),
-                    ..Default::default()
                 };
                 self.database.set_coloring(db_coloring)?;
             }
@@ -2895,6 +2724,8 @@ impl Wallet {
                     asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                     requested_assignment: ActiveValue::Set(Some(requested_assignment)),
                     incoming: ActiveValue::Set(false),
+                    consignment_hash: ActiveValue::Set(consignment_hash.clone()),
+                    recipient_encryption: ActiveValue::Set(Encryption::Unsupported),
                     burn_reason: ActiveValue::Set(transfer_info.burn_reason.map(|r| r.to_string())),
                     ..Default::default()
                 };
@@ -2956,7 +2787,6 @@ impl Wallet {
                         asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                         r#type: ActiveValue::Set(ColoringType::Issue),
                         assignment: ActiveValue::Set(recipient.assignment.clone()),
-                        ..Default::default()
                     };
                     self.database.set_coloring(db_coloring)?;
                     Some(RecipientTypeFull::Witness { vout: Some(vout) })
@@ -3000,14 +2830,14 @@ impl Wallet {
                 ..Default::default()
             };
             let asset_transfer_idx = self.database.set_asset_transfer(asset_transfer)?;
-            for (input_idx, assignments) in txo_assignments {
+            for (outpoint, assignments) in txo_assignments {
+                let txo_idx = input_idx(&outpoint)?;
                 for (assignment, destination) in assignments {
                     let db_coloring = DbColoringActMod {
-                        txo_idx: ActiveValue::Set(input_idx),
+                        txo_idx: ActiveValue::Set(txo_idx),
                         asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                         r#type: ActiveValue::Set(ColoringType::Input),
                         assignment: ActiveValue::Set(assignment.clone()),
-                        ..Default::default()
                     };
                     self.database.set_coloring(db_coloring)?;
                     let db_coloring = DbColoringActMod {
@@ -3015,7 +2845,6 @@ impl Wallet {
                         asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
                         r#type: ActiveValue::Set(ColoringType::Change),
                         assignment: ActiveValue::Set(assignment),
-                        ..Default::default()
                     };
                     self.database.set_coloring(db_coloring)?;
                 }
@@ -3038,16 +2867,18 @@ impl Wallet {
         Ok(None)
     }
 
-    fn _update_or_save_transfers(
-        &self,
+    async fn _update_or_save_transfers(
+        &mut self,
         txid: String,
         transfer_info_map: &BTreeMap<String, InfoAssetTransfer>,
         info: &InfoBatchTransfer,
         status: TransferStatus,
         consignment_hashes: &HashMap<String, String>,
+        reserved_inputs: &[Outpoint],
+        sync_tte_used: bool,
     ) -> Result<i32, Error> {
         let Some(existing) = self._get_outgoing_batch_transfer(&txid)? else {
-            return self._save_transfers(
+            let saved = self._save_transfers(
                 txid,
                 transfer_info_map,
                 info.extra_allocations.clone(),
@@ -3055,11 +2886,14 @@ impl Wallet {
                 status,
                 info.min_confirmations,
                 info.expiration_timestamp,
+                info.created_at,
                 info.operation_secret_key.clone(),
                 info.sender_transport_endpoint.clone(),
                 info.unsigned_psbt.clone(),
                 consignment_hashes,
+                reserved_inputs,
             );
+            return saved.await;
         };
         let mut updated: DbBatchTransferActMod = existing.clone().into();
         updated.status = ActiveValue::Set(status);
@@ -3081,36 +2915,39 @@ impl Wallet {
             }
         }
 
-        // copy the used flags of the posts to the rows saved at begin; extra allocations have no
-        // recipients
-        let db_data = self.database.get_db_data(false)?;
-        let batch_data = existing.get_transfers(&db_data.asset_transfers, &db_data.transfers)?;
-        let db_transfers: Vec<&DbTransfer> = batch_data
-            .asset_transfers_data
-            .iter()
-            .flat_map(|a| a.transfers.iter())
-            .collect();
-        for recipient in transfer_info_map.values().flat_map(|t| &t.recipients) {
-            let db_transfer = db_transfers
+        if sync_tte_used {
+            // copy the used flags of the posts to the rows saved at begin; extra allocations have no
+            // recipients
+            let db_data = self.database.get_db_data(false)?;
+            let batch_data =
+                existing.get_transfers(&db_data.asset_transfers, &db_data.transfers)?;
+            let db_transfers: Vec<&DbTransfer> = batch_data
+                .asset_transfers_data
                 .iter()
-                .find(|t| t.recipient_id.as_deref() == Some(recipient.recipient_id.as_str()))
-                .expect("transfer should be set");
-            for (tte, te) in self
-                .database
-                .get_transfer_transport_endpoints_data(db_transfer.idx)?
-                .into_iter()
-                .filter(|(tte, _)| tte.kind == TransportEndpointKind::RecipientProxy)
-            {
-                let local_used = recipient
-                    .transport_endpoints
+                .flat_map(|a| a.transfers.iter())
+                .collect();
+            for recipient in transfer_info_map.values().flat_map(|t| &t.recipients) {
+                let db_transfer = db_transfers
                     .iter()
-                    .find(|l| l.endpoint == te.endpoint)
-                    .is_some_and(|l| l.used);
-                if tte.used != local_used {
-                    let mut updated_tte: DbTransferTransportEndpointActMod = tte.into();
-                    updated_tte.used = ActiveValue::Set(local_used);
-                    self.database
-                        .update_transfer_transport_endpoint(&mut updated_tte)?;
+                    .find(|t| t.recipient_id.as_deref() == Some(recipient.recipient_id.as_str()))
+                    .expect("transfer should be set");
+                for (tte, te) in self
+                    .database
+                    .get_transfer_transport_endpoints_data(db_transfer.idx)?
+                    .into_iter()
+                    .filter(|(tte, _)| tte.kind == TransportEndpointKind::RecipientProxy)
+                {
+                    let local_used = recipient
+                        .transport_endpoints
+                        .iter()
+                        .find(|l| l.endpoint == te.endpoint)
+                        .is_some_and(|l| l.used);
+                    if tte.used != local_used {
+                        let mut updated_tte: DbTransferTransportEndpointActMod = tte.into();
+                        updated_tte.used = ActiveValue::Set(local_used);
+                        self.database
+                            .update_transfer_transport_endpoint(&mut updated_tte)?;
+                    }
                 }
             }
         }
@@ -3145,10 +2982,8 @@ impl Wallet {
 
     fn _get_transfer_begin_data(
         &mut self,
-        online: Online,
         fee_rate: u64,
     ) -> Result<(FeeRate, Vec<LocalUnspent>, Vec<LocalUnspent>, RgbRuntime), Error> {
-        self.check_online(online)?;
         let fee_rate_checked = self._check_fee_rate(fee_rate)?;
 
         let db_data = self.database.get_db_data(false)?;
@@ -3173,6 +3008,9 @@ impl Wallet {
     }
 }
 
+/// Next connection ID to give.
+static NEXT_ONLINE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Wallet {
     async fn _go_online_wasm(
         &self,
@@ -3180,11 +3018,8 @@ impl Wallet {
     ) -> Result<(Online, OnlineData), Error> {
         let proxy_auth_keys = parse_proxy_auth_keys(&online_options.proxy_auth_keys)?;
         let indexer_url = online_options.indexer_config.url().to_string();
-        let online_id = now().unix_timestamp_nanos() as u64;
-        let online = Online {
-            id: online_id,
-            indexer_url: indexer_url.clone(),
-        };
+        let online_id = NEXT_ONLINE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let online = Online { id: online_id };
         let indexer = connect_indexer(
             crate::utils::build_indexer(&indexer_url),
             self.bitcoin_network(),
@@ -3192,34 +3027,69 @@ impl Wallet {
         )
         .await?;
         indexer.populate_tx_cache(&self.bdk_wallet);
+        let evm_chains = self.check_evm_chains(online_options).await?;
         let online_data = OnlineData {
             id: online.id,
             indexer_config: online_options.indexer_config.clone(),
             indexer,
             proxy_auth_keys,
             failed_witness_receive_grace_secs: online_options.failed_witness_receive_grace_secs,
-            evm_chains: HashMap::new(),
+            evm_chains,
             vanilla_sync_lookback: online_options.vanilla_sync_lookback,
         };
         Ok((online, online_data))
     }
 
-    /// Run `call` with `signal`. When the signal fires, the call stops and returns
-    /// [`Error::Aborted`]. Use it for go_online, sync, refresh and the *_begin calls. The call ends
-    /// as a failure at that point.
+    /// Run `call` with `signal`, as [`AbortSignal::run`] does. Use it for every call that fetches,
+    /// except the *_end calls. A one-shot call stops only before its end step. After that, it
+    /// returns the result of that step.
     pub async fn with_abort<T>(
         &mut self,
         signal: Option<AbortSignal>,
         call: impl AsyncFnOnce(&mut Wallet) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        if signal.as_ref().is_some_and(AbortSignal::aborted) {
-            return Err(Error::Aborted);
+        AbortSignal::run(signal, call(self)).await
+    }
+
+    async fn check_evm_chains(
+        &self,
+        online_options: &OnlineOptions,
+    ) -> Result<HashMap<u64, EvmChain>, Error> {
+        if !self.supports_schema(&AssetSchema::Bfa) {
+            return Ok(HashMap::new());
         }
-        let fired = signal.clone();
-        match crate::abort::scope(signal, call(self)).await {
-            Err(_) if fired.is_some_and(|s| s.aborted()) => Err(Error::Aborted),
-            res => res,
+        for (chain_id, evm_chain) in &online_options.evm_chains {
+            // with a higher minimum than maximum, no block could be committed to when minting
+            if evm_chain.min_mint_lock_blocks > evm_chain.max_mint_lock_blocks {
+                return Err(Error::InvalidEvmChain {
+                    details: format!(
+                        "chain ID {chain_id}: min_mint_lock_blocks ({}) is greater than \
+                         max_mint_lock_blocks ({})",
+                        evm_chain.min_mint_lock_blocks, evm_chain.max_mint_lock_blocks
+                    ),
+                });
+            }
+            let evm_client = EvmClient::new(&evm_chain.rpc_url);
+            let actual = evm_client
+                .chain_id()
+                .await
+                .map_err(|e| Error::InvalidEvmRpcUrl {
+                    details: e.to_string(),
+                })?;
+            if actual != *chain_id {
+                return Err(Error::EvmChainIdMismatch {
+                    expected: *chain_id,
+                    actual,
+                });
+            }
+            evm_client.check_mint_support().await?;
+            debug!(
+                self.logger,
+                "EVM RPC endpoint for chain ID {chain_id}: {}",
+                evm_client.endpoint()
+            );
         }
+        Ok(online_options.evm_chains.clone())
     }
 
     /// Return the existing or freshly generated set of wallet [`Online`] data (wasm32 async).
@@ -3227,68 +3097,31 @@ impl Wallet {
     /// See [`OnlineOptions`] for details on the available options.
     pub async fn go_online(&mut self, online_options: OnlineOptions) -> Result<Online, Error> {
         info!(self.logger, "Going online...");
-        let mut evm_chains = online_options.evm_chains.clone();
-        if self.supports_schema(&AssetSchema::Bfa) {
-            for (chain_id, evm_chain) in &evm_chains {
-                // with a higher minimum than maximum, no block could be committed to when minting
-                if evm_chain.min_mint_lock_blocks > evm_chain.max_mint_lock_blocks {
-                    return Err(Error::InvalidEvmChain {
-                        details: format!(
-                            "chain ID {chain_id}: min_mint_lock_blocks ({}) is greater than \
-                             max_mint_lock_blocks ({})",
-                            evm_chain.min_mint_lock_blocks, evm_chain.max_mint_lock_blocks
-                        ),
-                    });
-                }
-                let evm_client = EvmClient::new(&evm_chain.rpc_url);
-                let actual = evm_client
-                    .chain_id()
-                    .await
-                    .map_err(|e| Error::InvalidEvmRpcUrl {
-                        details: e.to_string(),
-                    })?;
-                if actual != *chain_id {
-                    return Err(Error::EvmChainIdMismatch {
-                        expected: *chain_id,
-                        actual,
-                    });
-                }
-                evm_client.check_mint_support().await?;
-                debug!(
-                    self.logger,
-                    "EVM RPC endpoint for chain ID {chain_id}: {}",
-                    evm_client.endpoint()
-                );
-            }
-        } else {
-            evm_chains.clear();
-        }
         let online = if let Some(online_data) = &self.online_data {
-            let online = Online {
-                id: online_data.id,
-                indexer_url: online_options.indexer_config.url().to_string(),
-            };
+            let online = Online { id: online_data.id };
             if online_data.indexer_config != online_options.indexer_config {
                 let (online, online_data) = self._go_online_wasm(&online_options).await?;
                 self.online_data = Some(online_data);
                 info!(self.logger, "Went online with new indexer");
                 online
             } else {
-                self.check_online(online.clone())?;
+                self.check_online(online)?;
                 // No `..`: a new option must be handled here to compile.
                 let OnlineOptions {
                     indexer_config: _,         // unchanged here
                     skip_consistency_check: _, // checked below
                     failed_witness_receive_grace_secs,
                     proxy_auth_keys,
-                    evm_chains: _, // set below
+                    evm_chains: _, // checked below
                     vanilla_sync_lookback,
                 } = &online_options;
                 let proxy_auth_keys = parse_proxy_auth_keys(proxy_auth_keys)?;
+                let evm_chains = self.check_evm_chains(&online_options).await?;
                 let online_data = self.online_data.as_mut().unwrap();
                 online_data.proxy_auth_keys = proxy_auth_keys;
                 online_data.failed_witness_receive_grace_secs = *failed_witness_receive_grace_secs;
                 online_data.vanilla_sync_lookback = *vanilla_sync_lookback;
+                online_data.evm_chains = evm_chains;
                 online
             }
         } else {
@@ -3296,7 +3129,6 @@ impl Wallet {
             self.online_data = Some(online_data);
             online
         };
-        self.online_data.as_mut().unwrap().evm_chains = evm_chains;
         if !online_options.skip_consistency_check {
             let cp = self.checkpoint("go_online");
             let res = self._check_consistency().await;
@@ -3348,45 +3180,27 @@ impl Wallet {
             .list_unspent()
             .map(|u| u.outpoint.to_string())
             .collect();
-        // this wallet marks its inputs spent at the next refresh: skip outputs its own
-        // transactions spend, and also check the wallet outputs of these transactions
-        let own_txids: HashSet<String> = self
-            .database
-            .iter_batch_transfers()?
-            .into_iter()
-            .filter_map(|bt| bt.txid)
-            .chain(
-                self.database
-                    .iter_wallet_transactions()?
-                    .into_iter()
-                    .map(|wt| wt.txid),
-            )
-            .collect();
-        let own_spent: HashSet<String> = self
-            .bdk_wallet
-            .tx_graph()
-            .full_txs()
-            .filter(|t| own_txids.contains(&t.txid.to_string()))
-            .flat_map(|t| {
-                t.tx.input
-                    .iter()
-                    .map(|i| i.previous_output.to_string())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let own_outputs: Vec<String> = self
+        // a recipient can broadcast the TX of a waiting send: skip its inputs
+        let db_data = self.database.get_db_data(false)?;
+        let mut waiting_txids = HashSet::new();
+        for bt in &db_data.batch_transfers {
+            if bt.status == TransferStatus::WaitingCounterparty
+                && !bt.incoming(&db_data.asset_transfers, &db_data.transfers)?
+                && let Some(txid) = &bt.txid
+            {
+                waiting_txids.insert(txid.clone());
+            }
+        }
+        let skipped: HashSet<String> = self
             .bdk_wallet
             .transactions()
-            .filter(|t| own_txids.contains(&t.tx_node.txid.to_string()))
+            .filter(|t| waiting_txids.contains(&t.tx_node.txid.to_string()))
             .flat_map(|t| {
-                let txid = t.tx_node.txid;
                 t.tx_node
                     .tx
-                    .output
+                    .input
                     .iter()
-                    .enumerate()
-                    .filter(|(_, o)| self.bdk_wallet.is_mine(o.script_pubkey.clone()))
-                    .map(|(vout, _)| format!("{txid}:{vout}"))
+                    .map(|i| i.previous_output.to_string())
                     .collect::<Vec<_>>()
             })
             .collect();
@@ -3396,8 +3210,7 @@ impl Wallet {
             .into_iter()
             .filter(|t| !t.spent && t.exists)
             .map(|t| t.outpoint().to_string())
-            .chain(own_outputs)
-            .filter(|o| !bdk_utxos.contains(o) && !own_spent.contains(o))
+            .filter(|o| !bdk_utxos.contains(o) && !skipped.contains(o))
             .collect();
         if !spent.is_empty() {
             spent.sort();
@@ -3410,7 +3223,7 @@ impl Wallet {
             .database
             .iter_media()?
             .iter()
-            .any(|m| !self.media.contains_key(&m.digest))
+            .any(|m| !self.media.borrow().contains_key(&m.digest))
         {
             return Err(Error::Inconsistency {
                 details: s!("DB media do not match with the ones stored in media directory"),
@@ -3456,6 +3269,91 @@ impl Wallet {
         spks
     }
 
+    /// The unconfirmed TXs that pay `keychain` from outside the wallet, per script.
+    /// The payer can replace them before they confirm.
+    fn incoming_unconfirmed_spk_txids(&self, keychain: KeychainKind) -> Vec<(ScriptBuf, Txid)> {
+        let spk_index = self.bdk_wallet.spk_index();
+        self.bdk_wallet
+            .transactions()
+            .filter(|tx| matches!(tx.chain_position, ChainPosition::Unconfirmed { .. }))
+            .filter(|tx| {
+                tx.tx_node
+                    .tx
+                    .input
+                    .iter()
+                    .all(|i| spk_index.txout(i.previous_output).is_none())
+            })
+            .flat_map(|tx| {
+                let txid = tx.tx_node.txid;
+                tx.tx_node
+                    .tx
+                    .output
+                    .iter()
+                    .filter(|o| {
+                        matches!(
+                            spk_index.index_of_spk(o.script_pubkey.clone()),
+                            Some((kc, _)) if *kc == keychain
+                        )
+                    })
+                    .map(|o| (o.script_pubkey.clone(), txid))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// The `keychain` scripts paid by non-canonical TXs from the last `DROPPED_TX_WATCH_SECS`.
+    /// Skips TXs that conflict with a confirmed TX, and their descendants.
+    fn non_canonical_txs_spks(&self, keychain: KeychainKind) -> HashSet<ScriptBuf> {
+        let spk_index = self.bdk_wallet.spk_index();
+        let mut canonical_txids: HashSet<Txid> = HashSet::new();
+        let mut confirmed_spends: HashSet<BdkOutPoint> = HashSet::new();
+        for tx in self.bdk_wallet.transactions() {
+            canonical_txids.insert(tx.tx_node.txid);
+            if matches!(tx.chain_position, ChainPosition::Confirmed { .. }) {
+                confirmed_spends.extend(tx.tx_node.tx.input.iter().map(|i| i.previous_output));
+            }
+        }
+        let tx_graph = self.bdk_wallet.tx_graph();
+        let now = now().unix_timestamp() as u64;
+        let mut non_canonical_txs: Vec<_> = tx_graph
+            .full_txs()
+            .filter(|tx| !canonical_txids.contains(&tx.txid))
+            .filter(|tx| {
+                // the last time the mempool had or dropped the TX
+                let last_known = Ord::max(tx.last_seen, tx_graph.get_last_evicted(tx.txid));
+                last_known.is_some_and(|t| now.saturating_sub(t) <= DROPPED_TX_WATCH_SECS)
+            })
+            .collect();
+        let mut dead_txids: HashSet<Txid> = HashSet::new();
+        loop {
+            let alive = non_canonical_txs.len();
+            non_canonical_txs.retain(|tx| {
+                let dead = tx.tx.input.iter().any(|i| {
+                    confirmed_spends.contains(&i.previous_output)
+                        || dead_txids.contains(&i.previous_output.txid)
+                });
+                if dead {
+                    dead_txids.insert(tx.txid);
+                }
+                !dead
+            });
+            if non_canonical_txs.len() == alive {
+                break;
+            }
+        }
+        non_canonical_txs
+            .into_iter()
+            .flat_map(|tx| tx.tx.output.clone())
+            .map(|o| o.script_pubkey)
+            .filter(|spk| {
+                matches!(
+                    spk_index.index_of_spk(spk.clone()),
+                    Some((kc, _)) if *kc == keychain
+                )
+            })
+            .collect()
+    }
+
     /// FastSync one keychain: the colored one if `colored`, else the vanilla one.
     pub(crate) async fn fast_sync(&mut self, colored: bool) -> Result<(), Error> {
         let keychain = if colored {
@@ -3479,7 +3377,7 @@ impl Wallet {
         crate::utils::INDEXER_SYNCS.set(crate::utils::INDEXER_SYNCS.get() + 1);
         debug!(self.logger, "Syncing {:?}...", options);
 
-        let pending_witness_scripts = match options.keychain {
+        let mut pending_witness_scripts = match options.keychain {
             SyncKeychain::Colored => self._reconcile_pending_witness()?,
             SyncKeychain::Vanilla { .. } => HashMap::new(),
         };
@@ -3508,11 +3406,12 @@ impl Wallet {
                     .collect();
                 let request = SyncRequest::builder_at(start_time)
                     .chain_tip(latest_checkpoint)
-                    .spks(spks);
+                    .spks(spks)
+                    .expected_spk_txids(self.incoming_unconfirmed_spk_txids(kc));
                 self.indexer().sync(request).await?.into()
             }
             SyncStrategy::FastSync => {
-                let spks: HashSet<ScriptBuf> = match options.keychain {
+                let mut spks: HashSet<ScriptBuf> = match options.keychain {
                     SyncKeychain::Colored => pending_witness_scripts
                         .keys()
                         .map(|s| ScriptBuf::from_hex(s).expect("valid script"))
@@ -3520,9 +3419,14 @@ impl Wallet {
                         .collect(),
                     SyncKeychain::Vanilla { lookback } => self.fast_sync_vanilla_spks(lookback),
                 };
+                let expected_spk_txids = self.incoming_unconfirmed_spk_txids(kc);
+                spks.extend(expected_spk_txids.iter().map(|(spk, _)| spk.clone()));
+                // the indexer can report a dropped TX again
+                spks.extend(self.non_canonical_txs_spks(kc));
                 let request = SyncRequest::builder_at(start_time)
                     .chain_tip(latest_checkpoint)
-                    .spks(spks);
+                    .spks(spks)
+                    .expected_spk_txids(expected_spk_txids);
                 self.indexer().sync(request).await?.into()
             }
         };
@@ -3534,6 +3438,8 @@ impl Wallet {
         self.bdk_wallet.persist(&mut self.bdk_database)?;
 
         if matches!(options.keychain, SyncKeychain::Colored) {
+            // run this first, so a new TXO on a script watched again gets flagged
+            self.drop_db_txos_of_replaced_txs(&mut pending_witness_scripts)?;
             self.update_db_colored_txos_from_bdk(include_spent, &pending_witness_scripts)?;
         }
 
@@ -3541,17 +3447,119 @@ impl Wallet {
         Ok(())
     }
 
+    /// Whether the BDK wallet holds the TX but does not consider it canonical.
+    fn bdk_dropped_tx(&self, txid: &str) -> bool {
+        let txid = Txid::from_str(txid).expect("DB holds valid txids");
+        self.bdk_wallet.tx_graph().get_tx(txid).is_some() && self.bdk_wallet.get_tx(txid).is_none()
+    }
+
+    /// Handle the unspent DB TXOs of TXs the BDK wallet dropped.
+    /// Only receive colorings: set `exists` to false. Other colorings: keep the TXO.
+    /// No coloring: delete the TXO and watch its pending-witness script again.
+    fn drop_db_txos_of_replaced_txs(
+        &self,
+        pending_witness_scripts: &mut HashMap<String, WatchedWitnessScript>,
+    ) -> Result<(), Error> {
+        let tx_graph = self.bdk_wallet.tx_graph();
+        let canonical_txids: HashSet<Txid> = self
+            .bdk_wallet
+            .transactions()
+            .map(|tx| tx.tx_node.txid)
+            .collect();
+        let replaced_txos: Vec<DbTxo> = self
+            .database
+            .iter_txos()?
+            .into_iter()
+            .filter(|t| t.exists && !t.spent)
+            .filter(|t| {
+                let txid = Txid::from_str(&t.txid).expect("DB holds valid txids");
+                !canonical_txids.contains(&txid) && tx_graph.get_tx(txid).is_some()
+            })
+            .collect();
+        if replaced_txos.is_empty() {
+            return Ok(());
+        }
+        // by TXO, whether all its colorings are receive ones
+        let replaced_idxs: HashSet<i32> = replaced_txos.iter().map(|t| t.idx).collect();
+        let mut colored_txo_idxs: HashMap<i32, bool> = HashMap::new();
+        for coloring in self
+            .database
+            .iter_colorings()?
+            .into_iter()
+            .filter(|c| replaced_idxs.contains(&c.txo_idx))
+        {
+            *colored_txo_idxs.entry(coloring.txo_idx).or_insert(true) &=
+                coloring.r#type == ColoringType::Receive;
+        }
+        for txo in replaced_txos {
+            match colored_txo_idxs.get(&txo.idx) {
+                Some(true) => {
+                    debug!(
+                        self.logger,
+                        "TXO {} of a dropped TX does not exist anymore",
+                        txo.outpoint()
+                    );
+                    self.database.update_txo(DbTxoActMod {
+                        idx: ActiveValue::Set(txo.idx),
+                        exists: ActiveValue::Set(false),
+                        ..Default::default()
+                    })?;
+                    continue;
+                }
+                Some(false) => continue,
+                None => {}
+            }
+            debug!(
+                self.logger,
+                "Dropping TXO {} of a dropped TX",
+                txo.outpoint()
+            );
+            if txo.pending_witness
+                && let Some(txout) = tx_graph.get_txout(txo.outpoint().into())
+            {
+                let script = txout.script_pubkey.to_hex_string();
+                self.database
+                    .set_pending_witness_script(DbPendingWitnessScriptActMod {
+                        script: ActiveValue::Set(script.clone()),
+                    })?;
+                pending_witness_scripts
+                    .entry(script)
+                    .or_insert(WatchedWitnessScript {
+                        pending: true,
+                        shared: false,
+                    });
+            }
+            self.database.del_txo(txo.idx)?;
+        }
+        Ok(())
+    }
+
+    /// A new TXO that pays one of `pending_witness_scripts` is flagged only if the receive is pending.
+    /// The paid script is then dropped. A shared script stays and flags every new TXO.
+    /// An output the wallet registered for its own TX is never flagged.
     fn update_db_colored_txos_from_bdk(
         &self,
         include_spent: bool,
-        pending_witness_scripts: &HashMap<String, bool>,
+        pending_witness_scripts: &HashMap<String, WatchedWitnessScript>,
     ) -> Result<(), Error> {
         let db_txos = self.database.iter_txos()?;
 
         let db_outpoints: HashSet<String> = db_txos
-            .into_iter()
+            .iter()
             .filter(|t| t.exists && (include_spent || !t.spent))
             .map(|u| u.outpoint().to_string())
+            .collect();
+        let receive_txo_idxs: HashSet<i32> = self
+            .database
+            .iter_colorings()?
+            .into_iter()
+            .filter(|c| c.r#type == ColoringType::Receive)
+            .map(|c| c.txo_idx)
+            .collect();
+        let own_outpoints: HashSet<String> = db_txos
+            .iter()
+            .filter(|t| !t.exists && !receive_txo_idxs.contains(&t.idx))
+            .map(|t| t.outpoint().to_string())
             .collect();
         let bdk_utxos: Box<dyn Iterator<Item = LocalOutput>> = if include_spent {
             Box::new(self.bdk_wallet.list_output())
@@ -3571,9 +3579,14 @@ impl Wallet {
         for new_utxo in new_utxos.iter().cloned() {
             let mut new_db_utxo: DbTxoActMod = new_utxo.clone().into();
             let script = new_utxo.txout.script_pubkey.to_hex_string();
-            if let Some(receive_pending) = pending_witness_scripts.get(&script) {
-                new_db_utxo.pending_witness = ActiveValue::Set(*receive_pending);
-                self.database.del_pending_witness_script(script)?;
+            // The wallet's own outputs never pay a watched script.
+            if !own_outpoints.contains(&new_utxo.outpoint.to_string())
+                && let Some(pws) = pending_witness_scripts.get(&script)
+            {
+                new_db_utxo.pending_witness = ActiveValue::Set(pws.pending);
+                if !pws.shared {
+                    self.database.del_pending_witness_script(script)?;
+                }
             }
             self.database.set_txo(new_db_utxo.clone())?;
         }
@@ -3590,7 +3603,7 @@ impl Wallet {
     }
 
     /// Sync all revealed scripts of both keychains.
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "wasm32"))]
     pub(crate) async fn full_sync(&mut self, online: Online) -> Result<(), Error> {
         self.sync(
             online.clone(),
@@ -3620,36 +3633,45 @@ impl Wallet {
 
     async fn _broadcast_tx(&self, tx: BdkTransaction) -> Result<BdkTransaction, Error> {
         crate::abort::check()?;
+        fault_point("broadcast")?;
         let txid = tx.compute_txid().to_string();
-        let indexer = self.indexer();
-        match crate::abort::write(indexer.broadcast(&tx)).await {
-            Ok(_) => {
-                debug!(self.logger, "Broadcasted TX with ID '{}'", txid);
-                Ok(tx)
-            }
-            Err(e) => {
-                match e {
-                    IndexerError::EsploraAsync(ref msg) => {
-                        if msg.contains("min relay fee not met") {
-                            return Err(Error::MinFeeNotMet { txid: txid.clone() });
-                        } else if msg.contains("Fee exceeds maximum configured") {
-                            return Err(Error::MaxFeeExceeded { txid: txid.clone() });
-                        }
-                    }
-                    // a cut broadcast may have reached the indexer
-                    IndexerError::Aborted => {}
-                }
-                if crate::abort::shield(indexer.get_tx_confirmations(&txid))
-                    .await?
-                    .is_none()
-                {
-                    return Err(Error::FailedBroadcast {
-                        details: e.to_string(),
-                    });
-                }
-                Ok(tx)
-            }
+        #[cfg(test)]
+        if MOCK_BROADCAST_FAIL.take() {
+            return Err(Error::FailedBroadcast {
+                details: s!("mocked broadcast failure"),
+            });
         }
+        #[cfg(test)]
+        crate::utils::BROADCAST_TXIDS.with_borrow_mut(|b| b.push(txid.clone()));
+        let indexer = self.indexer();
+        let e = match crate::abort::write(async {
+            Ok::<_, IndexerError>(indexer.broadcast(&tx).await)
+        })
+        .await
+        {
+            Ok(Ok(())) => {
+                debug!(self.logger, "Broadcasted TX with ID '{}'", txid);
+                fault_point("broadcast_sent")?;
+                return Ok(tx);
+            }
+            Ok(Err(e)) => {
+                if let Some(err) = broadcast_fee_error(&e, &txid) {
+                    return Err(err);
+                }
+                IndexerError::from(e)
+            }
+            // a cut broadcast may have reached the indexer
+            Err(e) => e,
+        };
+        if crate::abort::shield(indexer.get_tx_confirmations(&txid))
+            .await?
+            .is_none()
+        {
+            return Err(Error::FailedBroadcast {
+                details: e.to_string(),
+            });
+        }
+        Ok(tx)
     }
 
     async fn _broadcast_psbt(&mut self, signed_psbt: Psbt) -> Result<BdkTransaction, Error> {
@@ -3659,31 +3681,8 @@ impl Wallet {
 
     async fn _broadcast_signed_tx(&mut self, tx: BdkTransaction) -> Result<BdkTransaction, Error> {
         let tx = self._broadcast_tx(tx).await?;
+        #[cfg(test)]
         self.broadcast_txs.push(tx.clone());
-        fault_point("after_broadcast")?;
-
-        // a retried end finds its inputs spent by its own TX
-        let internal_unspents_outpoints: Vec<(String, u32)> = self
-            .bdk_wallet
-            .list_output()
-            .filter(|o| o.keychain == KeychainKind::Internal)
-            .map(|u| (u.outpoint.txid.to_string(), u.outpoint.vout))
-            .collect();
-
-        for input in tx.clone().input {
-            let txid = input.previous_output.txid.to_string();
-            let vout = input.previous_output.vout;
-            if internal_unspents_outpoints.contains(&(txid.clone(), vout)) {
-                continue;
-            }
-            let mut db_txo: DbTxoActMod = self
-                .database
-                .get_txo(&Outpoint { txid, vout })?
-                .expect("outpoint should be in the DB")
-                .into();
-            db_txo.spent = ActiveValue::Set(true);
-            self.database.update_txo(db_txo)?;
-        }
 
         // Apply the broadcast TX to BDK so its outputs are visible without a sync.
         // Esplora's sync uses second-resolution timestamps for evictions. Advance the local
@@ -3692,11 +3691,26 @@ impl Wallet {
         let last_seen = (now().unix_timestamp() as u64).saturating_add(1);
         self.bdk_wallet
             .apply_unconfirmed_txs([(tx.clone(), last_seen)]);
+        fault_point("after_broadcast")?;
         self.bdk_wallet.persist(&mut self.bdk_database)?;
 
         // Register the new colored outputs (e.g. the change) in the DB.
         let pending_witness_scripts = self._reconcile_pending_witness()?;
         self.update_db_colored_txos_from_bdk(false, &pending_witness_scripts)?;
+
+        for input in &tx.input {
+            if let Some(db_txo) = self
+                .database
+                .get_txo(&Outpoint::from(input.previous_output))?
+            {
+                let mut db_txo: DbTxoActMod = db_txo.into();
+                db_txo.spent = ActiveValue::Set(true);
+                self.database.update_txo(db_txo)?;
+            }
+        }
+        // the inputs are spent: release the colored reservations
+        self.database
+            .del_colored_reserved_txos_by_outpoints(&tx_inputs(&tx))?;
 
         Ok(tx)
     }
@@ -3706,37 +3720,14 @@ impl Wallet {
         psbt: &Psbt,
         r#type: WalletTransactionType,
     ) -> Result<(), Error> {
-        let tx = &psbt.unsigned_tx;
-        let txid = tx.compute_txid().to_string();
-        let (sent, received) = self.bdk_wallet.sent_and_received(tx);
-        let fee = self
-            .bdk_wallet
-            .calculate_fee(tx)
-            .map_err(|e| Error::Internal {
-                details: e.to_string(),
+        let idx = self
+            .database
+            .set_wallet_transaction(DbWalletTransactionActMod {
+                txid: ActiveValue::Set(psbt.unsigned_tx.compute_txid().to_string()),
+                r#type: ActiveValue::Set(r#type),
             })?;
-        let mut row = DbWalletTransactionActMod {
-            txid: ActiveValue::Set(txid.clone()),
-            r#type: ActiveValue::Set(r#type),
-            status: ActiveValue::Set(TransferStatus::Initiated),
-            inputs: ActiveValue::Set(
-                tx.input
-                    .iter()
-                    .map(|i| Outpoint::from(i.previous_output))
-                    .collect(),
-            ),
-            sent: ActiveValue::Set(sent.to_sat()),
-            received: ActiveValue::Set(received.to_sat()),
-            fee: ActiveValue::Set(fee.to_sat()),
-            ..Default::default()
-        };
-        // a txid has one row: a repeated begin renews it
-        if let Some(existing) = self.database.get_wallet_transaction_by_txid(&txid)? {
-            row.idx = ActiveValue::Set(existing.idx);
-            self.database.update_wallet_transaction(row)?;
-        } else {
-            self.database.set_wallet_transaction(row)?;
-        }
+        self.database
+            .set_reserved_txos(tx_inputs(&psbt.unsigned_tx), Some(idx), None)?;
         self.update_backup_info(false)?;
         Ok(())
     }
@@ -3749,30 +3740,39 @@ impl Wallet {
     ) -> Result<BdkTransaction, Error> {
         let signed_psbt = Psbt::from_str(&signed_psbt)?;
         self._check_vanilla_end(&signed_psbt, r#type)?;
+        // Register the created UTXOs before broadcast.
+        if r#type == WalletTransactionType::CreateUtxos {
+            let txid = signed_psbt.unsigned_tx.compute_txid().to_string();
+            for (vout, out) in signed_psbt.unsigned_tx.output.iter().enumerate() {
+                if let Some((KeychainKind::External, _)) = self
+                    .bdk_wallet
+                    .spk_index()
+                    .index_of_spk(out.script_pubkey.clone())
+                {
+                    self.register_own_txo(&txid, vout as u32, out.value.to_sat())?;
+                }
+            }
+        }
         let tx = self._broadcast_psbt(signed_psbt).await?;
         let txid = tx.compute_txid().to_string();
-        if let Some(existing) = self.database.get_wallet_transaction_by_txid(&txid)? {
-            self.database
-                .update_wallet_transaction(DbWalletTransactionActMod {
-                    idx: ActiveValue::Set(existing.idx),
-                    status: ActiveValue::Set(TransferStatus::WaitingConfirmations),
-                    ..Default::default()
-                })?;
-        } else {
+        match self.database.get_wallet_transaction_by_txid(&txid)? {
+            Some(wt) => self
+                .database
+                .del_reserved_txos_for_wallet_transaction(wt.idx)?,
             // a dry run or an abort leaves no row
-            self.database
-                .set_wallet_transaction(DbWalletTransactionActMod {
-                    txid: ActiveValue::Set(txid),
-                    r#type: ActiveValue::Set(r#type),
-                    status: ActiveValue::Set(TransferStatus::WaitingConfirmations),
-                    ..Default::default()
-                })?;
+            None => {
+                self.database
+                    .set_wallet_transaction(DbWalletTransactionActMod {
+                        txid: ActiveValue::Set(txid),
+                        r#type: ActiveValue::Set(r#type),
+                    })?;
+            }
         }
         self.update_backup_info(false)?;
         Ok(tx)
     }
 
-    /// Check that the PSBT is of the given vanilla operation and is not already ended.
+    /// Check that the PSBT is of the given vanilla operation.
     fn _check_vanilla_end(&self, psbt: &Psbt, r#type: WalletTransactionType) -> Result<(), Error> {
         let bdk_txid = psbt.unsigned_tx.compute_txid();
         let txid = bdk_txid.to_string();
@@ -3783,11 +3783,6 @@ impl Wallet {
             || row.as_ref().is_some_and(|t| t.r#type != r#type)
         {
             return Err(Error::WrongOperation { txid });
-        }
-        let initiated = row.is_some_and(|t| t.status == TransferStatus::Initiated);
-        // an ended TX is in the graph. A begun one is there only after a failed end or an outside broadcast.
-        if !initiated && self.bdk_wallet.tx_graph().get_tx(bdk_txid).is_some() {
-            return Err(Error::CannotEndTransfer { txid });
         }
         Ok(())
     }
@@ -3814,7 +3809,7 @@ impl Wallet {
         let res = self
             ._create_utxos(online, up_to, exact, num, size, fee_rate, skip_sync)
             .await;
-        self.commit(cp, res, |_| false).await
+        crate::abort::shield(self.commit(cp, res, |_| false)).await
     }
 
     async fn _create_utxos(
@@ -3830,19 +3825,10 @@ impl Wallet {
         info!(self.logger, "Creating UTXOs...");
         self._check_xprv()?;
         let psbt = self
-            ._create_utxos_begin(
-                online.clone(),
-                up_to,
-                exact,
-                num,
-                size,
-                fee_rate,
-                skip_sync,
-                true,
-            )
+            ._create_utxos_begin(online, up_to, exact, num, size, fee_rate, skip_sync, true)
             .await?;
         let signed_psbt = self.sign_psbt(psbt, None)?;
-        let res = self._create_utxos_end(online, signed_psbt).await?;
+        let res = crate::abort::end(self._create_utxos_end(online, signed_psbt)).await?;
         info!(self.logger, "Create UTXOs completed");
         Ok(res)
     }
@@ -3927,10 +3913,15 @@ impl Wallet {
         let (inputs, usable_btc_amount) = self
             .internal_unspents()
             .filter(|u| !reserved.contains(&u.outpoint))
-            .fold((vec![], 0), |(mut inputs, sum), u| {
+            .try_fold((vec![], 0u64), |(mut inputs, sum), u| {
                 inputs.push(u.outpoint);
-                (inputs, sum + u.txout.value.to_sat())
-            });
+                let sum =
+                    sum.checked_add(u.txout.value.to_sat())
+                        .ok_or_else(|| Error::Internal {
+                            details: s!("total UTXO value cannot exceed u64::MAX"),
+                        })?;
+                Ok::<_, Error>((inputs, sum))
+            })?;
         let utxo_size = size.unwrap_or(UTXO_SIZE);
         if utxo_size == 0 {
             return Err(Error::InvalidAmountZero);
@@ -3950,8 +3941,12 @@ impl Wallet {
         };
         let mut addresses = vec![];
         for _i in 0..num_try_creating {
-            addresses.push(self.get_new_address()?.script_pubkey());
+            addresses.push(
+                self.get_output_address(KeychainKind::External)?
+                    .script_pubkey(),
+            );
         }
+        let change = self.vanilla_change()?;
         if exact && !addresses.is_empty() && inputs.is_empty() {
             // BDK needs an input to compute the amount: assume one of the internal keychain
             let output = addresses
@@ -3983,7 +3978,13 @@ impl Wallet {
             });
         }
         while !addresses.is_empty() {
-            match self._create_split_tx(&inputs, &addresses, utxo_size, fee_rate_checked) {
+            match self._create_split_tx(
+                &inputs,
+                &addresses,
+                utxo_size,
+                fee_rate_checked,
+                change.clone(),
+            ) {
                 Ok(psbt) => {
                     if !dry_run {
                         self._record_vanilla_begin(&psbt, WalletTransactionType::CreateUtxos)?;
@@ -4061,6 +4062,26 @@ impl Wallet {
         Ok(num_utxos_created)
     }
 
+    /// The index of the TXO at `outpoint`, syncing the wallet first if it's not known yet.
+    async fn get_or_sync_txo_idx(&mut self, outpoint: &Outpoint) -> Result<i32, Error> {
+        if let Some(txo) = self.database.get_txo(outpoint)? {
+            return Ok(txo.idx);
+        }
+        self.sync_wallet(
+            SyncOptions {
+                keychain: SyncKeychain::Colored,
+                strategy: SyncStrategy::FastSync,
+            },
+            true,
+        )
+        .await?;
+        Ok(self
+            .database
+            .get_txo(outpoint)?
+            .ok_or(InternalError::Unexpected)?
+            .idx)
+    }
+
     /// Async version of `_prepare_rgb_psbt` for wasm32.
     ///
     /// Mirrors the native `_prepare_rgb_psbt` but stores consignment bytes and transfer info
@@ -4111,22 +4132,21 @@ impl Wallet {
         );
 
         let mut asset_beneficiaries = bmap![];
-        let mut extra_state = HashMap::<ContractId, Vec<(i32, Opout, AllocatedState)>>::new();
+        let mut extra_state =
+            HashMap::<ContractId, Vec<(BdkOutPoint, Opout, AllocatedState)>>::new();
         let mut input_opouts: HashMap<ContractId, HashMap<Opout, AllocatedState>> = HashMap::new();
         for (asset_id, transfer_info) in transfer_info_map.iter_mut() {
-            let asset_utxos = transfer_info.asset_spend.txo_map.values().cloned();
+            let asset_utxos = transfer_info.asset_spend.input_outpoints.iter().cloned();
             let mut all_opout_state_vec = Vec::new();
             for (explicit_seal, opout_state_map) in runtime.contract_assignments_for(
                 transfer_info.asset_info.contract_id,
                 asset_utxos.clone(),
             )? {
-                let txo_idx = self
-                    .database
-                    .get_txo(&explicit_seal.to_outpoint().into())?
-                    .expect("outpoint should be in the DB")
-                    .idx;
-                all_opout_state_vec
-                    .extend(opout_state_map.into_iter().map(|(o, s)| (txo_idx, o, s)));
+                all_opout_state_vec.extend(
+                    opout_state_map
+                        .into_iter()
+                        .map(|(o, s)| (explicit_seal.to_outpoint(), o, s)),
+                );
             }
 
             all_opout_state_vec.sort_by_key(|(_, _, state)| state_amount(state));
@@ -4156,7 +4176,7 @@ impl Wallet {
                 mint: transfer_info.original_assignments_needed.mint,
                 ..transfer_info.assignments_needed.clone()
             };
-            for (txo_idx, opout, state) in all_opout_state_vec {
+            for (outpoint, opout, state) in all_opout_state_vec {
                 let mut should_add_as_input = !rejected.contains(&opout);
                 if should_add_as_input {
                     should_add_as_input =
@@ -4166,14 +4186,14 @@ impl Wallet {
                     extra_state
                         .entry(transfer_info.asset_info.contract_id)
                         .or_default()
-                        .push((txo_idx, opout, state.clone()));
+                        .push((outpoint, opout, state.clone()));
                     continue;
                 }
 
                 inputs_added.add_opout_state(&opout, &state);
                 transfer_info
                     .assignments_spent
-                    .entry(txo_idx)
+                    .entry(outpoint)
                     .or_default()
                     .push(Assignment::from_opout_and_state(opout, &state));
                 if main_input_types.contains(&opout.ty) {
@@ -4221,7 +4241,8 @@ impl Wallet {
                     Assignment::InflationRight(amt) => (OS_INFLATION, Amount::from(*amt).into()),
                     Assignment::LinkRight => (OS_LINK, AllocatedState::Void),
                     Assignment::MintRight => (OS_MINT, AllocatedState::Void),
-                    _ => unreachable!(),
+                    Assignment::NonFungible => (OS_ASSET, main_inputs[0].1.clone()),
+                    Assignment::Any => unreachable!(),
                 };
                 asset_transition_builder = add_or_side_output(
                     asset_transition_builder,
@@ -4435,22 +4456,21 @@ impl Wallet {
         }
 
         for id in runtime.contracts_assigning(prev_outputs.clone())? {
-            let asset_txos = transfer_info_map
+            let asset_utxos = transfer_info_map
                 .get(&id.to_string())
-                .map(|t| &t.asset_spend.txo_map);
+                .map(|t| &t.asset_spend.input_outpoints);
             let state = runtime.contract_assignments_for(id, prev_outputs.clone())?;
             let entry = extra_state.entry(id).or_default();
             for (explicit_seal, opout_state_map) in state {
-                let txo_idx = self
-                    .database
-                    .get_txo(&explicit_seal.to_outpoint().into())?
-                    .expect("outpoint should be in the DB")
-                    .idx;
                 // a batch asset moves the allocations on its own inputs: extra transitions move the others
-                if asset_txos.is_some_and(|m| m.contains_key(&txo_idx)) {
+                if asset_utxos.is_some_and(|u| u.contains(&explicit_seal.to_outpoint().into())) {
                     continue;
                 }
-                entry.extend(opout_state_map.into_iter().map(|(o, s)| (txo_idx, o, s)));
+                entry.extend(
+                    opout_state_map
+                        .into_iter()
+                        .map(|(o, s)| (explicit_seal.to_outpoint(), o, s)),
+                );
             }
         }
 
@@ -4461,7 +4481,7 @@ impl Wallet {
             let schema = runtime.contract_schema(cid)?;
             // Load one builder per transition type and clone it for each allocation. Each load reads the contract schema rules.
             let mut builders: HashMap<TransitionType, TransitionBuilder> = HashMap::new();
-            for (txo_idx, opout, state) in opout_state_map {
+            for (outpoint, opout, state) in opout_state_map {
                 let transition_type = schema.default_transition_for_assignment(&opout.ty);
                 let mut extra_builder = match builders.entry(transition_type) {
                     Entry::Occupied(entry) => entry.get().clone(),
@@ -4484,7 +4504,7 @@ impl Wallet {
                 extra_allocations
                     .entry(cid.to_string())
                     .or_default()
-                    .entry(txo_idx)
+                    .entry(outpoint)
                     .or_default()
                     .push((assignment, destination));
                 extra_transitions.push(extra_transition);
@@ -4577,7 +4597,7 @@ impl Wallet {
                     .unwrap();
                 let asset_input_opouts = asset_opouts.keys().cloned().collect();
                 let to_reject =
-                    self._check_dag(&ops_dag, reject_opouts, allow_opouts, &asset_input_opouts)?;
+                    rejected_opouts(&ops_dag, reject_opouts, allow_opouts, &asset_input_opouts)?;
                 if !to_reject.is_empty() {
                     warn!(
                         self.logger,
@@ -4616,6 +4636,7 @@ impl Wallet {
             donation,
             min_confirmations,
             expiration_timestamp,
+            created_at: now().unix_timestamp(),
             entropy,
             operation_secret_key: None,
             sender_transport_endpoint: None,
@@ -4650,7 +4671,12 @@ impl Wallet {
         // prepare BDK PSBT
         let mut all_inputs: HashSet<BdkOutPoint> = transfer_info_map
             .values()
-            .flat_map(|ti| ti.asset_spend.txo_map.values().map(|o| o.clone().into()))
+            .flat_map(|ti| {
+                ti.asset_spend
+                    .input_outpoints
+                    .iter()
+                    .map(|o| o.clone().into())
+            })
             .collect();
         self._restore_missing_bdk_inputs(&all_inputs).await?;
         let (mut psbt, btc_change) = self._try_prepare_psbt(
@@ -4688,7 +4714,11 @@ impl Wallet {
             .await?
         {
             Some(fascia) => fascia,
-            None => return Ok(PrepareTransferPsbtResult::Retry),
+            None => {
+                // a retry builds a new TXID: drop what this attempt stored
+                self.transfer_artifacts.remove(&txid);
+                return Ok(PrepareTransferPsbtResult::Retry);
+            }
         };
 
         // Recompute txid after rgb_commit changed the OP_RETURN output
@@ -4713,39 +4743,29 @@ impl Wallet {
         batch_info.sender_transport_endpoint = sender_transport_endpoint;
         batch_info.unsigned_psbt = Some(psbt.serialize());
         let info = batch_info.clone();
-        // reserve all inputs, also the ones with no allocations, until the operation ends, fails or
-        // expires
-        let artifacts = self
-            .transfer_artifacts
-            .get_mut(&final_txid)
-            .expect("set by _prepare_rgb_psbt_wasm");
-        artifacts.inputs = psbt
-            .unsigned_tx
-            .input
-            .iter()
-            .map(|i| i.previous_output.into())
-            .collect();
-        artifacts.expiration = info
-            .expiration_timestamp
-            .unwrap_or_else(|| now().unix_timestamp() + DURATION_SEND_TRANSFER);
 
         let batch_transfer_idx = if dry_run {
             None
         } else {
             // save the send as Initiated to reserve its inputs
-            Some(self._save_transfers(
-                final_txid,
-                transfer_info_map,
-                info.extra_allocations,
-                info.btc_change,
-                TransferStatus::Initiated,
-                min_confirmations,
-                expiration_timestamp,
-                info.operation_secret_key,
-                info.sender_transport_endpoint,
-                info.unsigned_psbt,
-                &HashMap::new(),
-            )?)
+            Some(
+                self._save_transfers(
+                    final_txid,
+                    transfer_info_map,
+                    info.extra_allocations,
+                    info.btc_change,
+                    TransferStatus::Initiated,
+                    min_confirmations,
+                    expiration_timestamp,
+                    info.created_at,
+                    info.operation_secret_key,
+                    info.sender_transport_endpoint,
+                    info.unsigned_psbt,
+                    &HashMap::new(),
+                    &tx_inputs(&psbt.unsigned_tx),
+                )
+                .await?,
+            )
         };
 
         Ok(PrepareTransferPsbtResult::Success(BeginOperationData {
@@ -4774,15 +4794,15 @@ impl Wallet {
     async fn _resolve_claims(
         &self,
         pending: &mut PendingConsignment<true>,
+        claims: Option<&PendingClaims>,
     ) -> Result<ClaimsResolution, Error> {
-        let claims: Vec<Claim> = pending.pending().unresolved_claims().cloned().collect();
-        if claims.is_empty() {
+        let Some(PendingClaims {
+            bridge_location: location,
+            claims,
+        }) = claims
+        else {
             return Ok(ClaimsResolution::NoClaims);
-        }
-        let location = BridgedFungibleAsset::bridge_location(&pending.consignment().genesis)
-            .map_err(|e| Error::Internal {
-                details: format!("unexpected bridge location error: {e:?}"),
-            })?;
+        };
         let BridgeLocation::Evm(EvmContract { chain_id, address }) = location.clone();
         let Some(evm_client) = self._evm_client(chain_id) else {
             warn!(
@@ -4790,10 +4810,10 @@ impl Wallet {
                 "Cannot resolve mint locks: no EVM RPC URL configured for chain ID {chain_id}, \
                  will retry"
             );
-            return Ok(ClaimsResolution::Retry);
+            return Ok(ClaimsResolution::Retry(Error::NoEvmRpcUrl { chain_id }));
         };
-        let resolver = MintClaimResolver::fetch(&evm_client, &location, &claims).await?;
-        let checked = match CheckedClaimResolver::with(&resolver, location) {
+        let resolver = MintClaimResolver::fetch(&evm_client, location, claims).await?;
+        let checked = match CheckedClaimResolver::with(&resolver, location.clone()) {
             Ok(checked) => checked,
             Err(ClaimResolverError::WrongChainId { expected, actual }) => {
                 warn!(
@@ -4801,25 +4821,15 @@ impl Wallet {
                     "Cannot resolve mint locks: the EVM RPC endpoint configured for chain ID \
                      {expected} is on chain ID {actual}, will retry"
                 );
-                return Ok(ClaimsResolution::Retry);
+                return Ok(ClaimsResolution::Retry(Error::EvmChainIdMismatch {
+                    expected,
+                    actual,
+                }));
             }
             Err(e) => return Err(e.into()),
         };
-        let mut unconfirmed = vec![];
-        for claim in &claims {
-            match pending.resolve_claim(&checked, claim) {
-                Ok(()) => {}
-                Err(ClaimResolverError::Unconfirmed(opid)) if resolver.is_expired(&opid) => {
-                    let Claim::Lock { before_block, .. } = claim;
-                    return Err(Error::MintLockExpired {
-                        opid: opid.to_string(),
-                        before_block: *before_block,
-                    });
-                }
-                Err(ClaimResolverError::Unconfirmed(opid)) => unconfirmed.push(opid),
-                Err(e) => return Err(e.into()),
-            }
-        }
+        let unconfirmed =
+            resolve_claims(pending, &checked, claims, |opid| resolver.is_expired(opid))?;
         Ok(ClaimsResolution::Resolved {
             evm_client,
             chain_id,
@@ -4833,10 +4843,10 @@ impl Wallet {
     /// consignment.
     async fn _waiting_for_mint_locks(
         &self,
-        recipient_id: &str,
+        transfer: &DbTransfer,
         consignment_bytes: &[u8],
     ) -> Result<bool, Error> {
-        let Some(entry) = self.pending_mint_locks.get(recipient_id) else {
+        let Some(entry) = self.pending_mint_locks.get(&self.get_receive_dir(transfer)) else {
             return Ok(false);
         };
         if hex::encode(sha256_digest(consignment_bytes)) != entry.consignment_digest {
@@ -4877,52 +4887,28 @@ impl Wallet {
         Ok(true)
     }
 
-    async fn _get_reject_list_async(
-        &self,
-        source: &RejectListSource,
-    ) -> Result<(HashSet<Opout>, HashSet<Opout>), Error> {
-        let reject_list_url = match source {
-            RejectListSource::Url(url) => url,
+    async fn _get_reject_list_async(&self, source: &RejectListSource) -> Result<RejectList, Error> {
+        let (reject_list, invalid) = match source {
+            RejectListSource::Url(url) => parse_reject_list(
+                &crate::abort::race(RejectListClient::new(url)?.get_reject_list()).await?,
+            ),
             RejectListSource::Evm(EvmContract { chain_id, address }) => {
                 let evm_client = self._evm_client(*chain_id).ok_or(Error::NoEvmRpcUrl {
                     chain_id: *chain_id,
                 })?;
-                return Ok(evm_client.reject_list_entries(address).await?.decisions());
+                (
+                    reject_list_from_evm(&evm_client.reject_list_entries(address).await?)?,
+                    0,
+                )
             }
         };
-        let list =
-            crate::abort::race(RejectListClient::new(reject_list_url)?.get_reject_list()).await?;
-        // trim each line and skip empty ones, count the invalid ones and warn once
-        let mut opout_map = HashMap::new();
-        let mut invalid = 0;
-        for line in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let (is_allow, opout_str) = line.strip_prefix("!").map_or((false, line), |s| (true, s));
-            match Opout::from_str(opout_str) {
-                Ok(opout) => {
-                    opout_map.insert(opout, is_allow);
-                }
-                Err(_) => invalid += 1,
-            }
-        }
         if invalid > 0 {
             warn!(
                 self.logger,
                 "Ignoring {invalid} invalid opout(s) in reject list"
             );
         }
-        let (allow_opouts, reject_opouts) = opout_map.into_iter().fold(
-            (HashSet::new(), HashSet::new()),
-            |(mut allow, mut reject), (o, allowed)| {
-                if allowed {
-                    allow.insert(o);
-                } else {
-                    reject.insert(o);
-                }
-                (allow, reject)
-            },
-        );
-
-        Ok((reject_opouts, allow_opouts))
+        Ok(reject_list)
     }
 
     /// The canonical ACK/NACK content message digest used both when signing (recipient) and
@@ -5036,16 +5022,25 @@ impl Wallet {
 
     /// Decrypt the released signed TX, verify it, save it so it can be broadcast again until the
     /// broadcast deadline and broadcast it.
+    ///
+    /// With a broadcast deadline, a failed broadcast doesn't fail the refresh: the ACK released the
+    /// TX, which the sender may still broadcast, and the refresh broadcasts it again until the
+    /// deadline, failing the transfer if it isn't confirmed by then. Without one, the error is
+    /// returned and the transfer can only be failed once expired (see `fail_transfers`).
     async fn broadcast_received_tx(
         &mut self,
-        recipient_id: &str,
+        transfer: &DbTransfer,
         signed_tx_b64: &str,
         signed_tx_hash: &str,
         sender_pubkey_hex: &str,
         recipient_seed: &[u8],
+        has_broadcast_deadline: bool,
     ) -> Result<(), Error> {
-        let tx_bytes = Self::decrypt_payload_with_shared_key(
-            signed_tx_b64,
+        let enc = general_purpose::STANDARD
+            .decode(signed_tx_b64)
+            .map_err(InternalError::from)?;
+        let tx_bytes = Self::decrypt_blob_with_shared_key(
+            enc,
             Encryption::Required,
             recipient_seed,
             sender_pubkey_hex,
@@ -5056,15 +5051,27 @@ impl Wallet {
                 details: e.to_string(),
             })?;
         self.received_signed_txs
-            .insert(recipient_id.to_string(), tx_bytes);
-        self._broadcast_tx(tx).await?;
-        Ok(())
+            .insert(self.get_receive_dir(transfer), tx_bytes);
+        match self._broadcast_tx(tx).await {
+            Ok(_) => Ok(()),
+            Err(e) if has_broadcast_deadline => {
+                warn!(
+                    self.logger,
+                    "Failed to broadcast the released TX, will retry until the broadcast deadline: {e}"
+                );
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Broadcast again the signed TX released to a recipient, if saved, e.g. after it was evicted
     /// from the mempool. Failures are only logged, as the TX may e.g. have been replaced.
-    async fn rebroadcast_received_tx(&self, recipient_id: &str) {
-        let Some(tx_bytes) = self.received_signed_txs.get(recipient_id) else {
+    async fn rebroadcast_received_tx(&self, transfer: &DbTransfer) {
+        let Some(tx_bytes) = self
+            .received_signed_txs
+            .get(&self.get_receive_dir(transfer))
+        else {
             return;
         };
         let tx: BdkTransaction = match bdk_wallet::bitcoin::consensus::encode::deserialize(tx_bytes)
@@ -5095,27 +5102,36 @@ impl Wallet {
     }
 
     /// Forget the proxy data of a received consignment. The consignment stays.
-    fn clear_received_data(&mut self, recipient_id: &str) {
-        self.received_valid_consignments.remove(recipient_id);
-        self.received_consignment_meta.remove(recipient_id);
-        self.received_signed_txs.remove(recipient_id);
-        self.pending_mint_locks.remove(recipient_id);
+    fn clear_received_data(&mut self, transfer: &DbTransfer) {
+        let key = self.get_receive_dir(transfer);
+        self.received_valid_consignments.remove(&key);
+        self.received_consignment_meta.remove(&key);
+        self.received_unsafe_txids.remove(&key);
+        self.received_signed_txs.remove(&key);
+        self.pending_mint_locks.remove(&key);
     }
 
     async fn _refuse_consignment_async(
         &mut self,
-        data: &ProxyReceiveData,
-        recipient_id: &str,
+        mode: &ReceiveMode<'_>,
+        transfer: &DbTransfer,
         recipient_seed: &[u8],
         updated_batch_transfer: &mut DbBatchTransferActMod,
         mint: bool,
     ) -> Result<Option<DbBatchTransfer>, Error> {
+        let recipient_id = transfer
+            .recipient_id
+            .as_deref()
+            .expect("transfer should have a recipient ID");
         debug!(
             self.logger,
             "Refusing invalid consignment for {recipient_id}"
         );
-        // a mint has no operation on the sender proxy: it gets no NACK
-        if !mint {
+        // A mint has no operation on the sender proxy, and an out-of-band receive has no proxy:
+        // neither gets a NACK.
+        if let ReceiveMode::Proxy(data) = mode
+            && !mint
+        {
             match self
                 .sign_and_post_ack(
                     &data.sender_proxy,
@@ -5138,13 +5154,20 @@ impl Wallet {
                 }
             };
         }
-        // a sync may have flagged a TXO paying the script of the refused receive
-        let scripts = script_buf_from_recipient_id(recipient_id.to_string())?
-            .into_iter()
-            .collect();
-        self._unflag_pending_witness_txos(&HashSet::new(), &scripts)?;
-        self.clear_received_data(recipient_id);
-        self.received_consignments.remove(recipient_id);
+        // A sync can flag a TXO that pays the script of the refused receive.
+        // Pending witness reconciliation handles a shared script.
+        if transfer.receive_dir.is_none() {
+            let scripts = script_buf_from_recipient_id(recipient_id.to_string())?
+                .into_iter()
+                .collect();
+            self._unflag_pending_witness_txos(&HashSet::new(), &scripts)?;
+        }
+        self.clear_received_data(transfer);
+        // An out-of-band receive keeps the consignment it was given.
+        if let ReceiveMode::Proxy(_) = mode {
+            let key = self.get_receive_dir(transfer);
+            self.received_consignments.remove(&key);
+        }
         updated_batch_transfer.status = ActiveValue::Set(TransferStatus::Failed);
         Ok(Some(
             self.database
@@ -5181,38 +5204,107 @@ impl Wallet {
         invoice_id: &str,
         recipient_seed: &[u8],
     ) -> Result<Option<(String, GetConsignmentResponse)>, Error> {
+        let Some(listed) = self
+            .list_proxy_invoice_transfers(proxy_url, invoice_id, recipient_seed)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let mut failure = None;
+        for (tid, state) in listed {
+            if state != ProxyTransferState::Pending {
+                continue;
+            }
+            match self
+                .fetch_invoice_transfer(proxy_url, invoice_id, &tid)
+                .await
+            {
+                Ok(Some(r)) => return Ok(Some((tid, r))),
+                Ok(None) => continue,
+                Err(e) if proxy_lookup_failed(&e) => {
+                    failure.get_or_insert(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        failure.map_or(Ok(None), Err)
+    }
+
+    /// Transfers to an invoice on a proxy, with their state, sorted by ID.
+    /// Returns `None` if the proxy does not know the invoice. Ignores IDs that fail
+    /// [`is_transfer_id`].
+    async fn list_proxy_invoice_transfers(
+        &self,
+        proxy_url: &str,
+        invoice_id: &str,
+        recipient_seed: &[u8],
+    ) -> Result<Option<Vec<(String, ProxyTransferState)>>, Error> {
         let res = list_invoice_transfers(proxy_url, invoice_id, recipient_seed).await?;
         let Some(transfers) = lookup_answer(proxy_url, res, INVOICE_UNKNOWN_CODES)? else {
             return Ok(None);
         };
-        let mut pending: Vec<String> = transfers
+        let mut listed: Vec<(String, ProxyTransferState)> = transfers
             .into_iter()
-            .filter(|(_, state)| *state == ProxyTransferState::Pending)
-            .map(|(tid, _)| tid)
-            .collect();
-        pending.sort();
-        let mut failure = None;
-        for tid in pending {
-            let result = match self._get_consignment_async(proxy_url, &tid).await {
-                Ok(Some(r)) => r,
-                Ok(None) => continue,
-                Err(e) if proxy_lookup_failed(&e) => {
-                    failure.get_or_insert(e);
-                    continue;
+            .filter(|(transfer_id, _)| {
+                let valid = is_transfer_id(transfer_id);
+                if !valid {
+                    warn!(self.logger, "Ignoring invalid transfer ID {transfer_id:?}");
                 }
-                Err(e) => return Err(e),
-            };
-            // a transfer whose ID doesn't match the sender pubkey was not posted by its sender
-            if transfer_id(invoice_id, &result.sender_pk) != tid {
-                warn!(
-                    self.logger,
-                    "Ignoring transfer {tid}, which doesn't match its sender pubkey"
-                );
-                continue;
-            }
-            return Ok(Some((tid, result)));
+                valid
+            })
+            .collect();
+        listed.sort_by(|(a, _), (b, _)| a.cmp(b));
+        Ok(Some(listed))
+    }
+
+    /// Download the consignment of a transfer.
+    /// Returns `None` if it is not available or the sender pubkey does not match the transfer ID.
+    async fn fetch_invoice_transfer(
+        &self,
+        proxy_url: &str,
+        invoice_id: &str,
+        transfer_id: &str,
+    ) -> Result<Option<GetConsignmentResponse>, Error> {
+        let Some(result) = self._get_consignment_async(proxy_url, transfer_id).await? else {
+            return Ok(None);
+        };
+        if !Self::posted_by_sender(invoice_id, transfer_id, &result) {
+            warn!(
+                self.logger,
+                "Ignoring transfer {transfer_id}, which does not match its sender pubkey"
+            );
+            return Ok(None);
         }
-        failure.map_or(Ok(None), Err)
+        Ok(Some(result))
+    }
+
+    /// Seal blinding of a proxy transfer, derived from the keys of both parties.
+    /// Returns `None` if the sender pubkey is invalid.
+    fn proxy_seal_blinding(
+        recipient_seed: &[u8],
+        sender_pubkey: &str,
+    ) -> Result<Option<u64>, Error> {
+        let seed: [u8; 32] = recipient_seed.try_into().map_err(|_| Error::Internal {
+            details: s!("invalid recipient secret key"),
+        })?;
+        let Some(sender_vk) = hex::decode(sender_pubkey)
+            .ok()
+            .and_then(|pk| verifying_key_from_bytes(&pk).ok())
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            derive_shared(&ed25519_from_seed(&seed), &sender_vk)?.seal_blinding,
+        ))
+    }
+
+    /// Whether the transfer ID matches the sender pubkey. If not, the sender did not post it.
+    fn posted_by_sender(
+        invoice_id: &str,
+        transfer_id: &str,
+        result: &GetConsignmentResponse,
+    ) -> bool {
+        self::transfer_id(invoice_id, &result.sender_pk) == transfer_id
     }
 
     /// Whether a blind receive still waiting for the counterparty may be failed, which releases its
@@ -5238,7 +5330,7 @@ impl Wallet {
         if !batch_transfer.is_expired_with_margin(now, PROXY_CLOCK_SKEW_MARGIN_SECS) {
             return Ok(false);
         }
-        if retention_deadline + skew_margin < now {
+        if retention_deadline.saturating_add(skew_margin) < now {
             return Ok(true);
         }
         let batch_transfer_data =
@@ -5281,21 +5373,61 @@ impl Wallet {
         Ok(true)
     }
 
-    /// Let the recipient proxy delete the data of a transfer that has been handled. Failures are
-    /// only logged, as the proxy deletes the data anyway once the invoice expires.
-    async fn mark_transfer_retrieved(
+    /// Queue a [`Self::release_transfer_data`] call for the next save of the state.
+    /// After a rollback the wallet may still need the proxy data.
+    fn release_transfer_data_on_commit(
+        &mut self,
+        proxy_url: &str,
+        transfer_id: &str,
+        recipient_seed: &[u8],
+        delete: bool,
+    ) {
+        self.pending_releases.push(PendingRelease {
+            proxy_url: proxy_url.to_string(),
+            transfer_id: transfer_id.to_string(),
+            recipient_seed: recipient_seed.to_vec(),
+            delete,
+        });
+    }
+
+    /// Run the releases of a saved state. With `shielded`, an abort does not stop them.
+    pub(crate) async fn release_committed_transfers(&mut self, shielded: bool) {
+        for r in std::mem::take(&mut self.pending_releases) {
+            let release = self.release_transfer_data(
+                &r.proxy_url,
+                &r.transfer_id,
+                &r.recipient_seed,
+                r.delete,
+            );
+            if shielded {
+                crate::abort::shield(release).await;
+            } else {
+                release.await;
+            }
+        }
+    }
+
+    /// Let the proxy delete the data of a handled transfer (`transfer.retrieved`).
+    /// With `delete`, also free its invoice quota slot (`transfer.delete`). Failures are only logged.
+    async fn release_transfer_data(
         &self,
         proxy_url: &str,
         transfer_id: &str,
         recipient_seed: &[u8],
+        delete: bool,
     ) {
         let Ok(seed) = <[u8; 32]>::try_from(recipient_seed) else {
             return;
         };
         let sk = ed25519_from_seed(&seed);
-        let digest = sha256_digest(transfer_retrieved_message(transfer_id).as_bytes());
-        let signature = hex::encode(sign_ed25519(&sk, &digest));
+        let message = if delete {
+            delete_transfer_message(transfer_id)
+        } else {
+            transfer_retrieved_message(transfer_id)
+        };
+        let signature = hex::encode(sign_ed25519(&sk, &sha256_digest(message.as_bytes())));
         let res = match ProxyClient::new(proxy_url) {
+            Ok(client) if delete => client.delete_transfer(transfer_id, &signature).await,
             Ok(client) => client.transfer_retrieved(transfer_id, &signature).await,
             Err(e) => Err(e),
         };
@@ -5303,9 +5435,9 @@ impl Wallet {
             Ok(r) if r.error.is_none() => {}
             Ok(r) => warn!(
                 self.logger,
-                "Failed to mark transfer as retrieved: {:?}", r.error
+                "Failed to release the transfer data: {:?}", r.error
             ),
-            Err(e) => warn!(self.logger, "Failed to mark transfer as retrieved: {e}"),
+            Err(e) => warn!(self.logger, "Failed to release the transfer data: {e}"),
         }
     }
 
@@ -5322,11 +5454,6 @@ impl Wallet {
         donation_tx: Option<BdkTransaction>,
     ) -> Result<Option<DbBatchTransfer>, Error> {
         debug!(self.logger, "ACKing consignment...");
-
-        let recipient_id = transfer
-            .recipient_id
-            .clone()
-            .expect("transfer should have a recipient ID");
 
         // record our own ACK on the transfer
         let mut updated_transfer: DbTransferActMod = transfer.clone().into();
@@ -5373,23 +5500,24 @@ impl Wallet {
 
         // the shared deadline for broadcasting the TX, after which (plus a confirmation margin)
         // the transfer is failed if the TX is not confirmed
+        let mut has_broadcast_deadline = false;
         if let Some(grace) = retention_grace {
-            updated_batch_transfer.broadcast_deadline = ActiveValue::Set(broadcast_deadline(
-                res.expires_at.as_deref(),
-                grace,
-                batch_transfer.expiration,
-            ));
+            let deadline =
+                broadcast_deadline(res.expires_at.as_deref(), grace, batch_transfer.expiration);
+            has_broadcast_deadline = deadline.is_some();
+            updated_batch_transfer.broadcast_deadline = ActiveValue::Set(deadline);
         }
 
         match (res.signed_tx, res.signed_tx_hash, res.sender_pk) {
             (Some(signed_tx), Some(signed_tx_hash), Some(sender_pubkey)) => {
                 // the TX has been released: decrypt and broadcast it
                 self.broadcast_received_tx(
-                    &recipient_id,
+                    transfer,
                     &signed_tx,
                     &signed_tx_hash,
                     &sender_pubkey,
                     recipient_seed,
+                    has_broadcast_deadline,
                 )
                 .await?;
                 updated_batch_transfer.status =
@@ -5430,7 +5558,7 @@ impl Wallet {
         batch_transfer: &DbBatchTransfer,
         transfer: &DbTransfer,
         updated_batch_transfer: &mut DbBatchTransferActMod,
-        data: &ProxyReceiveData,
+        mode: &ReceiveMode<'_>,
         recipient_seed: &[u8],
         donation_tx: Option<BdkTransaction>,
         mint: bool,
@@ -5446,6 +5574,26 @@ impl Wallet {
                     .update_batch_transfer(updated_batch_transfer)?,
             ));
         }
+        let data = match mode {
+            ReceiveMode::Proxy(data) => data,
+            // The ACK goes to the sender out-of-band.
+            ReceiveMode::OutOfBand { .. } => {
+                let mut updated_transfer: DbTransferActMod = transfer.clone().into();
+                updated_transfer.ack = ActiveValue::Set(Some(true));
+                self.database.update_transfer(&mut updated_transfer)?;
+                let status = if let Some(tx) = donation_tx {
+                    self._broadcast_tx(tx).await?;
+                    TransferStatus::WaitingConfirmations
+                } else {
+                    TransferStatus::WaitingBroadcast
+                };
+                updated_batch_transfer.status = ActiveValue::Set(status);
+                return Ok(Some(
+                    self.database
+                        .update_batch_transfer(updated_batch_transfer)?,
+                ));
+            }
+        };
         #[cfg(test)]
         if MOCK_ACK_PENDING.take() {
             return Ok(None);
@@ -5462,14 +5610,10 @@ impl Wallet {
                     self.logger,
                     "Sender proxy retention grace ({grace}s) is below the acceptable minimum"
                 );
-                let recipient_id = transfer
-                    .recipient_id
-                    .clone()
-                    .expect("transfer should have a recipient ID");
                 return self
                     ._refuse_consignment_async(
-                        data,
-                        &recipient_id,
+                        mode,
+                        transfer,
                         recipient_seed,
                         updated_batch_transfer,
                         false,
@@ -5491,23 +5635,46 @@ impl Wallet {
         .await
     }
 
-    /// Fetch the media of a contract from the proxy and check it against the contract. Return
-    /// `false` if it is missing and an error if it does not match.
+    /// Check the media of a contract. Return `false` if a media is missing. A proxy receive
+    /// adds the fetched blobs to the wallet only after all of them verify.
     #[allow(clippy::too_many_arguments)]
     async fn _contract_media_verified(
         &mut self,
         runtime: &RgbRuntime,
         valid_contract: &ValidContract,
         asset_schema: AssetSchema,
-        data: &ProxyReceiveData,
+        mode: &ReceiveMode<'_>,
         recipient_seed: &[u8],
-        seed: &[u8; 32],
-        sender_vk: &VerifyingKey,
     ) -> Result<bool, Error> {
         let attachments = self.extract_attachments(runtime, valid_contract, asset_schema)?;
+        let data = match mode {
+            ReceiveMode::Proxy(data) => data,
+            // Use the wallet media first, then the given bytes that match the digest.
+            ReceiveMode::OutOfBand { media } => {
+                let Some(new_media) = self.match_media(attachments, media) else {
+                    error!(
+                        self.logger,
+                        "Cannot find the media file but the contract defines one"
+                    );
+                    return Ok(false);
+                };
+                self.media.borrow_mut().extend(new_media);
+                return Ok(true);
+            }
+        };
+        let seed: &[u8; 32] = &recipient_seed.try_into().map_err(|_| Error::Internal {
+            details: s!("invalid recipient secret key"),
+        })?;
+        let sender_vk = &hex::decode(&data.sender_pubkey)
+            .ok()
+            .and_then(|pk| verifying_key_from_bytes(&pk).ok())
+            .ok_or_else(|| Error::Internal {
+                details: s!("invalid sender pubkey"),
+            })?;
+        let mut fetched = HashMap::new();
         for attachment in attachments {
             let digest = hex::encode(attachment.digest);
-            if self.media.contains_key(&digest) {
+            if self.media.borrow().contains_key(&digest) || fetched.contains_key(&digest) {
                 continue;
             }
             let derived = derive_shared(&ed25519_from_seed(seed), sender_vk)?;
@@ -5537,20 +5704,92 @@ impl Wallet {
                     "Attached file does not match the contract: {e}"
                 )
             })?;
-            self.media.insert(digest, plaintext);
+            fetched.insert(digest, plaintext);
         }
+        self.media.borrow_mut().extend(fetched);
         Ok(true)
     }
 
-    fn validation_error(e: ValidationError) -> Error {
-        match e {
-            ValidationError::ResolverError(e) => Error::Network {
-                details: e.to_string(),
-            },
-            e => Error::Internal {
-                details: format!("unexpected consignment validation error: {e}"),
-            },
+    /// Validate a consignment: the deterministic checks, the claims, then the witnesses. Return
+    /// it with the chain resolver that served the witnesses.
+    async fn _validate_consignment(
+        &self,
+        consignment: &RgbTransfer,
+        witness_id: RgbTxid,
+        validation_config: &ValidationConfig,
+    ) -> Result<(ValidConsignment<true>, PreFetchResolver), Error> {
+        let asset_schema: AssetSchema = consignment.schema_id().try_into()?;
+        let mut pending = consignment
+            .clone()
+            .validate_deterministic(&asset_schema.schema_rules(), validation_config)
+            .map_err(Self::validation_error)?;
+        let claims = pending_claims(&mut pending, asset_schema)?;
+        match self._resolve_claims(&mut pending, claims.as_ref()).await? {
+            ClaimsResolution::NoClaims => {}
+            ClaimsResolution::Resolved { unconfirmed, .. } => {
+                if let Some(opid) = unconfirmed.first() {
+                    return Err(Error::MintLockNotFound {
+                        opid: opid.to_string(),
+                    });
+                }
+            }
+            ClaimsResolution::Retry(e) => return Err(e),
         }
+        let chain_resolver = self
+            .prefetch_consignment_witnesses(consignment, Some(witness_id))
+            .await?;
+        let resolver = OffchainResolverWasm {
+            witness_id: Some(witness_id),
+            consignment,
+            fallback: &chain_resolver,
+        };
+        pending
+            .pending()
+            .resolve_all(&resolver)
+            .map_err(Self::validation_error)?;
+        Ok((pending.finalize(), chain_resolver))
+    }
+
+    /// The validated copy of a received consignment. Validate again when it is gone.
+    async fn _received_valid_transfer(
+        &self,
+        batch_transfer: &DbBatchTransfer,
+        transfer: &DbTransfer,
+    ) -> Result<ValidConsignment<true>, Error> {
+        if let Some(v) = self
+            .received_valid_consignments
+            .get(&self.get_receive_dir(transfer))
+        {
+            return Ok(v.clone());
+        }
+        let consignment_bytes = self
+            .received_consignments
+            .get(&self.get_receive_dir(transfer))
+            .ok_or_else(|| Error::Internal {
+                details: s!("consignment not found in memory"),
+            })?;
+        let consignment = RgbTransfer::load(&consignment_bytes[..]).map_err(InternalError::from)?;
+        let txid = batch_transfer
+            .txid
+            .as_deref()
+            .expect("received batch_transfer with a consignment must have a txid");
+        let witness_id = RgbTxid::from_str(txid).map_err(|_| Error::InvalidTxid)?;
+        let validation_config = ValidationConfig {
+            chain_net: self.chain_net(),
+            build_ops_dag: false,
+            safe_height: NonZeroU32::new(self.safe_height(batch_transfer.min_confirmations).await?),
+        };
+        #[cfg(test)]
+        RECEIVED_CONSIGNMENT_VALIDATIONS.with_borrow_mut(|n| *n += 1);
+        self._validate_consignment(&consignment, witness_id, &validation_config)
+            .await
+            .map(|(valid, _)| valid)
+            .map_err(|e| match e {
+                Error::ConsignmentValidationFailed { details } => Error::Internal {
+                    details: format!("received consignment failed re-validation: {details}"),
+                },
+                e => e,
+            })
     }
 
     /// Resolve the witnesses, then check what a consignment pays and its history. `None` means
@@ -5567,13 +5806,10 @@ impl Wallet {
         check_reject_list: bool,
     ) -> Result<Option<(ValidConsignment<true>, HashMap<Opout, Assignment>)>, Error> {
         let chain_resolver = self
-            .prefetch_consignment_witnesses(consignment)
-            .await
-            .map_err(|e| Error::Network {
-                details: e.to_string(),
-            })?;
+            .prefetch_consignment_witnesses(consignment, Some(witness_id))
+            .await?;
         let resolver = OffchainResolverWasm {
-            witness_id,
+            witness_id: Some(witness_id),
             consignment,
             fallback: &chain_resolver,
         };
@@ -5591,41 +5827,59 @@ impl Wallet {
         let validity = validation_status.validity();
         debug!(self.logger, "Consignment validity: {:?}", validity);
 
-        let received = receiving.clone();
-        let reject_list_source = if check_reject_list && asset_schema.supports_reject_list() {
-            genesis_reject_list_source_validated(asset_schema, &consignment.genesis)?
-        } else {
-            None
-        };
-        if let Some(source) = &reject_list_source {
-            let (reject_opouts, allow_opouts) = self._get_reject_list_async(source).await?;
-
-            let to_reject = self._check_dag(
-                validation_status
-                    .ops_dag
-                    .as_ref()
-                    .expect("build_ops_dag is true"),
-                &reject_opouts,
-                &allow_opouts,
-                &received.clone().into_keys().collect(),
-            )?;
-
-            if !to_reject.is_empty() {
-                error!(
-                    self.logger,
-                    "Found {} opout(s) that must be rejected",
-                    to_reject.len()
-                );
-                return Ok(None);
-            } else {
-                info!(
-                    self.logger,
-                    "Didn't find any opout(s) that should be rejected"
-                );
+        if check_reject_list {
+            match self
+                ._check_reject_list(&valid_consignment, asset_schema, receiving)
+                .await
+            {
+                Err(Error::ConsignmentRejected { .. }) => return Ok(None),
+                res => res?,
             }
         }
 
-        Ok(Some((valid_consignment, received)))
+        Ok(Some((valid_consignment, receiving.clone())))
+    }
+
+    /// Check the assignments `receiving` against the reject list of the asset, if any.
+    async fn _check_reject_list(
+        &self,
+        valid_consignment: &ValidConsignment<true>,
+        asset_schema: AssetSchema,
+        receiving: &HashMap<Opout, Assignment>,
+    ) -> Result<(), Error> {
+        let Some(source) =
+            genesis_reject_list_source_validated(asset_schema, &valid_consignment.genesis)?
+        else {
+            return Ok(());
+        };
+        let (reject_opouts, allow_opouts) = self._get_reject_list_async(&source).await?;
+        let to_reject = rejected_opouts(
+            valid_consignment
+                .validation_status()
+                .ops_dag
+                .as_ref()
+                .ok_or_else(|| Error::Internal {
+                    details: s!("no operations DAG to check against the reject list"),
+                })?,
+            &reject_opouts,
+            &allow_opouts,
+            &receiving.keys().copied().collect(),
+        )?;
+        if to_reject.is_empty() {
+            info!(
+                self.logger,
+                "Didn't find any opout(s) that should be rejected"
+            );
+            return Ok(());
+        }
+        error!(
+            self.logger,
+            "Found {} opout(s) that must be rejected",
+            to_reject.len()
+        );
+        let mut opouts: Vec<String> = to_reject.iter().map(|o| o.to_string()).collect();
+        opouts.sort();
+        Err(Error::ConsignmentRejected { opouts })
     }
 
     /// Prepare the PSBT of an operation on one asset (an inflation, a burn or a mint).
@@ -5710,6 +5964,10 @@ impl Wallet {
             .clone()
             .expect("transfer should have a recipient ID");
         debug!(self.logger, "Recipient ID: {recipient_id}");
+        if transfer.uses_out_of_band_exchange() {
+            debug!(self.logger, "Skipping consignment exchange out-of-band");
+            return Ok(None);
+        }
 
         let tte_data = self
             .database
@@ -5729,8 +5987,10 @@ impl Wallet {
         // if the consignment was downloaded in a previous attempt that failed for a transient
         // reason, reuse it instead of hitting the proxy again
         let cached = match (
-            self.received_consignments.contains_key(&recipient_id),
-            self.received_consignment_meta.get(&recipient_id),
+            self.received_consignments
+                .contains_key(&self.get_receive_dir(&transfer)),
+            self.received_consignment_meta
+                .get(&self.get_receive_dir(&transfer)),
         ) {
             (true, Some(meta)) => meta.transfer_id.clone().and_then(|cached_transfer_id| {
                 tte_data
@@ -5791,20 +6051,37 @@ impl Wallet {
                 },
             )?);
             let invoice_id = invoice_id(&recipient_id, &recipient_pk);
+            // discover_invoice_transfers finds reusable transfers and sets their transfer ID.
+            if transfer.invoice_idx.is_some() && transfer.proxy_transfer_id.is_none() {
+                return Ok(None);
+            }
             let mut proxy_res = None;
             let mut lookup_failure = None;
             for (transfer_transport_endpoint, transport_endpoint) in tte_data {
                 if transfer_transport_endpoint.kind != TransportEndpointKind::RecipientProxy {
                     continue;
                 }
-                let found = match self
-                    .find_invoice_transfer(
-                        &transport_endpoint.endpoint,
-                        &invoice_id,
-                        &recipient_seed,
-                    )
-                    .await
-                {
+                let lookup = match &transfer.proxy_transfer_id {
+                    // Download a discovered transfer from the endpoint where it was found.
+                    Some(transfer_id) if transfer_transport_endpoint.used => self
+                        .fetch_invoice_transfer(
+                            &transport_endpoint.endpoint,
+                            &invoice_id,
+                            transfer_id,
+                        )
+                        .await
+                        .map(|res| res.map(|r| (transfer_id.clone(), r))),
+                    Some(_) => Ok(None),
+                    None => {
+                        self.find_invoice_transfer(
+                            &transport_endpoint.endpoint,
+                            &invoice_id,
+                            &recipient_seed,
+                        )
+                        .await
+                    }
+                };
+                let found = match lookup {
                     Ok(Some(found)) => found,
                     Ok(None) => {
                         info!(
@@ -5832,66 +6109,30 @@ impl Wallet {
             let Some((proxy_url, (transfer_id, result))) = proxy_res else {
                 return lookup_failure.map_or(Ok(None), Err);
             };
-            // the sender endpoint arrives in RgbTransport (rpc://) format; convert to an HTTP URL
-            let sender_proxy =
-                self.convert_transport_endpoint_url(&result.sender_transport_endpoint)?;
-            let data = ProxyReceiveData {
-                proxy_url,
-                transfer_id,
-                sender_proxy,
-                sender_pubkey: result.sender_pk.clone(),
-                consignment_hash: result.consignment_hash.clone(),
-                recipient_encryption: transfer.recipient_encryption,
-                batch: result.batch,
+            let data = self.proxy_receive_data(&transfer, proxy_url, transfer_id, &result)?;
+            let Some(consignment) =
+                self.decrypt_received_consignment(&result.consignment, &data, &recipient_seed)
+            else {
+                // An unreadable consignment is not a known mint, so it gets a NACK.
+                let res = self
+                    ._refuse_consignment_async(
+                        &ReceiveMode::Proxy(&data),
+                        &transfer,
+                        &recipient_seed,
+                        &mut updated_batch_transfer,
+                        false,
+                    )
+                    .await?;
+                self.release_handled_transfer(
+                    &transfer,
+                    &data.proxy_url,
+                    &data.transfer_id,
+                    &recipient_seed,
+                    res.as_ref(),
+                );
+                return Ok(res);
             };
-
-            // decode and (if needed) decrypt the consignment; a malformed payload is refused like
-            // one that fails decryption or verification
-            match Self::decrypt_payload_with_shared_key(
-                &result.consignment,
-                data.recipient_encryption,
-                &recipient_seed,
-                &data.sender_pubkey,
-                &data.consignment_hash,
-            ) {
-                Ok(bytes) => {
-                    self.received_consignments
-                        .insert(recipient_id.clone(), bytes);
-                }
-                Err(_) => {
-                    error!(self.logger, "Failed to decrypt/verify consignment");
-                    return self
-                        ._refuse_consignment_async(
-                            &data,
-                            &recipient_id,
-                            &recipient_seed,
-                            &mut updated_batch_transfer,
-                            false,
-                        )
-                        .await;
-                }
-            }
-            self.received_consignment_meta.insert(
-                recipient_id.clone(),
-                ReceivedConsignmentMeta {
-                    proxy_url: Some(data.proxy_url.clone()),
-                    transfer_id: Some(data.transfer_id.clone()),
-                    sender_transport_endpoint: data.sender_proxy.clone(),
-                    sender_pubkey: data.sender_pubkey.clone(),
-                    consignment_hash: data.consignment_hash.clone(),
-                    batch: data.batch,
-                    unsafe_txids: BTreeSet::new(),
-                },
-            );
-
-            // persist the transfer ID, the consignment hash and the sender proxy endpoint (for the
-            // ACK)
-            let mut ut: DbTransferActMod = transfer.clone().into();
-            ut.consignment_hash = ActiveValue::Set(Some(data.consignment_hash.clone()));
-            ut.proxy_transfer_id = ActiveValue::Set(Some(data.transfer_id.clone()));
-            self.database.update_transfer(&mut ut)?;
-            self.save_sender_transport_endpoint(transfer.idx, &data.sender_proxy)?;
-
+            self.record_received_consignment(&transfer, &data, consignment)?;
             data
         };
 
@@ -5900,19 +6141,495 @@ impl Wallet {
                 batch_transfer,
                 &asset_transfer,
                 &transfer,
-                recipient_id,
-                &data,
+                &ReceiveMode::Proxy(&data),
                 &recipient_seed,
                 &mut updated_batch_transfer,
             )
             .await?;
-        // once the consignment has been handled (ACKed or refused), its data is saved locally and
-        // the proxy can delete it, while the transfer keeps counting towards the invoice quota
-        if res.is_some() {
-            self.mark_transfer_retrieved(&data.proxy_url, &data.transfer_id, &recipient_seed)
-                .await;
-        }
+        self.release_handled_transfer(
+            &transfer,
+            &data.proxy_url,
+            &data.transfer_id,
+            &recipient_seed,
+            res.as_ref(),
+        );
         Ok(res)
+    }
+
+    /// The data of a transfer downloaded from a recipient proxy for `transfer`.
+    fn proxy_receive_data(
+        &self,
+        transfer: &DbTransfer,
+        proxy_url: String,
+        transfer_id: String,
+        result: &GetConsignmentResponse,
+    ) -> Result<ProxyReceiveData, Error> {
+        Ok(ProxyReceiveData {
+            proxy_url,
+            transfer_id,
+            // Convert the RgbTransport (rpc://) sender endpoint to an HTTP URL.
+            sender_proxy: self.convert_transport_endpoint_url(&result.sender_transport_endpoint)?,
+            sender_pubkey: result.sender_pk.clone(),
+            consignment_hash: result.consignment_hash.clone(),
+            recipient_encryption: transfer.recipient_encryption,
+            batch: result.batch,
+        })
+    }
+
+    /// Decrypt the consignment if needed. Return `None` on failure.
+    /// A malformed payload is a failure.
+    fn decrypt_received_consignment(
+        &self,
+        consignment: &str,
+        data: &ProxyReceiveData,
+        recipient_seed: &[u8],
+    ) -> Option<Vec<u8>> {
+        Self::decrypt_payload_with_shared_key(
+            consignment,
+            data.recipient_encryption,
+            recipient_seed,
+            &data.sender_pubkey,
+            &data.consignment_hash,
+        )
+        .inspect_err(|_| error!(self.logger, "Failed to decrypt/verify consignment"))
+        .ok()
+    }
+
+    /// Keep the consignment and its metadata, so processing does not download it again.
+    /// Also save the transfer ID, the consignment hash and the sender endpoint (for the ACK).
+    /// The data is kept after the database writes, so a failed write keeps none.
+    fn record_received_consignment(
+        &mut self,
+        transfer: &DbTransfer,
+        data: &ProxyReceiveData,
+        consignment: Vec<u8>,
+    ) -> Result<(), Error> {
+        let mut ut: DbTransferActMod = transfer.clone().into();
+        ut.consignment_hash = ActiveValue::Set(Some(data.consignment_hash.clone()));
+        ut.proxy_transfer_id = ActiveValue::Set(Some(data.transfer_id.clone()));
+        self.database.update_transfer(&mut ut)?;
+        self.save_sender_transport_endpoint(transfer.idx, &data.sender_proxy)?;
+        let receive_dir = self.get_receive_dir(transfer);
+        self.received_consignments
+            .insert(receive_dir.clone(), consignment);
+        self.received_consignment_meta.insert(
+            receive_dir,
+            ReceivedConsignmentMeta {
+                proxy_url: Some(data.proxy_url.clone()),
+                transfer_id: Some(data.transfer_id.clone()),
+                sender_transport_endpoint: data.sender_proxy.clone(),
+                sender_pubkey: data.sender_pubkey.clone(),
+                consignment_hash: data.consignment_hash.clone(),
+                batch: data.batch,
+            },
+        );
+        Ok(())
+    }
+
+    /// After the ACK or refusal (`handled`), let the proxy delete the transfer data after the save.
+    /// The transfer still counts in the invoice quota.
+    /// A refused reusable transfer is deleted instead, which frees its quota slot.
+    fn release_handled_transfer(
+        &mut self,
+        transfer: &DbTransfer,
+        proxy_url: &str,
+        transfer_id: &str,
+        recipient_seed: &[u8],
+        handled: Option<&DbBatchTransfer>,
+    ) {
+        let Some(updated) = handled else {
+            return;
+        };
+        let delete = transfer.invoice_idx.is_some() && updated.status == TransferStatus::Failed;
+        self.release_transfer_data_on_commit(proxy_url, transfer_id, recipient_seed, delete);
+    }
+
+    /// Find new transfers of live reusable invoices (of `asset_id`, if given) on their proxies.
+    /// A transfer is stored only after its consignment is downloaded, checked and saved.
+    /// Delete rejected and failed transfers from the proxy. A later call retries a failed deletion.
+    async fn discover_invoice_transfers(&mut self, asset_id: Option<&str>) -> Result<(), Error> {
+        let now = now().unix_timestamp();
+        let invoices: Vec<DbInvoice> = self
+            .database
+            .iter_invoices()?
+            .into_iter()
+            .filter(|i| i.live(now))
+            .filter(|i| asset_id.is_none() || i.asset_id.as_deref() == asset_id)
+            .collect();
+        if invoices.is_empty() {
+            return Ok(());
+        }
+        let db_data = self.database.get_db_data(false)?;
+        for invoice in invoices {
+            let mut invoice_transfers: Vec<(DbTransfer, DbBatchTransfer)> = vec![];
+            for t in db_data
+                .transfers
+                .iter()
+                .filter(|t| t.invoice_idx == Some(invoice.idx))
+            {
+                let (_, bt) =
+                    t.related_transfers(&db_data.asset_transfers, &db_data.batch_transfers)?;
+                invoice_transfers.push((t.clone(), bt));
+            }
+            invoice_transfers.sort_by_key(|(t, _)| t.idx);
+            // The invoice creates the first transfer, which holds its data.
+            let Some((first, first_batch)) = invoice_transfers.first().cloned() else {
+                continue;
+            };
+            let mut known: HashSet<String> = invoice_transfers
+                .iter()
+                .filter_map(|(t, _)| t.proxy_transfer_id.clone())
+                .collect();
+            let failed: HashSet<String> = invoice_transfers
+                .iter()
+                .filter(|(_, bt)| bt.failed())
+                .filter_map(|(t, _)| t.proxy_transfer_id.clone())
+                .collect();
+            let mut active = invoice_transfers
+                .iter()
+                .filter(|(t, bt)| t.proxy_transfer_id.is_some() && !bt.failed())
+                .count() as u32;
+            let mut first_free = first.proxy_transfer_id.is_none()
+                && first_batch.status == TransferStatus::WaitingCounterparty;
+            if active >= invoice.quota && failed.is_empty() {
+                continue;
+            }
+            let recipient_id = first
+                .recipient_id
+                .clone()
+                .expect("transfer should have a recipient ID");
+            let recipient_pk = hex::encode(first.recipient_pubkey.clone().unwrap_or_default());
+            let invoice_id = invoice_id(&recipient_id, &recipient_pk);
+            let recipient_seed = first_batch.operation_secret_key.clone().unwrap_or_default();
+            let tte_data: Vec<_> = self
+                .database
+                .get_transfer_transport_endpoints_data(first.idx)?
+                .into_iter()
+                .filter(|(tte, _)| tte.kind == TransportEndpointKind::RecipientProxy)
+                .collect();
+            for (tte, te) in &tte_data {
+                let Ok(Some(listed)) = self
+                    .list_proxy_invoice_transfers(&te.endpoint, &invoice_id, &recipient_seed)
+                    .await
+                else {
+                    continue;
+                };
+                for (transfer_id, state) in listed {
+                    if failed.contains(&transfer_id) {
+                        self.release_transfer_data_on_commit(
+                            &te.endpoint,
+                            &transfer_id,
+                            &recipient_seed,
+                            true,
+                        );
+                        continue;
+                    }
+                    if state != ProxyTransferState::Pending
+                        || active >= invoice.quota
+                        || known.contains(&transfer_id)
+                    {
+                        continue;
+                    }
+                    let Ok(Some(result)) = self
+                        ._get_consignment_async(&te.endpoint, &transfer_id)
+                        .await
+                    else {
+                        continue;
+                    };
+                    if !Self::posted_by_sender(&invoice_id, &transfer_id, &result) {
+                        warn!(
+                            self.logger,
+                            "Deleting transfer {transfer_id}, which does not match its sender pubkey"
+                        );
+                        self.release_transfer_data(
+                            &te.endpoint,
+                            &transfer_id,
+                            &recipient_seed,
+                            true,
+                        )
+                        .await;
+                        continue;
+                    }
+                    debug!(
+                        self.logger,
+                        "Discovered transfer {transfer_id} to invoice {}", invoice.idx
+                    );
+                    let assign_first = first_free;
+                    let savepoint = self._transfer_savepoint();
+                    // A later refresh discovers a transfer that cannot be saved.
+                    let saved = match self.check_discovered_transfer(
+                        &first,
+                        &invoice,
+                        &te.endpoint,
+                        &transfer_id,
+                        &result,
+                        &recipient_seed,
+                    ) {
+                        Ok(Some((data, consignment))) => {
+                            let transfer = if assign_first {
+                                let mut updated_tte: DbTransferTransportEndpointActMod =
+                                    tte.clone().into();
+                                updated_tte.used = ActiveValue::Set(true);
+                                self.database
+                                    .update_transfer_transport_endpoint(&mut updated_tte)
+                                    .map_err(Error::from)
+                                    .map(|_| first.clone())
+                            } else {
+                                self.add_invoice_transfer(
+                                    &first,
+                                    &first_batch,
+                                    &invoice,
+                                    &tte_data,
+                                    &te.endpoint,
+                                    &transfer_id,
+                                )
+                            };
+                            transfer
+                                .and_then(|t| {
+                                    self.record_received_consignment(&t, &data, consignment)
+                                })
+                                .map(|_| true)
+                        }
+                        Ok(None) => Ok(false),
+                        Err(e) => Err(e),
+                    };
+                    match saved {
+                        Ok(true) => {
+                            first_free &= !assign_first;
+                            known.insert(transfer_id);
+                            active += 1;
+                        }
+                        // Send a best-effort NACK and delete it from the proxy to free its quota slot.
+                        // It has no local transfer, so a new discovery retries a failed deletion.
+                        Ok(false) => {
+                            warn!(
+                                self.logger,
+                                "Refusing transfer {transfer_id}, which cannot pay invoice {}",
+                                invoice.idx
+                            );
+                            if let Ok(sender_proxy) = self
+                                .convert_transport_endpoint_url(&result.sender_transport_endpoint)
+                                && let Err(e) = self
+                                    .sign_and_post_ack(
+                                        &sender_proxy,
+                                        &transfer_id,
+                                        false,
+                                        &result.consignment_hash,
+                                        &recipient_seed,
+                                    )
+                                    .await
+                            {
+                                warn!(self.logger, "Failed to post NACK: {e}");
+                            }
+                            self.release_transfer_data(
+                                &te.endpoint,
+                                &transfer_id,
+                                &recipient_seed,
+                                true,
+                            )
+                            .await;
+                        }
+                        Err(e) => {
+                            warn!(
+                                self.logger,
+                                "Failed to save discovered transfer {transfer_id}: {e}"
+                            );
+                            self._rollback_transfer(savepoint);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Add an incoming transfer to a reusable invoice with the data of the `first` transfer.
+    /// Returns the new transfer.
+    fn add_invoice_transfer(
+        &self,
+        first: &DbTransfer,
+        first_batch: &DbBatchTransfer,
+        invoice: &DbInvoice,
+        tte_data: &[(DbTransferTransportEndpoint, DbTransportEndpoint)],
+        proxy_url: &str,
+        transfer_id: &str,
+    ) -> Result<DbTransfer, Error> {
+        let batch_transfer_idx = self.database.set_batch_transfer(DbBatchTransferActMod {
+            status: ActiveValue::Set(TransferStatus::WaitingCounterparty),
+            expiration: ActiveValue::Set(first_batch.expiration),
+            created_at: ActiveValue::Set(now().unix_timestamp()),
+            min_confirmations: ActiveValue::Set(first_batch.min_confirmations),
+            operation_secret_key: ActiveValue::Set(first_batch.operation_secret_key.clone()),
+            retention_deadline: ActiveValue::Set(first_batch.retention_deadline),
+            ..Default::default()
+        })?;
+        // Use the invoice asset: an any-asset first transfer takes the asset it receives.
+        let asset_transfer_idx = self.database.set_asset_transfer(DbAssetTransferActMod {
+            user_driven: ActiveValue::Set(true),
+            batch_transfer_idx: ActiveValue::Set(batch_transfer_idx),
+            asset_id: ActiveValue::Set(invoice.asset_id.clone()),
+            ..Default::default()
+        })?;
+        let recipient_id = first
+            .recipient_id
+            .clone()
+            .expect("transfer should have a recipient ID");
+        // A witness recipient type gets its vout when the consignment is accepted.
+        let recipient_type = match &first.recipient_type {
+            Some(RecipientTypeFull::Witness { .. }) => RecipientTypeFull::Witness { vout: None },
+            other => other
+                .clone()
+                .expect("transfer should have a recipient type"),
+        };
+        // list_proxy_invoice_transfers checks that the transfer ID is a hex digest.
+        let receive_dir = format!(
+            "{}_{}",
+            self.normalize_recipient_id(&recipient_id),
+            &transfer_id[..16]
+        );
+        let transfer_idx = self.database.set_transfer(DbTransferActMod {
+            asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
+            requested_assignment: ActiveValue::Set(first.requested_assignment.clone()),
+            receive_amount_policy: ActiveValue::Set(first.receive_amount_policy),
+            incoming: ActiveValue::Set(true),
+            recipient_id: ActiveValue::Set(Some(recipient_id.clone())),
+            recipient_type: ActiveValue::Set(Some(recipient_type)),
+            invoice_string: ActiveValue::Set(first.invoice_string.clone()),
+            recipient_pubkey: ActiveValue::Set(first.recipient_pubkey.clone()),
+            recipient_encryption: ActiveValue::Set(first.recipient_encryption),
+            invoice_idx: ActiveValue::Set(first.invoice_idx),
+            proxy_transfer_id: ActiveValue::Set(Some(transfer_id.to_string())),
+            receive_dir: ActiveValue::Set(Some(receive_dir)),
+            ..Default::default()
+        })?;
+        for (_, te) in tte_data {
+            self.save_transfer_transport_endpoint(
+                transfer_idx,
+                &LocalTransportEndpoint {
+                    endpoint: te.endpoint.clone(),
+                    transport_type: te.transport_type,
+                    used: te.endpoint == proxy_url,
+                    usable: true,
+                },
+            )?;
+        }
+        Ok(self
+            .database
+            .get_transfer(transfer_idx)?
+            .expect("transfer should exist"))
+    }
+
+    /// Decrypt a discovered consignment. Return its data and bytes if it can pay `first`:
+    /// one destination that no other transfer has received (so a copy of a received transfer is
+    /// refused), the expected seal blinding, a supported schema and the invoice asset.
+    /// This rejects spam. Processing validates the consignment later.
+    fn check_discovered_transfer(
+        &self,
+        first: &DbTransfer,
+        invoice: &DbInvoice,
+        proxy_url: &str,
+        transfer_id: &str,
+        result: &GetConsignmentResponse,
+        recipient_seed: &[u8],
+    ) -> Result<Option<(ProxyReceiveData, Vec<u8>)>, Error> {
+        let Ok(data) = self.proxy_receive_data(
+            first,
+            proxy_url.to_string(),
+            transfer_id.to_string(),
+            result,
+        ) else {
+            error!(self.logger, "Invalid sender transport endpoint");
+            return Ok(None);
+        };
+        let Some(bytes) =
+            self.decrypt_received_consignment(&result.consignment, &data, recipient_seed)
+        else {
+            return Ok(None);
+        };
+        let consignment = match RgbTransfer::load(&bytes[..]) {
+            Ok(c) => c,
+            Err(e) => {
+                error!(self.logger, "Failed to load consignment: {e}");
+                return Ok(None);
+            }
+        };
+        let Ok(asset_schema) = AssetSchema::try_from(consignment.schema_id()) else {
+            error!(self.logger, "Consignment has an unknown schema");
+            return Ok(None);
+        };
+        if !self.supports_schema(&asset_schema) {
+            error!(
+                self.logger,
+                "The wallet doesn't support the provided schema: {}", asset_schema
+            );
+            return Ok(None);
+        }
+        if invoice
+            .asset_id
+            .as_ref()
+            .is_some_and(|a| *a != consignment.contract_id().to_string())
+        {
+            error!(
+                self.logger,
+                "Received a different asset than the expected one"
+            );
+            return Ok(None);
+        }
+        let Some(blinding) = Self::proxy_seal_blinding(recipient_seed, &data.sender_pubkey)? else {
+            error!(self.logger, "Invalid sender pubkey");
+            return Ok(None);
+        };
+        let matcher = first.receive_matcher(Some(blinding))?;
+        let (payments, _) = self.new_payments(&consignment, &matcher, first, None)?;
+        if payments.len() != 1 {
+            error!(
+                self.logger,
+                "Consignment does not pay the invoice at a single destination"
+            );
+            return Ok(None);
+        }
+        Ok(Some((data, bytes)))
+    }
+
+    /// The payments to `transfer` that no transfer other than `except` has received yet, and
+    /// whether any was dropped. An incoming, not failed transfer with the same recipient ID has
+    /// received a payment when it holds its TXID (and vout, for a witness receive). A repeat payer
+    /// carries its earlier payments in the consignment history.
+    fn new_payments<'c>(
+        &self,
+        consignment: &'c RgbTransfer,
+        matcher: &ReceiveMatcher,
+        transfer: &DbTransfer,
+        except: Option<i32>,
+    ) -> Result<(Vec<ConsignmentPayment<'c>>, bool), Error> {
+        let spent = Self::known_spent_opouts(consignment);
+        let payments: Vec<_> = self.find_payments(consignment, matcher, &spent).collect();
+        if payments.is_empty() {
+            return Ok((payments, false));
+        }
+        let asset_transfers = self.database.iter_asset_transfers()?;
+        let batch_transfers = self.database.iter_batch_transfers()?;
+        let mut received = vec![];
+        for t in self.database.iter_transfers()? {
+            if !t.incoming || Some(t.idx) == except || t.recipient_id != transfer.recipient_id {
+                continue;
+            }
+            let (_, batch) = t.related_transfers(&asset_transfers, &batch_transfers)?;
+            if !batch.failed() {
+                received.push((batch.txid, t.recipient_type));
+            }
+        }
+        let (already, payments): (Vec<_>, Vec<_>) = payments.into_iter().partition(|p| {
+            let txid = p.bundle.witness_id().to_string();
+            received.iter().any(|(t_txid, rtype)| {
+                t_txid.as_deref() == Some(txid.as_str())
+                    && match rtype {
+                        Some(RecipientTypeFull::Witness { vout }) => *vout == p.vout,
+                        _ => true,
+                    }
+            })
+        });
+        Ok((payments, !already.is_empty()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5921,14 +6638,14 @@ impl Wallet {
         batch_transfer: &DbBatchTransfer,
         asset_transfer: &DbAssetTransfer,
         transfer: &DbTransfer,
-        recipient_id: String,
-        data: &ProxyReceiveData,
+        mode: &ReceiveMode<'_>,
         recipient_seed: &[u8],
         updated_batch_transfer: &mut DbBatchTransferActMod,
     ) -> Result<Option<DbBatchTransfer>, Error> {
+        let receive_dir = self.get_receive_dir(transfer);
         let consignment_bytes = self
             .received_consignments
-            .get(&recipient_id)
+            .get(&self.get_receive_dir(transfer))
             .ok_or_else(|| Error::Internal {
                 details: s!("consignment not found in memory"),
             })?
@@ -5936,14 +6653,16 @@ impl Wallet {
 
         // a consignment waiting for mint locks is validated as far as it can be without them
         if self
-            ._waiting_for_mint_locks(&recipient_id, &consignment_bytes)
+            ._waiting_for_mint_locks(transfer, &consignment_bytes)
             .await?
         {
             return Ok(None);
         }
 
         // a mint already checked, or found below, gets no NACK when refused
-        let checked_mint = self.received_mints.contains_key(&recipient_id);
+        let checked_mint = self
+            .received_mints
+            .contains_key(&self.get_receive_dir(transfer));
         let mut mint_known = checked_mint;
         let mut runtime = self.rgb_runtime()?;
         let consignment = match RgbTransfer::load(&consignment_bytes[..]) {
@@ -5952,8 +6671,8 @@ impl Wallet {
                 error!(self.logger, "Failed to deserialize consignment: {e}");
                 return self
                     ._refuse_consignment_async(
-                        data,
-                        &recipient_id,
+                        mode,
+                        transfer,
                         recipient_seed,
                         updated_batch_transfer,
                         mint_known,
@@ -5972,8 +6691,8 @@ impl Wallet {
             );
             return self
                 ._refuse_consignment_async(
-                    data,
-                    &recipient_id,
+                    mode,
+                    transfer,
                     recipient_seed,
                     updated_batch_transfer,
                     mint_known,
@@ -5991,8 +6710,8 @@ impl Wallet {
             );
             return self
                 ._refuse_consignment_async(
-                    data,
-                    &recipient_id,
+                    mode,
+                    transfer,
                     recipient_seed,
                     updated_batch_transfer,
                     mint_known,
@@ -6000,26 +6719,52 @@ impl Wallet {
                 .await;
         }
 
-        // the seal blinding is derived from the keys of both parties
-        let seed: [u8; 32] = recipient_seed.try_into().map_err(|_| Error::Internal {
-            details: s!("invalid recipient secret key"),
-        })?;
-        let sender_vk = hex::decode(&data.sender_pubkey)
-            .ok()
-            .and_then(|pk| verifying_key_from_bytes(&pk).ok());
-        let Some(sender_vk) = sender_vk else {
-            error!(self.logger, "Invalid sender pubkey");
-            return self
-                ._refuse_consignment_async(
-                    data,
-                    &recipient_id,
-                    recipient_seed,
-                    updated_batch_transfer,
-                    mint_known,
-                )
-                .await;
+        // refuse a blind receive whose UTXO is gone or has a dropped TX
+        let blinded_utxo_idx = match &transfer.recipient_type {
+            Some(RecipientTypeFull::Blind { unblinded_utxo }) => {
+                match self.database.get_txo(unblinded_utxo)? {
+                    Some(txo) if txo.exists || !self.bdk_dropped_tx(&txo.txid) => Some(txo.idx),
+                    _ => {
+                        warn!(
+                            self.logger,
+                            "The blinded UTXO {unblinded_utxo} does not exist anymore"
+                        );
+                        return self
+                            ._refuse_consignment_async(
+                                mode,
+                                transfer,
+                                recipient_seed,
+                                updated_batch_transfer,
+                                mint_known,
+                            )
+                            .await;
+                    }
+                }
+            }
+            _ => None,
         };
-        let blinding = derive_shared(&ed25519_from_seed(&seed), &sender_vk)?.seal_blinding;
+
+        // An out-of-band witness seal has the blinding the sender chose.
+        let blinding = match mode {
+            ReceiveMode::Proxy(data) => {
+                let Some(blinding) =
+                    Self::proxy_seal_blinding(recipient_seed, &data.sender_pubkey)?
+                else {
+                    error!(self.logger, "Invalid sender pubkey");
+                    return self
+                        ._refuse_consignment_async(
+                            mode,
+                            transfer,
+                            recipient_seed,
+                            updated_batch_transfer,
+                            mint_known,
+                        )
+                        .await;
+                };
+                Some(blinding)
+            }
+            ReceiveMode::OutOfBand { .. } => None,
+        };
         let matcher = transfer.receive_matcher(blinding)?;
 
         debug!(self.logger, "Validating consignment...");
@@ -6043,8 +6788,8 @@ impl Wallet {
                 error!(self.logger, "Consignment is invalid: {}", e);
                 return self
                     ._refuse_consignment_async(
-                        data,
-                        &recipient_id,
+                        mode,
+                        transfer,
                         recipient_seed,
                         updated_batch_transfer,
                         mint_known,
@@ -6053,22 +6798,31 @@ impl Wallet {
             }
             Err(e) => return Err(Self::validation_error(e)),
         };
-        if unsupported_claims(asset_schema, &mut pending) {
-            error!(self.logger, "{asset_schema} schema does not support claims");
-            return self
-                ._refuse_consignment_async(
-                    data,
-                    &recipient_id,
-                    recipient_seed,
-                    updated_batch_transfer,
-                    mint_known,
-                )
-                .await;
-        }
-        let spent = Self::known_spent_opouts(&consignment);
-        let mut payments: Vec<_> = self.find_payments(&consignment, &matcher, &spent).collect();
+        let claims = match pending_claims(&mut pending, asset_schema) {
+            Ok(claims) => claims,
+            Err(Error::ConsignmentValidationFailed { details }) => {
+                error!(self.logger, "Consignment is invalid: {details}");
+                return self
+                    ._refuse_consignment_async(
+                        mode,
+                        transfer,
+                        recipient_seed,
+                        updated_batch_transfer,
+                        mint_known,
+                    )
+                    .await;
+            }
+            Err(e) => return Err(e),
+        };
+        let (mut payments, any_received) =
+            self.new_payments(&consignment, &matcher, transfer, Some(transfer.idx))?;
         if payments.len() != 1 {
-            if payments.is_empty() {
+            if payments.is_empty() && any_received {
+                error!(
+                    self.logger,
+                    "The payment has already been received by another transfer"
+                );
+            } else if payments.is_empty() {
                 error!(
                     self.logger,
                     "Cannot find any unspent assignment paying this recipient"
@@ -6082,8 +6836,8 @@ impl Wallet {
             }
             return self
                 ._refuse_consignment_async(
-                    data,
-                    &recipient_id,
+                    mode,
+                    transfer,
                     recipient_seed,
                     updated_batch_transfer,
                     mint_known,
@@ -6110,8 +6864,8 @@ impl Wallet {
             );
             return self
                 ._refuse_consignment_async(
-                    data,
-                    &recipient_id,
+                    mode,
+                    transfer,
                     recipient_seed,
                     updated_batch_transfer,
                     mint_known,
@@ -6119,6 +6873,95 @@ impl Wallet {
                 .await;
         }
 
+        // The mint that pays this recipient, not a mint in its history.
+        let paying_opid = paying_mint_opid(
+            asset_schema,
+            paying_bundle,
+            receiving.keys().map(|opout| opout.op),
+        );
+
+        // Refuse an assignment of a type the invoice does not request, or an amount its receive
+        // amount policy refuses. A mint must pay the requested amount exactly, because its lock
+        // must equal the amount minted. A donation is already broadcast: a refusal does not stop it.
+        let donation_tx = Self::donation_signed_tx(&paying_bundle.tx);
+        let receive_amount_policy = if paying_opid.is_some() {
+            Some(ReceiveAmountPolicy::Exact)
+        } else if donation_tx.is_some() {
+            None
+        } else {
+            Some(
+                transfer
+                    .receive_amount_policy
+                    .unwrap_or(ReceiveAmountPolicy::Whatever),
+            )
+        };
+        if let Some(policy) = receive_amount_policy
+            && let Some(requested) = transfer
+                .requested_assignment
+                .as_ref()
+                .filter(|a| **a != Assignment::Any)
+            && let Some(received) = receiving.values().next()
+            && !received_matches_requested(requested, policy, received)
+        {
+            error!(
+                self.logger,
+                "Received {received:?}, requested {requested:?} with policy {policy:?}"
+            );
+            return self
+                ._refuse_consignment_async(
+                    mode,
+                    transfer,
+                    recipient_seed,
+                    updated_batch_transfer,
+                    mint_known,
+                )
+                .await;
+        }
+
+        // The mint that pays this recipient. Its lock must equal the amount received, and all of
+        // that amount must come from this mint.
+        let mut paying_claim = None;
+        if let Some(paying_opid) = paying_opid {
+            if matches!(mode, ReceiveMode::OutOfBand { .. }) {
+                error!(
+                    self.logger,
+                    "Consignment is a mint, which cannot be received out-of-band"
+                );
+                return self
+                    ._refuse_consignment_async(
+                        mode,
+                        transfer,
+                        recipient_seed,
+                        updated_batch_transfer,
+                        mint_known,
+                    )
+                    .await;
+            }
+            let claim = claims.as_ref().and_then(|p| {
+                p.claims
+                    .iter()
+                    .find(|Claim::Lock { opid, .. }| *opid == paying_opid)
+                    .cloned()
+            });
+            let minted = claim.as_ref().map(|Claim::Lock { amount, .. }| *amount);
+            let received = receiving.values().map(|a| a.main_amount()).sum::<u64>();
+            if minted != Some(received) || receiving.keys().any(|opout| opout.op != paying_opid) {
+                error!(
+                    self.logger,
+                    "Mint of {minted:?} pays this recipient {received} from it, refusing it"
+                );
+                return self
+                    ._refuse_consignment_async(
+                        mode,
+                        transfer,
+                        recipient_seed,
+                        updated_batch_transfer,
+                        mint_known,
+                    )
+                    .await;
+            }
+            paying_claim = claim;
+        }
         // Pending allocations and unpaid invoices count because they may still settle.
         let receive_outpoint = match &transfer.recipient_type {
             Some(RecipientTypeFull::Blind { unblinded_utxo }) => unblinded_utxo.clone(),
@@ -6146,8 +6989,8 @@ impl Wallet {
             );
             return self
                 ._refuse_consignment_async(
-                    data,
-                    &recipient_id,
+                    mode,
+                    transfer,
                     recipient_seed,
                     updated_batch_transfer,
                     mint_known,
@@ -6167,8 +7010,8 @@ impl Wallet {
             );
             return self
                 ._refuse_consignment_async(
-                    data,
-                    &recipient_id,
+                    mode,
+                    transfer,
                     recipient_seed,
                     updated_batch_transfer,
                     mint_known,
@@ -6189,8 +7032,8 @@ impl Wallet {
             );
             return self
                 ._refuse_consignment_async(
-                    data,
-                    &recipient_id,
+                    mode,
+                    transfer,
                     recipient_seed,
                     updated_batch_transfer,
                     mint_known,
@@ -6205,8 +7048,8 @@ impl Wallet {
             );
             return self
                 ._refuse_consignment_async(
-                    data,
-                    &recipient_id,
+                    mode,
+                    transfer,
                     recipient_seed,
                     updated_batch_transfer,
                     mint_known,
@@ -6214,56 +7057,6 @@ impl Wallet {
                 .await;
         }
 
-        let donation_tx = Self::donation_signed_tx(&paying_bundle.tx);
-
-        // the mint paying this recipient, as opposed to those in its history. Its lock must match
-        // the whole amount received, all of it from this mint, and the invoice.
-        let mut paying_claim = None;
-        if let Some(paying_opid) = paying_mint_opid(
-            asset_schema,
-            paying_bundle,
-            receiving.keys().map(|opout| opout.op),
-        ) {
-            mint_known = true;
-            let claim = pending
-                .pending()
-                .unresolved_claims()
-                .find(|Claim::Lock { opid, .. }| *opid == paying_opid)
-                .cloned();
-            let minted = claim.as_ref().map(|Claim::Lock { amount, .. }| *amount);
-            let received = receiving.values().map(|a| a.main_amount()).sum::<u64>();
-            if minted != Some(received) || receiving.keys().any(|opout| opout.op != paying_opid) {
-                error!(
-                    self.logger,
-                    "Mint of {minted:?} pays this recipient {received} from it, refusing it"
-                );
-                return self
-                    ._refuse_consignment_async(
-                        data,
-                        &recipient_id,
-                        recipient_seed,
-                        updated_batch_transfer,
-                        mint_known,
-                    )
-                    .await;
-            }
-            if !mint_pays_requested(transfer.requested_assignment.as_ref(), received) {
-                error!(
-                    self.logger,
-                    "Mint pays this recipient {received}, not the amount its invoice requests"
-                );
-                return self
-                    ._refuse_consignment_async(
-                        data,
-                        &recipient_id,
-                        recipient_seed,
-                        updated_batch_transfer,
-                        mint_known,
-                    )
-                    .await;
-            }
-            paying_claim = claim;
-        }
         let received_mint = paying_claim
             .as_ref()
             .map(|claim| {
@@ -6289,17 +7082,18 @@ impl Wallet {
                 })
             })
             .transpose()?;
+        mint_known |= received_mint.is_some();
         // a mint whose lock may be made completes whatever the wallet does: the reject list is
         // not checked again for a mint already checked, nor for one whose lock is recorded
         let mut committed_mint = checked_mint;
         let mut bridge = None;
-        match self._resolve_claims(&mut pending).await {
+        match self._resolve_claims(&mut pending, claims.as_ref()).await {
             Err(e @ Error::MintLockExpired { .. }) => {
                 error!(self.logger, "{e}");
                 return self
                     ._refuse_consignment_async(
-                        data,
-                        &recipient_id,
+                        mode,
+                        transfer,
                         recipient_seed,
                         updated_batch_transfer,
                         mint_known,
@@ -6307,7 +7101,7 @@ impl Wallet {
                     .await;
             }
             Err(e) => return Err(e),
-            Ok(ClaimsResolution::Retry) => return Ok(None),
+            Ok(ClaimsResolution::Retry(_)) => return Ok(None),
             Ok(ClaimsResolution::NoClaims) => {}
             Ok(ClaimsResolution::Resolved {
                 evm_client,
@@ -6371,8 +7165,8 @@ impl Wallet {
                                 );
                                 return self
                                     ._refuse_consignment_async(
-                                        data,
-                                        &recipient_id,
+                                        mode,
+                                        transfer,
                                         recipient_seed,
                                         updated_batch_transfer,
                                         mint_known,
@@ -6403,8 +7197,8 @@ impl Wallet {
                         let Some((valid_consignment, ..)) = checked else {
                             return self
                                 ._refuse_consignment_async(
-                                    data,
-                                    &recipient_id,
+                                    mode,
+                                    transfer,
                                     recipient_seed,
                                     updated_batch_transfer,
                                     mint_known,
@@ -6419,17 +7213,15 @@ impl Wallet {
                                     &runtime,
                                     &valid_consignment.into_valid_contract(),
                                     asset_schema,
-                                    data,
+                                    mode,
                                     recipient_seed,
-                                    &seed,
-                                    &sender_vk,
                                 )
                                 .await?
                         {
                             return self
                                 ._refuse_consignment_async(
-                                    data,
-                                    &recipient_id,
+                                    mode,
+                                    transfer,
                                     recipient_seed,
                                     updated_batch_transfer,
                                     mint_known,
@@ -6437,7 +7229,7 @@ impl Wallet {
                                 .await;
                         }
                         self.received_mints
-                            .insert(recipient_id.clone(), mint.clone());
+                            .insert(receive_dir.clone(), mint.clone());
                         // a backup made before the check does not have it: mark one as required
                         self.update_backup_info(false)?;
                     }
@@ -6448,7 +7240,7 @@ impl Wallet {
                         .cloned()
                         .collect();
                     self.pending_mint_locks.insert(
-                        recipient_id.clone(),
+                        receive_dir.clone(),
                         PendingMintLocks {
                             consignment_digest: hex::encode(sha256_digest(&consignment_bytes)),
                             evm_chain_id: chain_id,
@@ -6481,8 +7273,8 @@ impl Wallet {
         else {
             return self
                 ._refuse_consignment_async(
-                    data,
-                    &recipient_id,
+                    mode,
+                    transfer,
                     recipient_seed,
                     updated_batch_transfer,
                     mint_known,
@@ -6511,24 +7303,20 @@ impl Wallet {
                 debug!(self.logger, "Receiving unknown contract...");
                 let valid_contract = valid_consignment.clone().into_valid_contract();
 
-                // a checked mint has its media verified by the check
-                if !checked_mint
-                    && !self
-                        ._contract_media_verified(
-                            &runtime,
-                            &valid_contract,
-                            asset_schema,
-                            data,
-                            recipient_seed,
-                            &seed,
-                            &sender_vk,
-                        )
-                        .await?
+                if !self
+                    ._contract_media_verified(
+                        &runtime,
+                        &valid_contract,
+                        asset_schema,
+                        mode,
+                        recipient_seed,
+                    )
+                    .await?
                 {
                     return self
                         ._refuse_consignment_async(
-                            data,
-                            &recipient_id,
+                            mode,
+                            transfer,
                             recipient_seed,
                             updated_batch_transfer,
                             mint_known,
@@ -6555,11 +7343,11 @@ impl Wallet {
                 .await?;
         }
         if let Some(mint) = received_mint {
-            self.received_mints.insert(recipient_id.clone(), mint);
+            self.received_mints.insert(receive_dir.clone(), mint);
         }
         // keep the validated consignment for settlement
         self.received_valid_consignments
-            .insert(recipient_id.clone(), valid_consignment);
+            .insert(receive_dir.clone(), valid_consignment);
 
         debug!(
             self.logger,
@@ -6569,11 +7357,8 @@ impl Wallet {
         updated_batch_transfer.txid = ActiveValue::Set(Some(txid.clone()));
 
         let utxo_idx = match transfer.recipient_type {
-            Some(RecipientTypeFull::Blind { ref unblinded_utxo }) => {
-                self.database
-                    .get_txo(unblinded_utxo)?
-                    .expect("utxo must exist")
-                    .idx
+            Some(RecipientTypeFull::Blind { .. }) => {
+                blinded_utxo_idx.expect("checked for blind receives")
             }
             Some(RecipientTypeFull::Witness { .. }) => {
                 let mut updated_transfer: DbTransferActMod = transfer.clone().into();
@@ -6610,7 +7395,6 @@ impl Wallet {
                 asset_transfer_idx: ActiveValue::Set(asset_transfer.idx),
                 r#type: ActiveValue::Set(ColoringType::Receive),
                 assignment: ActiveValue::Set(assignment),
-                ..Default::default()
             };
             self.database.set_coloring(db_coloring)?;
         }
@@ -6623,12 +7407,8 @@ impl Wallet {
                 self.logger,
                 "Unsafe history detected in consignment: {unsafe_txids:?}"
             );
-            self.received_consignment_meta
-                .get_mut(&recipient_id)
-                .ok_or_else(|| Error::Internal {
-                    details: s!("consignment meta not found in memory"),
-                })?
-                .unsafe_txids = unsafe_txids;
+            self.received_unsafe_txids
+                .insert(self.get_receive_dir(transfer), unsafe_txids);
             updated_batch_transfer.status = ActiveValue::Set(TransferStatus::WaitingSafeHeight);
             return Ok(Some(
                 self.database
@@ -6640,86 +7420,12 @@ impl Wallet {
             batch_transfer,
             transfer,
             updated_batch_transfer,
-            data,
+            mode,
             recipient_seed,
             donation_tx,
             is_mint,
         )
         .await
-    }
-
-    /// Build the consignment of each asset of an operation from its fascia.
-    async fn _consignments_from_fascia(
-        &self,
-        runtime: &mut RgbRuntime,
-        fascia: &Fascia,
-        asset_infos: &BTreeMap<String, InfoAssetTransfer>,
-    ) -> Result<HashMap<String, Vec<u8>>, Error> {
-        let mut consignments = HashMap::new();
-        for (asset_id, ti) in asset_infos {
-            let mut consignment = runtime.transfer_from_fascia(
-                ti.asset_info.contract_id,
-                ti.beneficiaries_witness.clone(),
-                ti.beneficiaries_blinded.clone(),
-                ti.requested_opids(fascia),
-                fascia,
-            )?;
-            self.attach_spv_proofs(runtime, &mut consignment, fascia.witness_id())
-                .await?;
-            let mut bytes = Vec::new();
-            consignment.save(&mut bytes)?;
-            consignments.insert(asset_id.clone(), bytes);
-        }
-        Ok(consignments)
-    }
-
-    /// Put the operation of a broadcast TX in the stock.
-    fn _consume_broadcast_fascia(runtime: &mut RgbRuntime, fascia: Fascia) -> Result<(), Error> {
-        let witness_id = fascia.witness_id();
-        runtime.consume_fascia(fascia, None)?;
-        runtime.upsert_witness(witness_id, WitnessOrd::Tentative)?;
-        Ok(())
-    }
-
-    /// Build the missing consignments of a pending send from its fascia, store them and return the
-    /// fascia with all of them. A donation fascia carries the signed TX, so that its recipients
-    /// can broadcast it.
-    pub(crate) async fn _build_send_consignments(
-        &mut self,
-        txid: &str,
-        tx: &BdkTransaction,
-    ) -> Result<(Fascia, HashMap<String, Vec<u8>>), Error> {
-        let artifacts = self
-            .transfer_artifacts
-            .get(txid)
-            .ok_or(Error::UnknownTransfer {
-                txid: txid.to_string(),
-            })?;
-        let mut fascia = artifacts.fascia()?;
-        if artifacts.batch_info.as_ref().is_some_and(|b| b.donation) {
-            fascia.update_witness_tx(tx.clone());
-        }
-        let mut consignment_bytes = artifacts.consignment_bytes.clone();
-        let missing: BTreeMap<String, InfoAssetTransfer> = artifacts
-            .asset_infos
-            .iter()
-            .filter(|(asset_id, _)| !consignment_bytes.contains_key(*asset_id))
-            .map(|(asset_id, ti)| (asset_id.clone(), ti.clone()))
-            .collect();
-        if missing.is_empty() {
-            return Ok((fascia, consignment_bytes));
-        }
-        let mut runtime = self.rgb_runtime()?;
-        let built = self
-            ._consignments_from_fascia(&mut runtime, &fascia, &missing)
-            .await?;
-        drop(runtime);
-        consignment_bytes.extend(built);
-        self.transfer_artifacts
-            .get_mut(txid)
-            .expect("artifacts checked above")
-            .consignment_bytes = consignment_bytes.clone();
-        Ok((fascia, consignment_bytes))
     }
 
     async fn _wait_ack_async(
@@ -6824,9 +7530,7 @@ impl Wallet {
                         })?;
                 debug!(self.logger, "Transfer ID: {transfer_id}");
                 // a transfer absent from the response has not been responded to yet
-                let ack = ack_data.acks.get(&transfer_id).copied();
-                let sig = ack_data.signatures.get(&transfer_id).cloned();
-                let (Some(ack), Some(sig_hex)) = (ack, sig) else {
+                let Some(ack) = ack_data.acks.get(&transfer_id).copied() else {
                     continue;
                 };
 
@@ -6846,9 +7550,15 @@ impl Wallet {
                             details: s!("missing consignment hash"),
                         })?;
                 let digest = Self::ack_digest(&transfer_id, ack, &consignment_hash);
-                let sig_bytes =
-                    hex::decode(&sig_hex).map_err(|_| Error::InvalidContentSignature)?;
-                if !verify_ed25519(&vk, &digest, &sig_bytes) {
+                // A missing or malformed signature counts as one that does not verify.
+                let sig_bytes = ack_data
+                    .signatures
+                    .as_ref()
+                    .and_then(|signatures| signatures.get(&transfer_id))
+                    .and_then(|sig_hex| sig_hex.as_deref())
+                    .and_then(|sig_hex| hex::decode(sig_hex).ok())
+                    .filter(|sig_bytes| verify_ed25519(&vk, &digest, sig_bytes));
+                let Some(sig_bytes) = sig_bytes else {
                     // the proxy served an ACK the recipient never signed, so it is corrupt or
                     // forging ACKs and nothing it says can be trusted. The batch cannot be failed
                     // right away either, as the proxy may have released the TX, so it is settled
@@ -6861,7 +7571,7 @@ impl Wallet {
                         )
                         .await
                         .map(Some);
-                }
+                };
 
                 let mut updated_transfer: DbTransferActMod = transfer.clone().into();
                 updated_transfer.ack = ActiveValue::Set(Some(ack));
@@ -6879,6 +7589,150 @@ impl Wallet {
             .for_each(|atd| batch_transfer_transfers.extend(atd.transfers.clone()));
         self.try_complete_batch(batch_transfer, &batch_transfer_transfers)
             .await
+    }
+
+    /// Record the out-of-band ACK for an out-of-band recipient of an outgoing
+    /// [`TransferStatus::WaitingCounterparty`] batch transfer, identified by its `recipient_id`,
+    /// after the ACK has been received out-of-band.
+    ///
+    /// Incoming transfers and historical sends with the same recipient ID are ignored. If several
+    /// pending outgoing out-of-band sends match, returns [`Error::CannotProvideOutOfBandAck`]
+    /// without recording an ACK, since the recipient ID alone cannot identify the intended send.
+    /// This happens e.g. when a batch still waiting for other recipients' ACKs and a later send
+    /// both go to this recipient. Fail one of the sends with
+    /// [`fail_transfers`](Wallet::fail_transfers), or wait for it to complete, then call this again.
+    ///
+    /// This is the out-of-band counterpart of the proxy ACK flow driven by
+    /// [`refresh`](Wallet::refresh). The batch is broadcast only once every recipient has ACKed
+    /// through this call. A batch waiting for ACKs cannot (temporarily, see
+    /// [`send_begin`](Wallet::send_begin)) mix out-of-band and proxy recipients. Recipients that
+    /// use a proxy are refused here, as `refresh` completes them.
+    ///
+    /// Returns the broadcast [`OperationResult`] (transfer moved to
+    /// [`TransferStatus::WaitingConfirmations`]) when this ACK completed the batch, or `None` when
+    /// the batch still has recipients waiting to ACK.
+    ///
+    /// The call takes no abort signal: its broadcast and save run to the end.
+    pub async fn provide_out_of_band_ack(
+        &mut self,
+        online: Online,
+        recipient_id: String,
+    ) -> Result<Option<OperationResult>, Error> {
+        info!(
+            self.logger,
+            "Providing out-of-band ACK for recipient {recipient_id}..."
+        );
+        self.check_online(online)?;
+        let cp = self.checkpoint("provide_out_of_band_ack");
+        let res = crate::abort::end(async {
+            let res = self._provide_out_of_band_ack(recipient_id).await?;
+            self.update_backup_info(false)?;
+            Ok(res)
+        })
+        .await;
+        let res = crate::abort::shield(self.commit(cp, res, |_| false)).await;
+        info!(self.logger, "Provide out-of-band ACK completed");
+        res
+    }
+
+    async fn _provide_out_of_band_ack(
+        &mut self,
+        recipient_id: String,
+    ) -> Result<Option<OperationResult>, Error> {
+        let db_data = self.database.get_db_data(false)?;
+        let mut found = false;
+        let mut outgoing = false;
+        let mut pending = false;
+        let mut candidate = None;
+        // Several transfers can share a recipient ID. Only one pending send can take the ACK.
+        for transfer in db_data
+            .transfers
+            .iter()
+            .filter(|t| t.recipient_id.as_deref() == Some(recipient_id.as_str()))
+        {
+            found = true;
+            let (_, batch_transfer) =
+                transfer.related_transfers(&db_data.asset_transfers, &db_data.batch_transfers)?;
+            if transfer.incoming {
+                continue;
+            }
+            outgoing = true;
+            if batch_transfer.status != TransferStatus::WaitingCounterparty {
+                continue;
+            }
+            pending = true;
+            // A sender proxy row alone does not make the recipient automated.
+            let tte_data = self
+                .database
+                .get_transfer_transport_endpoints_data(transfer.idx)?;
+            if tte_data
+                .iter()
+                .any(|(tte, _)| tte.kind == TransportEndpointKind::RecipientProxy)
+            {
+                continue;
+            }
+            if candidate.is_some() {
+                return Err(Error::CannotProvideOutOfBandAck {
+                    details: s!("recipient ID matches several pending sends"),
+                });
+            }
+            candidate = Some((transfer.clone(), batch_transfer));
+        }
+        let (transfer, batch_transfer) =
+            candidate.ok_or_else(|| Error::CannotProvideOutOfBandAck {
+                details: if !found {
+                    s!("no transfer found for the provided recipient ID")
+                } else if !outgoing {
+                    s!("only outgoing transfers can be ACKed")
+                } else if !pending {
+                    s!("only WaitingCounterparty transfers can be ACKed")
+                } else {
+                    s!(
+                        "recipient uses an automated transport; use refresh() to complete it instead"
+                    )
+                },
+            })?;
+        // Read the entropy now: the broadcast drops the batch info.
+        let txid = batch_transfer
+            .txid
+            .clone()
+            .expect("outgoing batch transfer should have a TXID");
+        let entropy = self
+            .transfer_artifacts
+            .get(&txid)
+            .and_then(|a| a.batch_info.as_ref())
+            .map(|i| i.entropy)
+            .ok_or_else(|| Error::MissingTransferArtifacts { txid: txid.clone() })?;
+
+        if transfer.ack != Some(true) {
+            let mut updated_transfer: DbTransferActMod = transfer.clone().into();
+            updated_transfer.ack = ActiveValue::Set(Some(true));
+            self.database.update_transfer(&mut updated_transfer)?;
+        }
+        let batch_transfer_data =
+            batch_transfer.get_transfers(&db_data.asset_transfers, &db_data.transfers)?;
+        let mut transfers: Vec<DbTransfer> = batch_transfer_data
+            .asset_transfers_data
+            .into_iter()
+            .flat_map(|atd| atd.transfers)
+            .collect();
+        // `db_data` predates the ACK.
+        for t in transfers.iter_mut().filter(|t| t.idx == transfer.idx) {
+            t.ack = Some(true);
+        }
+        let Some(updated) = self.try_complete_batch(&batch_transfer, &transfers).await? else {
+            return Ok(None);
+        };
+        if updated.status != TransferStatus::WaitingConfirmations {
+            return Err(Error::CannotProvideOutOfBandAck {
+                details: s!("transfer could not be completed"),
+            });
+        }
+        Ok(Some(OperationResult {
+            txid,
+            batch_transfer_idx: updated.idx,
+            entropy,
+        }))
     }
 
     async fn try_complete_batch(
@@ -6916,7 +7770,7 @@ impl Wallet {
             }
             // the TX can never confirm once one of its inputs has been spent by another confirmed
             // transaction, which is the only way such an operation can fail
-            if self.tx_inputs_spent_elsewhere(batch_transfer) {
+            if self.tx_inputs_spent_elsewhere(batch_transfer)? {
                 info!(
                     self.logger,
                     "An input of the TX has been spent by another confirmed transaction, failing the transfer"
@@ -6943,22 +7797,13 @@ impl Wallet {
 
     /// Whether one of the inputs of the TX of an outgoing transfer has been spent by another
     /// confirmed transaction, so that the TX can never confirm.
-    fn tx_inputs_spent_elsewhere(&self, batch_transfer: &DbBatchTransfer) -> bool {
+    fn tx_inputs_spent_elsewhere(&self, batch_transfer: &DbBatchTransfer) -> Result<bool, Error> {
         let Some(txid) = &batch_transfer.txid else {
-            return false;
+            return Ok(false);
         };
-        let Some(signed_tx) = self
-            .transfer_artifacts
-            .get(txid)
-            .and_then(|a| a.signed_tx.as_ref())
-        else {
-            return false;
-        };
-        let Ok(tx) = decode_signed_tx(signed_tx) else {
-            return false;
-        };
+        let tx = self.signed_tx(txid)?;
         let inputs: HashSet<BdkOutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
-        self.bdk_wallet.transactions().any(|wallet_tx| {
+        Ok(self.bdk_wallet.transactions().any(|wallet_tx| {
             wallet_tx.chain_position.is_confirmed()
                 && wallet_tx.tx_node.txid.to_string() != *txid
                 && wallet_tx
@@ -6967,7 +7812,21 @@ impl Wallet {
                     .input
                     .iter()
                     .any(|i| inputs.contains(&i.previous_output))
-        })
+        }))
+    }
+
+    /// The signed TX of an outgoing batch transfer.
+    fn signed_tx(&self, txid: &str) -> Result<BdkTransaction, Error> {
+        let Some(signed_tx) = self
+            .transfer_artifacts
+            .get(txid)
+            .and_then(|a| a.signed_tx.as_ref())
+        else {
+            return Err(Error::MissingTransferArtifacts {
+                txid: txid.to_string(),
+            });
+        };
+        decode_signed_tx(signed_tx)
     }
 
     /// Broadcast the TX of an outgoing batch transfer (a no-op on the network if a recipient
@@ -6980,22 +7839,11 @@ impl Wallet {
             .txid
             .as_ref()
             .expect("batch transfer should have a TXID");
-        let Some(signed_tx) = self
-            .transfer_artifacts
-            .get(txid)
-            .and_then(|a| a.signed_tx.as_ref())
-        else {
-            let txid = txid.clone();
-            self._fail_batch_transfer(batch_transfer)?;
-            // the call keeps this fail: mark a backup as required
-            self.update_backup_info(false)?;
-            return Err(Error::MissingTransferArtifacts { txid });
-        };
-        let signed_tx = decode_signed_tx(signed_tx)?;
+        let signed_tx = self.signed_tx(txid)?;
         let fascia = self.transfer_artifacts[txid].fascia()?;
         let mut runtime = self.rgb_runtime()?;
         self._broadcast_signed_tx(signed_tx).await?;
-        Self::_consume_broadcast_fascia(&mut runtime, fascia)?;
+        runtime.consume_fascia(fascia, None)?;
         drop(runtime);
         self.keep_only_consignments(txid);
         let mut updated_batch_transfer: DbBatchTransferActMod = batch_transfer.clone().into();
@@ -7007,9 +7855,9 @@ impl Wallet {
 
     /// Settle an outgoing batch transfer whose sender proxy can no longer be relied upon to tell
     /// whether the signed TX was released (it lost the operation, or serves an ACK with an invalid
-    /// signature): complete it if its TX is on-chain, otherwise fail it once its broadcast
-    /// deadline (expiration plus the sender proxy retention grace) has passed on the proxy's clock
-    /// too, accepting the residual risk of a TX broadcast later anyway.
+    /// or missing signature): complete it if its TX is on-chain, otherwise fail it once its
+    /// broadcast deadline (expiration plus the sender proxy retention grace) has passed on the
+    /// proxy's clock too, accepting the residual risk of a TX broadcast later anyway.
     ///
     /// While the transfer has to keep waiting, `waiting_error` is returned, so that the refresh
     /// reports why the transfer cannot progress and a fail attempt is denied.
@@ -7093,9 +7941,7 @@ impl Wallet {
                 let batch_transfer_data =
                     batch_transfer.get_transfers(&db_data.asset_transfers, &db_data.transfers)?;
                 let (_, transfer) = self.database.get_incoming_transfer(&batch_transfer_data)?;
-                if let Some(recipient_id) = &transfer.recipient_id {
-                    self.rebroadcast_received_tx(recipient_id).await;
-                }
+                self.rebroadcast_received_tx(&transfer).await;
             }
         }
 
@@ -7142,49 +7988,12 @@ impl Wallet {
                 self.database.update_txo(txo)?;
             }
 
-            let valid_consignment = match self.received_valid_consignments.get(&recipient_id) {
-                Some(v) => v.clone(),
-                None => {
-                    // the validated copy is gone (e.g. after a reload): validate again
-                    let consignment_bytes = self
-                        .received_consignments
-                        .get(&recipient_id)
-                        .ok_or_else(|| Error::Internal {
-                            details: s!("consignment not found in memory"),
-                        })?;
-                    let consignment =
-                        RgbTransfer::load(&consignment_bytes[..]).map_err(InternalError::from)?;
-                    let asset_schema: AssetSchema = consignment.schema_id().try_into()?;
-                    let validation_config = ValidationConfig {
-                        chain_net: self.chain_net(),
-                        ..Default::default()
-                    };
-                    #[cfg(test)]
-                    RECEIVED_CONSIGNMENT_VALIDATIONS.with_borrow_mut(|n| *n += 1);
-                    let mut pending = consignment
-                        .clone()
-                        .validate_deterministic(&asset_schema.schema_rules(), &validation_config)
-                        .map_err(|_| InternalError::Unexpected)?;
-                    match self._resolve_claims(&mut pending).await? {
-                        ClaimsResolution::NoClaims => {}
-                        ClaimsResolution::Resolved { unconfirmed, .. }
-                            if unconfirmed.is_empty() => {}
-                        _ => {
-                            warn!(self.logger, "Mint locks not confirmed yet, will retry");
-                            return Ok(None);
-                        }
-                    }
-                    let wasm_resolver = self.prefetch_consignment_witnesses(&consignment).await?;
-                    pending
-                        .pending()
-                        .resolve_all(&wasm_resolver)
-                        .map_err(|_| InternalError::Unexpected)?;
-                    pending.finalize()
-                }
-            };
+            let valid_consignment = self
+                ._received_valid_transfer(batch_transfer, &transfer)
+                .await?;
             let asset_schema: AssetSchema = valid_consignment.schema_id().try_into()?;
             let wasm_resolver = self
-                .prefetch_consignment_witnesses(&valid_consignment)
+                .prefetch_consignment_witnesses(&valid_consignment, None)
                 .await?;
             let mut runtime = self.rgb_runtime()?;
             runtime.accept_transfer(valid_consignment.clone(), &wasm_resolver)?;
@@ -7220,10 +8029,8 @@ impl Wallet {
         if incoming {
             let batch_transfer_data =
                 batch_transfer.get_transfers(&db_data.asset_transfers, &db_data.transfers)?;
-            if let Ok((_, transfer)) = self.database.get_incoming_transfer(&batch_transfer_data)
-                && let Some(recipient_id) = &transfer.recipient_id
-            {
-                self.clear_received_data(recipient_id);
+            if let Ok((_, transfer)) = self.database.get_incoming_transfer(&batch_transfer_data) {
+                self.clear_received_data(&transfer);
             }
         }
 
@@ -7253,24 +8060,20 @@ impl Wallet {
         let (_, transfer) = self.database.get_incoming_transfer(
             &batch_transfer.get_transfers(&db_data.asset_transfers, &db_data.transfers)?,
         )?;
-        let recipient_id = transfer
-            .recipient_id
-            .clone()
-            .expect("transfer should have a recipient ID");
         let txid = batch_transfer
             .txid
             .clone()
             .expect("batch_transfer in WaitingSafeHeight must have a txid");
-        let meta = self
-            .received_consignment_meta
-            .get(&recipient_id)
+        let unsafe_txids = self
+            .received_unsafe_txids
+            .get(&self.get_receive_dir(&transfer))
             .cloned()
             .ok_or_else(|| Error::Internal {
-                details: s!("consignment meta not found in memory"),
+                details: s!("unsafe TXIDs not found in memory"),
             })?;
 
         let safe_height = self.safe_height(batch_transfer.min_confirmations).await?;
-        for unsafe_txid in &meta.unsafe_txids {
+        for unsafe_txid in &unsafe_txids {
             let Some(tx_height) = self.indexer().get_tx_height(unsafe_txid).await? else {
                 return Ok(None);
             };
@@ -7281,7 +8084,7 @@ impl Wallet {
 
         let consignment_bytes = self
             .received_consignments
-            .get(&recipient_id)
+            .get(&self.get_receive_dir(&transfer))
             .ok_or_else(|| Error::Internal {
                 details: s!("consignment not found in memory"),
             })?;
@@ -7291,7 +8094,9 @@ impl Wallet {
             .iter()
             .find(|b| b.witness_id().to_string() == txid)
             .and_then(|b| Self::donation_signed_tx(&b.tx));
-        let mint = self.received_mints.contains_key(&recipient_id);
+        let mint = self
+            .received_mints
+            .contains_key(&self.get_receive_dir(&transfer));
         let recipient_seed =
             batch_transfer
                 .operation_secret_key
@@ -7299,29 +8104,45 @@ impl Wallet {
                 .ok_or_else(|| Error::Internal {
                     details: s!("missing operation secret key"),
                 })?;
-        let data = ProxyReceiveData {
-            proxy_url: meta.proxy_url.clone().ok_or_else(|| Error::Internal {
-                details: s!("missing proxy URL"),
-            })?,
-            transfer_id: transfer
-                .proxy_transfer_id
-                .clone()
-                .or(meta.transfer_id.clone())
+        let data;
+        let tte_data = self
+            .database
+            .get_transfer_transport_endpoints_data(transfer.idx)?;
+        let mode = if tte_data.is_empty() {
+            ReceiveMode::OutOfBand { media: &[] }
+        } else {
+            let meta = self
+                .received_consignment_meta
+                .get(&self.get_receive_dir(&transfer))
+                .cloned()
                 .ok_or_else(|| Error::Internal {
-                    details: s!("missing transfer ID"),
+                    details: s!("consignment meta not found in memory"),
+                })?;
+            data = ProxyReceiveData {
+                proxy_url: meta.proxy_url.clone().ok_or_else(|| Error::Internal {
+                    details: s!("missing proxy URL"),
                 })?,
-            sender_proxy: meta.sender_transport_endpoint,
-            sender_pubkey: meta.sender_pubkey,
-            consignment_hash: meta.consignment_hash,
-            recipient_encryption: transfer.recipient_encryption,
-            batch: meta.batch,
+                transfer_id: transfer
+                    .proxy_transfer_id
+                    .clone()
+                    .or(meta.transfer_id.clone())
+                    .ok_or_else(|| Error::Internal {
+                        details: s!("missing transfer ID"),
+                    })?,
+                sender_proxy: meta.sender_transport_endpoint,
+                sender_pubkey: meta.sender_pubkey,
+                consignment_hash: meta.consignment_hash,
+                recipient_encryption: transfer.recipient_encryption,
+                batch: meta.batch,
+            };
+            ReceiveMode::Proxy(&data)
         };
         let mut updated: DbBatchTransferActMod = batch_transfer.clone().into();
         self._ack_received_consignment(
             batch_transfer,
             &transfer,
             &mut updated,
-            &data,
+            &mode,
             &recipient_seed,
             donation_tx,
             mint,
@@ -7334,16 +8155,15 @@ impl Wallet {
     async fn _received_mint_tx_inputs_spent_elsewhere(
         &self,
         batch_transfer: &DbBatchTransfer,
-        recipient_id: &str,
+        transfer: &DbTransfer,
     ) -> Result<bool, Error> {
         let txid = batch_transfer
             .txid
             .as_deref()
             .expect("an accepted receive has a TXID");
-        let Some(bytes) = self.received_consignments.get(recipient_id) else {
-            return Ok(false);
-        };
-        let consignment = RgbTransfer::load(&bytes[..]).map_err(InternalError::from)?;
+        let consignment = self
+            ._received_valid_transfer(batch_transfer, transfer)
+            .await?;
         let Some(witness_bundle) = consignment
             .bundles
             .iter()
@@ -7382,12 +8202,8 @@ impl Wallet {
         let (_, transfer) = self.database.get_incoming_transfer(&batch_transfer_data)?;
 
         if self._is_mint(batch_transfer, db_data)? {
-            let recipient_id = transfer
-                .recipient_id
-                .as_deref()
-                .expect("transfer should have a recipient ID");
             if self
-                ._received_mint_tx_inputs_spent_elsewhere(batch_transfer, recipient_id)
+                ._received_mint_tx_inputs_spent_elsewhere(batch_transfer, &transfer)
                 .await?
             {
                 info!(
@@ -7483,16 +8299,13 @@ impl Wallet {
 
         match (res.signed_tx, res.signed_tx_hash, res.sender_pk) {
             (Some(signed_tx), Some(signed_tx_hash), Some(sender_pubkey)) => {
-                let recipient_id = transfer
-                    .recipient_id
-                    .clone()
-                    .expect("transfer should have a recipient ID");
                 self.broadcast_received_tx(
-                    &recipient_id,
+                    &transfer,
                     &signed_tx,
                     &signed_tx_hash,
                     &sender_pubkey,
                     &recipient_seed,
+                    batch_transfer.broadcast_deadline.is_some() || deadline_changed,
                 )
                 .await?;
                 updated_batch_transfer.status =
@@ -7557,16 +8370,20 @@ impl Wallet {
             TransferStatus::WaitingSafeHeight => {
                 self._wait_safe_height_async(transfer, db_data).await
             }
-            // a proxy recipient that ACKed polls the sender proxy for the TX (or expiration), if
-            // the TX is not on-chain already (broadcast by the sender when the batch completed,
-            // or by an earlier poll)
+            // A proxy receive asks the sender proxy when the chain has no TX.
+            // An out-of-band receive has no sender proxy and only watches the chain.
             TransferStatus::WaitingBroadcast => {
+                let (_, incoming_transfer) = self.database.get_incoming_transfer(
+                    &transfer.get_transfers(&db_data.asset_transfers, &db_data.transfers)?,
+                )?;
                 match self
                     ._wait_confirmations_async(transfer, db_data, incoming, skip_sync)
                     .await?
                 {
-                    Some(updated) => Ok(Some(updated)),
-                    None => self._wait_broadcast_async(transfer, db_data).await,
+                    None if !incoming_transfer.uses_out_of_band_exchange() => {
+                        self._wait_broadcast_async(transfer, db_data).await
+                    }
+                    updated => Ok(updated),
                 }
             }
             TransferStatus::WaitingConfirmations => {
@@ -7581,16 +8398,16 @@ impl Wallet {
     ///
     /// `txid` is the ID of the witness TX of the consignment, which can be not broadcast yet. The
     /// checks are the ones applied to a received consignment. The asset gets zero balance. Its
-    /// media file is not downloaded. When the asset is already known, nothing changes.
+    /// media file is not downloaded. An asset that is already known gives an error.
     pub async fn save_new_asset(
         &self,
         online: Online,
-        consignment_bytes: &[u8],
-        txid: &str,
+        consignment: RgbTransfer,
+        offchain_txid: String,
     ) -> Result<(), Error> {
         let cp = self.shared_checkpoint("save_new_asset");
         let res = self
-            ._save_new_asset(online, consignment_bytes, txid)
+            ._save_new_asset(online, consignment, &offchain_txid)
             .await
             .and_then(|()| fault_point("save_new_asset"));
         if res.is_err() {
@@ -7603,116 +8420,38 @@ impl Wallet {
     async fn _save_new_asset(
         &self,
         online: Online,
-        consignment_bytes: &[u8],
+        consignment: RgbTransfer,
         txid: &str,
     ) -> Result<(), Error> {
         info!(self.logger, "Saving new asset...");
         self.check_online(online)?;
         let witness_id = RgbTxid::from_str(txid).map_err(|_| Error::InvalidTxid)?;
-        let consignment =
-            RgbTransfer::load(consignment_bytes).map_err(|_| Error::InvalidConsignment)?;
         let contract_id = consignment.contract_id();
         let asset_id = contract_id.to_string();
         let asset_schema: AssetSchema = consignment.schema_id().try_into()?;
-        self.check_schema_support(&asset_schema)?;
-        if self.database.check_asset_exists(asset_id.clone()).is_ok() {
-            info!(self.logger, "Asset {asset_id} is already known");
-            return Ok(());
-        }
 
-        let chain_resolver = self.prefetch_consignment_witnesses(&consignment).await?;
-        let resolver = OffchainResolverWasm {
-            witness_id,
-            consignment: &consignment,
-            fallback: &chain_resolver,
-        };
         let validation_config = ValidationConfig {
             chain_net: self.chain_net(),
             build_ops_dag: asset_schema.supports_reject_list(),
             ..Default::default()
         };
-        let mut pending = consignment
-            .clone()
-            .validate_deterministic(&asset_schema.schema_rules(), &validation_config)
-            .and_then(|mut p| p.pending().resolve_all(&resolver).map(|_| p))
-            .map_err(|e| match e {
-                ValidationError::InvalidConsignment(e) => Error::ConsignmentValidationFailed {
-                    details: e.to_string(),
-                },
-                ValidationError::ResolverError(e) => Error::Network {
-                    details: e.to_string(),
-                },
-                e => Error::Internal {
-                    details: format!("unexpected consignment validation error: {e}"),
-                },
-            })?;
-        match self._resolve_claims(&mut pending).await? {
-            ClaimsResolution::NoClaims => {}
-            ClaimsResolution::Resolved { unconfirmed, .. } => {
-                if let Some(opid) = unconfirmed.first() {
-                    return Err(Error::MintLockNotFound {
-                        opid: opid.to_string(),
-                    });
-                }
-            }
-            ClaimsResolution::Retry => {
-                let BridgeLocation::Evm(EvmContract { chain_id, .. }) =
-                    BridgedFungibleAsset::bridge_location(&consignment.genesis).map_err(|e| {
-                        Error::Internal {
-                            details: format!("unexpected bridge location error: {e:?}"),
-                        }
-                    })?;
-                if self._evm_client(chain_id).is_none() {
-                    return Err(Error::NoEvmRpcUrl { chain_id });
-                }
-                return Err(Error::Network {
-                    details: format!(
-                        "the EVM RPC endpoint configured for chain ID {chain_id} is on another \
-                         chain"
-                    ),
-                });
-            }
-        }
-
-        let valid_consignment = pending.finalize();
+        let (valid_consignment, _) = self
+            ._validate_consignment(&consignment, witness_id, &validation_config)
+            .await?;
         let mut runtime = self.rgb_runtime()?;
         let reject_list_source =
             genesis_reject_list_source_validated(asset_schema, &consignment.genesis)?;
         if let Some(source) = &reject_list_source {
             let (reject_opouts, allow_opouts) = self._get_reject_list_async(source).await?;
-            // check from the inputs and outputs of the terminal operations
-            let terminal_ops = consignment.terminal_ops();
-            let mut origins = HashSet::new();
-            for KnownTransition { opid, transition } in consignment
-                .bundles
-                .iter()
-                .flat_map(|wb| wb.bundle.known_transitions.iter())
-                .filter(|kt| terminal_ops.contains(&kt.opid))
-            {
-                origins.extend(transition.inputs.iter().copied());
-                for (ass_type, typed) in transition.assignments.iter() {
-                    for no in 0..typed.len_u16() {
-                        origins.insert(Opout::new(*opid, *ass_type, no));
-                    }
-                }
-            }
-            let rejected = self._check_dag(
-                valid_consignment
-                    .validation_status()
-                    .ops_dag
-                    .as_ref()
-                    .expect("build_ops_dag is true"),
-                &reject_opouts,
-                &allow_opouts,
-                &origins,
-            )?;
-            if !rejected.is_empty() {
-                let mut opouts: Vec<String> = rejected.iter().map(|o| o.to_string()).collect();
-                opouts.sort();
-                return Err(Error::ConsignmentRejected { opouts });
-            }
+            check_terminal_opouts(&valid_consignment, &reject_opouts, &allow_opouts)?;
         }
 
+        // rgb-lib fails on the unique asset ID after it validates
+        if self.database.check_asset_exists(asset_id.clone()).is_ok() {
+            return Err(Error::Database {
+                details: format!("asset {asset_id} already exists"),
+            });
+        }
         let valid_contract = valid_consignment.clone().into_valid_contract();
         self.save_new_asset_internal(
             &mut runtime,
@@ -7727,10 +8466,88 @@ impl Wallet {
         Ok(())
     }
 
-    /// Update pending RGB transfers (wasm32 async).
+    /// Accept an RGB transfer from a consignment received out-of-band.
     ///
-    /// With no `asset_id`, it also settles the ended vanilla operations whose TX has a
-    /// confirmation, and ignores `filter` for them.
+    /// Validate the consignment with its claims and check what it pays to `txid:vout` against
+    /// the reject list. Then store the seal with `blinding` and the transfer in the RGB stock
+    /// only. A failure leaves the stock as it was. Return the consignment, the received
+    /// assignments and the hex digests of the media.
+    ///
+    /// <div class="warning">This method is meant for special usage and is normally not needed, use
+    /// it only if you know what you're doing</div>
+    pub async fn accept_transfer_consignment(
+        &mut self,
+        online: Online,
+        consignment: &[u8],
+        txid: String,
+        vout: u32,
+        blinding: u64,
+    ) -> Result<(RgbTransfer, Vec<Assignment>, HashSet<String>), Error> {
+        info!(self.logger, "Accepting transfer consignment...");
+        self.check_online(online)?;
+        let witness_id = RgbTxid::from_str(&txid).map_err(|_| Error::InvalidTxid)?;
+        let consignment = RgbTransfer::load(consignment).map_err(|_| Error::InvalidConsignment)?;
+        let asset_schema: AssetSchema = consignment.schema_id().try_into()?;
+        self.check_schema_support(&asset_schema)?;
+        let validation_config = ValidationConfig {
+            chain_net: self.chain_net(),
+            build_ops_dag: asset_schema.supports_reject_list(),
+            safe_height: None,
+        };
+        let (valid_consignment, chain_resolver) = self
+            ._validate_consignment(&consignment, witness_id, &validation_config)
+            .await
+            .map_err(|e| match e {
+                Error::ConsignmentValidationFailed { details } => {
+                    error!(self.logger, "Consignment is invalid: {details}");
+                    Error::InvalidConsignment
+                }
+                e => e,
+            })?;
+        let received = consignment
+            .bundles
+            .iter()
+            .find(|b| b.witness_id() == witness_id)
+            .map(|b| self.assignments_for_bundle(b, Some(vout), None))
+            .unwrap_or_default();
+        self._check_reject_list(&valid_consignment, asset_schema, &received)
+            .await?;
+
+        let cp = self.shared_checkpoint("accept_transfer_consignment");
+        let stored = (|| {
+            let resolver = OffchainResolverWasm {
+                witness_id: Some(witness_id),
+                consignment: &consignment,
+                fallback: &chain_resolver,
+            };
+            let mut runtime = self.rgb_runtime()?;
+            runtime.store_secret_seal(GraphSeal::with_blinded_vout(vout, blinding))?;
+            let valid_contract = valid_consignment.clone().into_valid_contract();
+            let media_digests = self
+                .extract_attachments(&runtime, &valid_contract, asset_schema)?
+                .iter()
+                .map(|a| hex::encode(a.digest))
+                .collect::<HashSet<_>>();
+            runtime.import_contract(valid_contract, &DumbResolver)?;
+            runtime.accept_transfer(valid_consignment.clone(), &resolver)?;
+            fault_point("accept_transfer_consignment")?;
+            Ok::<_, Error>(media_digests)
+        })();
+        let media_digests = match stored {
+            Ok(m) => m,
+            Err(e) => {
+                self.rollback_shared(cp);
+                return Err(e);
+            }
+        };
+        self.flush()
+            .await
+            .inspect_err(|_| self.rollback_shared(cp))?;
+        info!(self.logger, "Accept transfer completed");
+        Ok((consignment, received.into_values().collect(), media_digests))
+    }
+
+    /// Update pending RGB transfers (wasm32 async).
     ///
     /// See native [`refresh`](Wallet::refresh) for full documentation.
     pub async fn refresh(
@@ -7740,18 +8557,160 @@ impl Wallet {
         filter: Vec<RefreshFilter>,
         skip_sync: bool,
     ) -> Result<RefreshResult, Error> {
+        self.check_online(online)?;
         if let Some(aid) = asset_id.clone() {
             info!(self.logger, "Refreshing asset {}...", aid);
             self.database.check_asset_exists(aid)?;
         } else {
             info!(self.logger, "Refreshing assets...");
         }
-        self.check_online(online)?;
         let cp = self.checkpoint("refresh");
         let res = self._refresh(asset_id, filter, skip_sync).await;
         // an aborted refresh keeps what its writes did
         self.commit(cp, res, |e| *e == Error::Aborted && crate::abort::wrote())
             .await
+    }
+
+    /// Receive an RGB transfer whose consignment was exchanged out-of-band, without a proxy.
+    ///
+    /// This is the out-of-band counterpart of [`refresh`](Wallet::refresh) for receives created
+    /// with an empty transport endpoint list. The `consignment` bytes (received through any
+    /// external channel) are matched against the pending incoming out-of-band transfers,
+    /// validated, and an unknown asset is imported.
+    ///
+    /// A single consignment transfers a single asset but can pay more than one pending invoice of
+    /// this wallet (e.g. a sender batched a send to several of them). Every matched receive is
+    /// processed and the result is keyed by batch transfer idx, as in
+    /// [`refresh`](Wallet::refresh). All of them are saved, or none.
+    ///
+    /// Media of an unknown asset come from the wallet, else from the `media` bytes (matched by
+    /// content hash). A consignment that defines media that are neither known nor given fails
+    /// locally.
+    ///
+    /// A consignment with unsafe history waits in [`TransferStatus::WaitingSafeHeight`] first.
+    ///
+    /// On success, a signed witness transaction in the consignment is broadcast and the transfer
+    /// moves to [`TransferStatus::WaitingConfirmations`], otherwise it moves to
+    /// [`TransferStatus::WaitingBroadcast`], and the ACK goes to the sender out-of-band. An invalid
+    /// consignment fails the transfer locally, without any proxy NACK, and so does a mint, as mints
+    /// are only received through proxies (see [`get_received_mint`](Wallet::get_received_mint)).
+    pub async fn provide_out_of_band_consignment(
+        &mut self,
+        online: Online,
+        consignment: &[u8],
+        media: Vec<Vec<u8>>,
+    ) -> Result<RefreshResult, Error> {
+        info!(self.logger, "Providing out-of-band consignment...");
+        self.check_online(online)?;
+        let cp = self.checkpoint("provide_out_of_band_consignment");
+        let writes = crate::abort::writes();
+        let res = self
+            ._provide_out_of_band_consignment(consignment, media)
+            .await
+            .and_then(|r| {
+                self.update_backup_info(false)?;
+                Ok(r)
+            });
+        let broadcast = res.is_ok() && crate::abort::writes() != writes;
+        let commit = self.commit(cp, res, |_| false);
+        // the signal cannot undo the record of a broadcast TX
+        let res = if broadcast {
+            crate::abort::finish(commit).await
+        } else if crate::abort::writes() == writes {
+            commit.await
+        } else {
+            crate::abort::shield(commit).await
+        };
+        info!(self.logger, "Provide out-of-band consignment completed");
+        res
+    }
+
+    async fn _provide_out_of_band_consignment(
+        &mut self,
+        consignment_bytes: &[u8],
+        media: Vec<Vec<u8>>,
+    ) -> Result<RefreshResult, Error> {
+        let consignment =
+            RgbTransfer::load(consignment_bytes).map_err(|_| Error::InvalidConsignment)?;
+        let db_data = self.database.get_db_data(false)?;
+        let asset_id = consignment.contract_id().to_string();
+        let spent = Self::known_spent_opouts(&consignment);
+        let mut matches = vec![];
+        for batch_transfer in &db_data.batch_transfers {
+            if batch_transfer.status != TransferStatus::WaitingCounterparty
+                || !batch_transfer.incoming(&db_data.asset_transfers, &db_data.transfers)?
+            {
+                continue;
+            }
+            let (asset_transfer, transfer) = self.database.get_incoming_transfer(
+                &batch_transfer.get_transfers(&db_data.asset_transfers, &db_data.transfers)?,
+            )?;
+            if asset_transfer
+                .asset_id
+                .as_ref()
+                .is_some_and(|aid| aid != &asset_id)
+                || !transfer.uses_out_of_band_exchange()
+            {
+                continue;
+            }
+            // Any payment selects the receive. The processor then refuses it unless the
+            // consignment pays it at exactly one destination.
+            let matcher = transfer.receive_matcher(None)?;
+            if self
+                .find_payments(&consignment, &matcher, &spent)
+                .next()
+                .is_some()
+            {
+                matches.push((batch_transfer.clone(), asset_transfer, transfer));
+            }
+        }
+        if matches.is_empty() {
+            return Err(Error::CannotProvideOutOfBandConsignment {
+                details: s!("no pending receive transfer matches the provided consignment"),
+            });
+        }
+
+        let mode = ReceiveMode::OutOfBand { media: &media };
+        let mut results: RefreshResult = HashMap::new();
+        let writes = crate::abort::writes();
+        for (batch_transfer, asset_transfer, transfer) in matches {
+            debug!(
+                self.logger,
+                "Providing out-of-band consignment for recipient ID: {:?}", transfer.recipient_id
+            );
+            self.received_consignments
+                .insert(self.get_receive_dir(&transfer), consignment_bytes.to_vec());
+            let recipient_seed =
+                batch_transfer
+                    .operation_secret_key
+                    .clone()
+                    .ok_or_else(|| Error::Internal {
+                        details: s!("missing operation secret key"),
+                    })?;
+            let mut updated_batch_transfer: DbBatchTransferActMod = batch_transfer.clone().into();
+            let process = self._process_received_consignment_async(
+                &batch_transfer,
+                &asset_transfer,
+                &transfer,
+                &mode,
+                &recipient_seed,
+                &mut updated_batch_transfer,
+            );
+            // after a broadcast, the other receives run to the end
+            let updated = if crate::abort::writes() == writes {
+                process.await?
+            } else {
+                crate::abort::finish(process).await?
+            };
+            results.insert(
+                batch_transfer.idx,
+                RefreshedTransfer {
+                    updated_status: updated.map(|t| t.status),
+                    failure: None,
+                },
+            );
+        }
+        Ok(results)
     }
 
     async fn _refresh(
@@ -7760,6 +8719,15 @@ impl Wallet {
         filter: Vec<RefreshFilter>,
         skip_sync: bool,
     ) -> Result<RefreshResult, Error> {
+        // Discovery finds reusable transfers as new incoming WaitingCounterparty transfers.
+        if filter.is_empty()
+            || filter.contains(&RefreshFilter {
+                status: RefreshTransferStatus::WaitingCounterparty,
+                incoming: true,
+            })
+        {
+            self.discover_invoice_transfers(asset_id.as_deref()).await?;
+        }
         let mut db_data = self.database.get_db_data(false)?;
 
         if asset_id.is_some() {
@@ -7793,12 +8761,7 @@ impl Wallet {
             match res {
                 Ok(Some(updated_transfer)) => updated_status = Some(updated_transfer.status),
                 Err(e) => {
-                    // this error means the refresh failed the batch on purpose
-                    if matches!(e, Error::MissingTransferArtifacts { .. }) {
-                        updated_status = Some(TransferStatus::Failed);
-                    } else {
-                        self._rollback_transfer(savepoint);
-                    }
+                    self._rollback_transfer(savepoint);
                     failure = Some(e);
                 }
                 _ => {}
@@ -7812,30 +8775,6 @@ impl Wallet {
             );
             if crate::abort::fired() {
                 break;
-            }
-        }
-
-        if asset_id.is_none() {
-            // settle the ended vanilla operations whose TX has a confirmation
-            for row in self.database.iter_wallet_transactions()? {
-                if crate::abort::fired() {
-                    break;
-                }
-                if row.status != TransferStatus::WaitingConfirmations {
-                    continue;
-                }
-                match self.indexer().get_tx_confirmations(&row.txid).await {
-                    Ok(Some(n)) if n >= 1 => {
-                        self.database
-                            .update_wallet_transaction(DbWalletTransactionActMod {
-                                idx: ActiveValue::Set(row.idx),
-                                status: ActiveValue::Set(TransferStatus::Settled),
-                                ..Default::default()
-                            })?;
-                    }
-                    Ok(_) => {}
-                    Err(e) => warn!(self.logger, "Cannot refresh vanilla TX {}: {e}", row.txid),
-                }
             }
         }
 
@@ -7883,16 +8822,11 @@ impl Wallet {
             // no sender proxy: nothing to clean
             return Ok(CleanAckOutcome::Revoked);
         };
-        transfer_ids.sort();
         let seed: [u8; 32] = seed.clone().try_into().map_err(|_| Error::Internal {
             details: s!("invalid operation secret key"),
         })?;
         let sk = ed25519_from_seed(&seed);
-        let digest = sha256_digest(transfer_ids.concat().as_bytes());
-        let sig = hex::encode(sign_ed25519(&sk, &digest));
-        let proxy_client = ProxyClient::new(&sender_proxy)?;
-        let res = proxy_client.clean_ack(&transfer_ids, &sig).await?;
-        clean_ack_outcome(res.error)
+        clean_ack_signed(&ProxyClient::new(&sender_proxy)?, &transfer_ids, &sk).await
     }
 
     async fn _try_fail_batch_transfer_async(
@@ -7914,11 +8848,12 @@ impl Wallet {
             ._refresh_transfer_async(batch_transfer, db_data, &[], true)
             .await;
         let updated_batch_transfer = match refreshed {
-            Err(Error::MinFeeNotMet { txid: _ }) | Err(Error::MaxFeeExceeded { txid: _ }) => {
-                // an outgoing transfer keeps the ACKs the refresh stored
-                if incoming {
-                    self._rollback_transfer(savepoint);
-                }
+            // our own broadcast of an outgoing TX was refused for its fee. An incoming TX may
+            // still be broadcast by others (released by the sender proxy, or carried by a
+            // donation's consignment): it's handled below, failing the transfer only once expired
+            Err(Error::MinFeeNotMet { txid: _ }) | Err(Error::MaxFeeExceeded { txid: _ })
+                if !incoming =>
+            {
                 Ok(None)
             }
             // the sender proxy lost the operation or serves an invalid ACK signature: the
@@ -7946,14 +8881,18 @@ impl Wallet {
                 }
                 Ok(None)
             }
-            // the refresh failed the batch on purpose
-            Err(e @ Error::MissingTransferArtifacts { .. }) => Err(e),
+            // a failed receive lookup is no transfer, as in rgb-lib
+            Err(e) if incoming && proxy_lookup_failed(&e) => {
+                self._rollback_transfer(savepoint);
+                Ok(None)
+            }
             Err(e) => {
                 self._rollback_transfer(savepoint);
                 Err(e)
             }
             Ok(v) => Ok(v),
         }?;
+        crate::abort::check()?;
         // if the status changed after the refresh, the transfer progressed
         if let Some(updated) = updated_batch_transfer {
             // the refresh may have failed the batch itself: that is exactly the outcome a
@@ -8060,9 +8999,15 @@ impl Wallet {
     ///
     /// See native [`fail_transfers`](Wallet::fail_transfers) for full documentation.
     ///
-    /// A transfer in status [`TransferStatus::WaitingBroadcast`] can be failed only once past its
-    /// broadcast deadline plus the confirmation margin, because its TX can still be broadcast
-    /// before then.
+    /// A transfer in status [`TransferStatus::WaitingBroadcast`] can be failed only once expired:
+    /// past its broadcast deadline plus the confirmation margin (sender-proxy ACK), else past its
+    /// invoice expiration.
+    ///
+    /// If refreshing the transfer fails, the error is returned and the transfer is not failed
+    /// until it has expired, as the error could be transient. This includes a receive whose TX the
+    /// wallet's node refuses for its fee ([`Error::MinFeeNotMet`], [`Error::MaxFeeExceeded`]), as
+    /// the TX may still be broadcast elsewhere. The same fee errors don't prevent failing an
+    /// outgoing transfer.
     pub async fn fail_transfers(
         &mut self,
         online: Online,
@@ -8079,12 +9024,11 @@ impl Wallet {
         let res = self
             ._fail_transfers(batch_transfer_idx, no_asset_only, skip_sync)
             .await;
-        // rgb-lib saves what it changed before these errors
+        // rgb-lib saves what it changed before this error. An abort after a proxy write also keeps
+        // the changes, as refresh does.
         self.commit(cp, res, |e| {
-            matches!(
-                e,
-                Error::CannotFailBatchTransfer | Error::MissingTransferArtifacts { .. }
-            )
+            matches!(e, Error::CannotFailBatchTransfer)
+                || (*e == Error::Aborted && crate::abort::wrote())
         })
         .await
     }
@@ -8237,22 +9181,11 @@ impl Wallet {
         recipient_vout: &mut u32,
         mint: bool,
     ) -> Result<LocalRecipient, Error> {
-        match (&recipient.assignment, schema) {
-            (Assignment::Fungible(amt), AssetSchema::Nia | AssetSchema::Ifa | AssetSchema::Bfa) => {
-                if *amt == 0 {
-                    return Err(Error::InvalidAmountZero);
-                }
-            }
-            (Assignment::InflationRight(amt), AssetSchema::Ifa) => {
-                if *amt == 0 {
-                    return Err(Error::InvalidAmountZero);
-                }
-            }
-            (Assignment::LinkRight, AssetSchema::Ifa | AssetSchema::Bfa) => {}
-            (Assignment::MintRight, AssetSchema::Bfa) => {}
-            _ => {
-                return Err(Error::InvalidAssignment);
-            }
+        if !schema.supports_assignment(&recipient.assignment) {
+            return Err(Error::InvalidAssignment);
+        }
+        if recipient.assignment.amount() == Some(0) {
+            return Err(Error::InvalidAmountZero);
         }
         let xchainnet_beneficiary = XChainNet::<Beneficiary>::from_str(&recipient.recipient_id)
             .map_err(|_| Error::InvalidRecipientID)?;
@@ -8261,58 +9194,68 @@ impl Wallet {
             return Err(Error::InvalidRecipientNetwork);
         }
 
-        self.check_transport_endpoints(&recipient.transport_endpoints)?;
-        let mut transport_endpoints: Vec<LocalTransportEndpoint> = vec![];
-        for endpoint_str in &recipient.transport_endpoints {
-            let transport_endpoint = TransportEndpoint::new(endpoint_str.clone())?;
-            transport_endpoints.push(LocalTransportEndpoint {
-                transport_type: transport_endpoint.transport_type,
-                endpoint: transport_endpoint.endpoint,
-                used: false,
-                usable: false,
-            });
-        }
+        // An out-of-band recipient needs no endpoint, key or invoice expiration.
+        let (transport_endpoints, public_key, recipient_vk, invoice_expiration) =
+            if recipient.transport_endpoints.is_empty() {
+                (vec![], vec![], None, None)
+            } else {
+                self.check_transport_endpoints(&recipient.transport_endpoints)?;
+                let mut transport_endpoints: Vec<LocalTransportEndpoint> = vec![];
+                for endpoint_str in &recipient.transport_endpoints {
+                    let transport_endpoint = TransportEndpoint::new(endpoint_str.clone())?;
+                    transport_endpoints.push(LocalTransportEndpoint {
+                        transport_type: transport_endpoint.transport_type,
+                        endpoint: transport_endpoint.endpoint,
+                        used: false,
+                        usable: false,
+                    });
+                }
 
-        // decode and validate the recipient's Ed25519 public key, needed to encrypt data for and
-        // verify the ACK from the recipient
-        let public_key_hex =
-            recipient
-                .public_key
-                .as_deref()
-                .ok_or_else(|| Error::InvalidPubkey {
-                    details: s!("missing recipient public key"),
+                let public_key_hex =
+                    recipient
+                        .public_key
+                        .as_deref()
+                        .ok_or_else(|| Error::InvalidPubkey {
+                            details: s!("missing recipient public key"),
+                        })?;
+                let public_key = hex::decode(public_key_hex).map_err(|_| Error::InvalidPubkey {
+                    details: s!("recipient public key is not valid hex"),
                 })?;
-        let public_key = hex::decode(public_key_hex).map_err(|_| Error::InvalidPubkey {
-            details: s!("recipient public key is not valid hex"),
-        })?;
-        let recipient_vk = verifying_key_from_bytes(&public_key)?;
+                let recipient_vk = verifying_key_from_bytes(&public_key)?;
 
-        // a mint expires by the external chain block its lock has to be included before, never
-        // by a timestamp, so its recipient must have no expiration
-        let invoice_expiration = if mint {
-            if recipient.expiration_timestamp.is_some() {
-                return Err(Error::InvalidRecipientData {
-                    details: s!("a mint recipient cannot have an expiration"),
-                });
-            }
-            None
-        } else {
-            // a transfer cannot be created after the invoice expiration
-            let invoice_expiration =
-                recipient
-                    .expiration_timestamp
-                    .ok_or_else(|| Error::InvalidRecipientData {
-                        details: s!("missing invoice expiration"),
+                // a mint expires by the external chain block its lock has to be included before, never
+                // by a timestamp, so its recipient must have no expiration
+                let invoice_expiration = if mint {
+                    if recipient.expiration_timestamp.is_some() {
+                        return Err(Error::InvalidRecipientData {
+                            details: s!("a mint recipient cannot have an expiration"),
+                        });
+                    }
+                    None
+                } else {
+                    // a transfer cannot be created after the invoice expiration
+                    let invoice_expiration = recipient.expiration_timestamp.ok_or_else(|| {
+                        Error::InvalidRecipientData {
+                            details: s!("missing invoice expiration"),
+                        }
                     })? as i64;
-            if invoice_expiration <= now_ts {
-                return Err(Error::InvoiceExpired);
-            }
-            // the counterparty sets the invoice expiration, so it has the same bound
-            if invoice_expiration > now_ts + i64::from(MAX_EXPIRATION_SECS) {
-                return Err(Error::InvalidExpiration);
-            }
-            Some(invoice_expiration)
-        };
+                    if invoice_expiration <= now_ts {
+                        return Err(Error::InvoiceExpired);
+                    }
+                    // the counterparty sets the invoice expiration, so it has the same bound
+                    if invoice_expiration > now_ts + i64::from(MAX_EXPIRATION_SECS) {
+                        return Err(Error::InvalidExpiration);
+                    }
+                    Some(invoice_expiration)
+                };
+
+                (
+                    transport_endpoints,
+                    public_key,
+                    Some(recipient_vk),
+                    invoice_expiration,
+                )
+            };
 
         let local_recipient_data = match xchainnet_beneficiary.into_inner() {
             Beneficiary::BlindedSeal(secret_seal) => {
@@ -8327,16 +9270,21 @@ impl Wallet {
                 if let Some(ref witness_data) = recipient.witness_data {
                     let script_buf = pay_2_vout.to_script();
                     witness_recipients.push((script_buf.clone(), witness_data.amount_sat));
-                    // the blinding of the recipient seal is derived from the keys of both
-                    // parties, so the sender cannot choose it
-                    if witness_data.blinding.is_some() {
-                        return Err(Error::InvalidRecipientData {
-                            details: s!(
-                                "cannot provide a blinding for a witness recipient with transport endpoints"
-                            ),
-                        });
-                    }
-                    let blinding = Some(derive_shared(operation_sk, &recipient_vk)?.seal_blinding);
+                    // The blinding of a proxy recipient seal is derived from the keys of both
+                    // parties, so the sender cannot choose it.
+                    let blinding = match &recipient_vk {
+                        None => witness_data.blinding,
+                        Some(recipient_vk) => {
+                            if witness_data.blinding.is_some() {
+                                return Err(Error::InvalidRecipientData {
+                                    details: s!(
+                                        "cannot provide a blinding for a witness recipient with transport endpoints"
+                                    ),
+                                });
+                            }
+                            Some(derive_shared(operation_sk, recipient_vk)?.seal_blinding)
+                        }
+                    };
                     let local_witness_data = LocalWitnessData {
                         amount_sat: witness_data.amount_sat,
                         blinding,
@@ -8370,6 +9318,9 @@ impl Wallet {
     ) -> Result<(), Error> {
         let mut usable_endpoints: HashMap<String, bool> = HashMap::new();
         for local_recipient in recipients {
+            if local_recipient.transport_endpoints.is_empty() {
+                continue;
+            }
             for transport_endpoint in &mut local_recipient.transport_endpoints {
                 let usable = match usable_endpoints.get(&transport_endpoint.endpoint) {
                     Some(usable) => *usable,
@@ -8421,7 +9372,7 @@ impl Wallet {
                 sender_transport_endpoint,
             )
             .await;
-        self.commit(cp, res, |_| false).await
+        crate::abort::shield(self.commit(cp, res, |_| false)).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8437,10 +9388,10 @@ impl Wallet {
     ) -> Result<OperationResult, Error> {
         info!(self.logger, "Sending to: {:?}...", recipient_map);
         self._check_xprv()?;
-        self.check_online(online.clone())?;
+        self.check_online(online)?;
         let begin = self
             ._send_begin(
-                online.clone(),
+                online,
                 recipient_map,
                 donation,
                 fee_rate,
@@ -8452,7 +9403,11 @@ impl Wallet {
             )
             .await?;
         let signed_psbt = self.sign_psbt(begin.psbt, None)?;
-        let res = self._send_end(online, signed_psbt).await?;
+        let mut data_txid = None;
+        let res = crate::abort::end(self._send_end(online, signed_psbt, &mut data_txid)).await?;
+        if donation && let Some(txid) = &data_txid {
+            self.keep_only_consignments(txid);
+        }
         info!(self.logger, "Send completed");
         Ok(res)
     }
@@ -8466,6 +9421,16 @@ impl Wallet {
     /// Each mint right the spent UTXOs move goes to a UTXO that holds none. If no UTXO is free, the
     /// call returns [`Error::InsufficientAllocationSlots`].
     ///
+    /// If `donation` is true, [`send_end`](Wallet::send_end) broadcasts the transaction as soon as
+    /// it is ready, without an ACK from the recipients. If `donation` is false, all recipients must
+    /// ACK the transfer before the broadcast.
+    ///
+    /// <div class="warning">Warning: donation transfers are less safe than standard transfers
+    /// because the Bitcoin transaction is broadcast without confirmation that the recipients have
+    /// successfully received and validated the consignment. This may result in irreversible asset
+    /// loss. Standard transfers (<tt>donation</tt> set to false) are recommended for
+    /// general-purpose payments.</div>
+    ///
     /// An expiration UTC timestamp must be specified, which will set the expiration of the
     /// transfer. This should be set to the same value specified by the recipient's invoice. After it
     /// passes, the recipient can fail the transfer and the sender does not broadcast it, even when
@@ -8475,9 +9440,19 @@ impl Wallet {
     /// [`Error::InvalidExpiration`] is returned. A recipient whose invoice expiration is more than
     /// [`MAX_EXPIRATION_SECS`] in the future gets the same error.
     ///
+    /// A recipient with an empty `transport_endpoints` list is out-of-band: the wallet does not
+    /// contact a proxy for it. The sender hands over the consignment (see
+    /// [`get_send_consignment`](Wallet::get_send_consignment)) and records its ACK with
+    /// [`provide_out_of_band_ack`](Wallet::provide_out_of_band_ack). The
+    /// `sender_transport_endpoint` is the sender's own proxy, where the proxy recipients post their
+    /// ACK. Only a recipient with transport endpoints needs it. Temporarily, a send that is not a
+    /// donation cannot mix proxy and out-of-band recipients.
+    ///
     /// If `dry_run` is true, the wallet does not save the transfer in
     /// [`TransferStatus::Initiated`]. The returned `batch_transfer_idx` is then None.
-    /// [`send_end`](Wallet::send_end) can still complete the operation and save the transfer.
+    /// [`send_end`](Wallet::send_end) can still complete the operation and save the transfer. The
+    /// wallet keeps the data that [`create_consignments`](Wallet::create_consignments) and
+    /// [`get_send_consignment`](Wallet::get_send_consignment) read.
     pub async fn send_begin(
         &mut self,
         online: Online,
@@ -8520,9 +9495,26 @@ impl Wallet {
         dry_run: bool,
     ) -> Result<SendBeginResult, Error> {
         info!(self.logger, "Sending (begin) to: {:?}...", recipient_map);
+        self.check_online(online)?;
 
         if recipient_map.is_empty() || recipient_map.values().any(|v| v.is_empty()) {
             return Err(Error::InvalidRecipientMap);
+        }
+        // The sender proxy releases the signed TX when all its registered recipients ACK.
+        // It does not know the out-of-band recipients, so a mixed batch can broadcast before
+        // they ACK. A donation waits for no ACK.
+        // TEMPORARY: mixed batches are refused to allow releasing soon, until the release of the
+        // TX can be made to wait for the out-of-band ACKs as well
+        let uses_out_of_band = |r: &Recipient| r.transport_endpoints.is_empty();
+        if !donation
+            && recipient_map.values().flatten().any(uses_out_of_band)
+            && !recipient_map.values().flatten().all(uses_out_of_band)
+        {
+            return Err(Error::InvalidTransportEndpoints {
+                details: s!(
+                    "proxy and out-of-band recipients cannot be mixed in the same transfer"
+                ),
+            });
         }
         // a sooner expiration can already be past on the sender proxy's clock
         let now_ts = now().unix_timestamp();
@@ -8531,13 +9523,9 @@ impl Wallet {
         {
             return Err(Error::InvalidExpiration);
         }
-        // the recipients post their ACK to (and get the signed TX from) the sender proxy
-        let Some(sender_transport_endpoint) = sender_transport_endpoint else {
-            return Err(Error::InvalidTransportEndpoint {
-                details: s!("missing sender transport endpoint"),
-            });
-        };
-        self.convert_transport_endpoint_url(&sender_transport_endpoint)?;
+        if let Some(endpoint) = &sender_transport_endpoint {
+            self.convert_transport_endpoint_url(endpoint)?;
+        }
         let operation_sk = crate::encryption::gen_ed25519();
         let operation_secret_key = operation_sk.to_bytes().to_vec();
         let now_ts = now().unix_timestamp();
@@ -8545,7 +9533,7 @@ impl Wallet {
         let mut min_invoice_expiration: Option<i64> = None;
 
         let (fee_rate_checked, unspents, input_unspents, mut runtime) =
-            self._get_transfer_begin_data(online, fee_rate)?;
+            self._get_transfer_begin_data(fee_rate)?;
 
         let chainnet: ChainNet = self.bitcoin_network().into();
         let mut witness_recipients: Vec<(ScriptBuf, u64)> = vec![];
@@ -8560,6 +9548,13 @@ impl Wallet {
 
             let mut original_assignments_needed = AssignmentsCollection::default();
             for recipient in recipients.clone() {
+                // the recipients post their ACK to (and get the signed TX from) the sender proxy
+                if !recipient.transport_endpoints.is_empty() && sender_transport_endpoint.is_none()
+                {
+                    return Err(Error::InvalidTransportEndpoint {
+                        details: s!("missing sender transport endpoint"),
+                    });
+                }
                 let local_recipient = self._parse_recipient(
                     &recipient,
                     schema,
@@ -8570,13 +9565,12 @@ impl Wallet {
                     &mut recipient_vout,
                     false,
                 )?;
-                let invoice_expiration = local_recipient
-                    .invoice_expiration
-                    .expect("set by _parse_recipient");
-                min_invoice_expiration = Some(
-                    min_invoice_expiration
-                        .map_or(invoice_expiration, |m| std::cmp::min(m, invoice_expiration)),
-                );
+                if let Some(invoice_expiration) = local_recipient.invoice_expiration {
+                    min_invoice_expiration = Some(
+                        min_invoice_expiration
+                            .map_or(invoice_expiration, |m| std::cmp::min(m, invoice_expiration)),
+                    );
+                }
                 local_recipients
                     .entry(asset_id.clone())
                     .or_default()
@@ -8684,7 +9678,10 @@ impl Wallet {
             if !invoices_checked {
                 invoices_checked = true;
                 for recipients in local_recipients.values() {
-                    for lr in recipients {
+                    for lr in recipients
+                        .iter()
+                        .filter(|lr| !lr.transport_endpoints.is_empty())
+                    {
                         let (invoice_id, _) = lr.proxy_ids("");
                         let mut full = false;
                         let mut unknown = false;
@@ -8692,10 +9689,12 @@ impl Wallet {
                         for lte in lr.transport_endpoints.iter().filter(|e| e.usable) {
                             // a proxy that cannot be asked is skipped, as another one may still
                             // have the invoice available
-                            let result = match ProxyClient::new(&lte.endpoint)?
-                                .check_invoices(std::slice::from_ref(&invoice_id))
-                                .await
-                            {
+                            let check = async {
+                                ProxyClient::new(&lte.endpoint)?
+                                    .check_invoices(std::slice::from_ref(&invoice_id))
+                                    .await
+                            };
+                            let result = match check.await {
                                 Ok(res) => res.result,
                                 Err(e) => {
                                     debug!(self.logger, "Invoice check error: {e}");
@@ -8737,7 +9736,7 @@ impl Wallet {
                     Some(expiration_timestamp as i64),
                     lock_time,
                     Some(operation_secret_key.clone()),
-                    Some(sender_transport_endpoint.clone()),
+                    sender_transport_endpoint.clone(),
                     &mut runtime,
                     &mut rejected,
                     &mut reject_lists,
@@ -8752,16 +9751,7 @@ impl Wallet {
 
         // release the RGB stock so the backup can snapshot it
         drop(runtime);
-        if dry_run {
-            // a dry run reserves nothing: send_end reserves the inputs once it saves the transfer
-            let txid = Psbt::from_str(&begin_data.psbt)?
-                .unsigned_tx
-                .compute_txid()
-                .to_string();
-            if let Some(artifacts) = self.transfer_artifacts.get_mut(&txid) {
-                artifacts.inputs.clear();
-            }
-        } else {
+        if !dry_run {
             self.update_backup_info(false)?;
         }
 
@@ -8784,11 +9774,15 @@ impl Wallet {
     ///
     /// The outer result is for errors that should stop the operation, the inner one for errors
     /// specific to the proxy, which allow trying another transport endpoint.
+    ///
+    /// Sets `maybe_delivered` if the proxy may have the post. No answer, not even a refusal,
+    /// proves the proxy did not store it: the recipient chooses the proxy.
     async fn post_consignment_with_pow(
         &self,
         proxy_client: &ProxyClient,
         data: &PostConsignmentData,
         consignment: &[u8],
+        maybe_delivered: &mut bool,
     ) -> Result<Result<(), Error>, Error> {
         const MAX_POW_ATTEMPTS: u8 = 3;
         let mut difficulty = 0;
@@ -8799,7 +9793,13 @@ impl Wallet {
             })
             .await?;
             let res = proxy_client
-                .post_consignment(data, consignment, &pow_timestamp, &pow_nonce)
+                .post_consignment(
+                    data,
+                    consignment,
+                    &pow_timestamp,
+                    &pow_nonce,
+                    maybe_delivered,
+                )
                 .await?;
             debug!(self.logger, "Consignment POST response: {:?}", res);
             let Some(err) = res.error else {
@@ -8836,6 +9836,9 @@ impl Wallet {
 
     /// Post the consignment and the media of an asset to each recipient, on the first of its
     /// transport endpoints that accepts them, marking the endpoint as used.
+    ///
+    /// Sets `maybe_delivered` once a recipient proxy may have a consignment
+    /// (see [`post_consignment_with_pow`](Self::post_consignment_with_pow)).
     #[allow(clippy::too_many_arguments)]
     async fn post_transfer_data(
         &self,
@@ -8844,15 +9847,18 @@ impl Wallet {
         asset_id: &str,
         sender_sk: &SigningKey,
         sender_pubkey_hex: &str,
-        sender_transport_endpoint: &str,
+        sender_transport_endpoint: Option<&str>,
         consignment_hash: &str,
         batch: bool,
+        maybe_delivered: &mut bool,
     ) -> Result<(), Error> {
-        let asset = self.database.check_asset_exists(asset_id.to_string())?;
+        if recipients.iter().all(|r| r.transport_endpoints.is_empty()) {
+            return Ok(());
+        }
         let medias = self
-            .get_asset_medias(asset.media_idx)?
+            .list_asset_media(asset_id.to_string())?
             .into_iter()
-            .map(|m| match self.media.get(&m.digest) {
+            .map(|m| match self.media.borrow().get(&m.digest) {
                 Some(bytes) => Ok((m.digest, bytes.clone())),
                 None => Err(Error::IO {
                     details: format!("media {} not found", m.digest),
@@ -8862,6 +9868,14 @@ impl Wallet {
         let media_count = medias.len();
         for recipient in recipients {
             let recipient_id = &recipient.recipient_id;
+            // An out-of-band recipient gets the consignment from the sender directly.
+            if recipient.transport_endpoints.is_empty() {
+                continue;
+            }
+            let sender_transport_endpoint =
+                sender_transport_endpoint.ok_or_else(|| Error::Internal {
+                    details: s!("missing sender transport endpoint"),
+                })?;
             let recipient_vk = verifying_key_from_bytes(&recipient.public_key)?;
             let derived = derive_shared(sender_sk, &recipient_vk)?;
             let encrypt = recipient.encryption != Encryption::Unsupported;
@@ -8964,7 +9978,12 @@ impl Wallet {
                 }
 
                 match self
-                    .post_consignment_with_pow(&proxy_client, &consignment_data, &posted)
+                    .post_consignment_with_pow(
+                        &proxy_client,
+                        &consignment_data,
+                        &posted,
+                        maybe_delivered,
+                    )
                     .await?
                 {
                     Ok(()) => {}
@@ -9009,40 +10028,81 @@ impl Wallet {
     ///
     /// See native [`send_end`](Wallet::send_end) for full documentation.
     ///
-    /// The wallet does not sync: it applies the broadcast TX locally.
+    /// After a post error, the sender proxy revokes the signed TX. The send is then cancelled and
+    /// a later end returns [`Error::SendCancelled`]. If the proxy released the TX, the send is saved.
+    ///
+    /// The wallet applies the broadcast TX locally. It syncs only after a dry-run begin, to find an
+    /// input it does not know.
     pub async fn send_end(
         &mut self,
         online: Online,
         signed_psbt: String,
     ) -> Result<OperationResult, Error> {
         let cp = self.checkpoint("send_end");
-        let txid = Psbt::from_str(&signed_psbt)
-            .map(|psbt| psbt.unsigned_tx.compute_txid().to_string())
-            .ok();
-        let res = self._send_end(online, signed_psbt).await;
-        // keep the consignments and used flags. A retry posts the same bytes and skips used endpoints.
-        let kept = match (&res, txid) {
-            (Err(_), Some(txid)) => self
-                .transfer_artifacts
-                .get(&txid)
-                .map(|a| (txid, a.consignment_bytes.clone(), a.asset_infos.clone())),
-            _ => None,
+        let mut data_txid = None;
+        let res = self._send_end(online, signed_psbt, &mut data_txid).await;
+        // keep the posted consignments and used flags when the call or its commit fails. A retry
+        // posts the same bytes and skips used endpoints.
+        let kept = data_txid.and_then(|txid| {
+            let a = self.transfer_artifacts.get(&txid)?;
+            let donation = a.batch_info.as_ref().is_some_and(|info| info.donation);
+            Some((
+                txid,
+                a.consignment_bytes.borrow().clone(),
+                a.asset_infos.clone(),
+                donation,
+                a.send_cancelled,
+            ))
+        });
+        let (e, bdk_changed) = match self.commit_in_memory(cp, res, |_| false) {
+            (Ok(op), _) => {
+                // drop donation data only after the commit: a rollback must keep the used flags
+                if let Some((txid, _, _, true, _)) = &kept {
+                    self.keep_only_consignments(txid);
+                }
+                self.flush().await?;
+                return Ok(op);
+            }
+            (Err(e), bdk_changed) => (e, bdk_changed),
         };
-        let res = self.commit(cp, res, |_| false).await;
-        if let Some((txid, consignment_bytes, asset_infos)) = kept
+        let used = |infos: &BTreeMap<String, InfoAssetTransfer>| {
+            infos
+                .values()
+                .flat_map(|i| &i.recipients)
+                .flat_map(|r| &r.transport_endpoints)
+                .filter(|e| e.used)
+                .count()
+        };
+        // save the BDK changes that rollback keeps
+        let mut save = bdk_changed;
+        if let Some((txid, consignment_bytes, asset_infos, _, send_cancelled)) = kept
             && let Some(artifacts) = self.transfer_artifacts.get_mut(&txid)
+            && (consignment_bytes != *artifacts.consignment_bytes.get_mut()
+                || used(&asset_infos) > used(&artifacts.asset_infos)
+                || send_cancelled != artifacts.send_cancelled)
         {
-            artifacts.consignment_bytes = consignment_bytes;
+            *artifacts.consignment_bytes.get_mut() = consignment_bytes;
             artifacts.asset_infos = asset_infos;
-            self.flush().await?;
+            artifacts.send_cancelled = send_cancelled;
+            self.update_backup_info(false)?;
+            save = true;
         }
-        res
+        if save && let Err(f) = self.flush().await {
+            return Err(match e {
+                e @ Error::Database { .. } => e,
+                e => Error::Database {
+                    details: format!("{f}; {e}"),
+                },
+            });
+        }
+        Err(e)
     }
 
     async fn _send_end(
         &mut self,
         online: Online,
         signed_psbt: String,
+        data_txid: &mut Option<String>,
     ) -> Result<OperationResult, Error> {
         info!(self.logger, "Sending (end)...");
         self.check_online(online)?;
@@ -9060,25 +10120,36 @@ impl Wallet {
             return Err(Error::CannotEndTransfer { txid });
         }
 
-        let artifacts = self
-            .transfer_artifacts
-            .get(&txid)
-            .ok_or(Error::UnknownTransfer { txid: txid.clone() })?;
+        // extract the signed transaction (needed for its hash and, for donations, to embed it)
+        let tx = psbt.clone().extract_tx().map_err(InternalError::from)?;
+        // the transfer data uses the signed TXID, the DB rows use the unsigned one
+        let signed_txid = tx.compute_txid().to_string();
+        *data_txid = Some(signed_txid.clone());
+        let artifacts =
+            self.transfer_artifacts
+                .get(&signed_txid)
+                .ok_or_else(|| Error::UnknownTransfer {
+                    txid: signed_txid.clone(),
+                })?;
         if !artifacts.is_operation(|t| *t == TypeOfTransition::Transfer) {
             return Err(Error::WrongOperation { txid });
+        }
+        // the proxy forgets a revocation after expiry, so the wallet keeps its own mark
+        if artifacts.send_cancelled {
+            return Err(Error::SendCancelled);
         }
         let info_contents = artifacts.batch_info.clone().ok_or(Error::Internal {
             details: s!("missing batch info in transfer artifacts"),
         })?;
         let mut asset_infos = artifacts.asset_infos.clone();
 
-        // extract the signed transaction (needed for its hash and, for donations, to embed it)
-        let tx = psbt.clone().extract_tx().map_err(InternalError::from)?;
         let tx_bytes = bdk_wallet::bitcoin::consensus::encode::serialize(&tx);
         let signed_tx_hash_raw = sha256_digest(&tx_bytes);
         let signed_tx_hash = hex::encode(signed_tx_hash_raw);
 
-        let (fascia, consignment_bytes) = self._build_send_consignments(&txid, &tx).await?;
+        let (fascia, consignment_bytes) = self
+            ._build_send_consignments(&signed_txid, Some(&tx))
+            .await?;
 
         // sender operation key (one per operation, shared across all recipients)
         let seed: [u8; 32] = info_contents
@@ -9090,12 +10161,8 @@ impl Wallet {
             })?;
         let sender_sk = ed25519_from_seed(&seed);
         let sender_pubkey_hex = hex::encode(sender_sk.verifying_key().to_bytes());
-        let sender_transport_endpoint = info_contents
-            .sender_transport_endpoint
-            .clone()
-            .ok_or_else(|| Error::Internal {
-                details: s!("missing sender transport endpoint"),
-            })?;
+        // Only proxy recipients need it.
+        let sender_transport_endpoint = info_contents.sender_transport_endpoint.clone();
 
         let total_recipients: usize = asset_infos.values().map(|t| t.recipients.len()).sum();
         let batch = total_recipients > 1;
@@ -9114,14 +10181,27 @@ impl Wallet {
         // whether the operation was registered earlier and has expired since, so there is nothing
         // left to post
         let mut operation_expired = false;
-        let sender_proxy_url = self.convert_transport_endpoint_url(&sender_transport_endpoint)?;
+        let has_proxy_recipients = asset_infos.values().any(|t| {
+            t.recipients
+                .iter()
+                .any(|r| !r.transport_endpoints.is_empty())
+        });
+        // the sender proxy and the transfer IDs, once registered there; from then on, a recipient
+        // with its consignment can get the signed TX
+        let mut registration = None;
+        // an earlier end may have posted the consignments, then lost its state before a save
+        let mut maybe_delivered = false;
         // ACK preparation on the sender's own proxy (non-donation only), before posting
         // consignments
-        if !info_contents.donation {
+        if !info_contents.donation && has_proxy_recipients {
             let mut transfer_data: HashMap<String, AckTransferData> = HashMap::new();
             for (asset_id, info_asset) in &asset_infos {
                 let consignment_hash = consignment_hashes[asset_id].clone();
                 for recipient in &info_asset.recipients {
+                    // An out-of-band recipient does not contact the sender proxy.
+                    if recipient.transport_endpoints.is_empty() {
+                        continue;
+                    }
                     let vk = verifying_key_from_bytes(&recipient.public_key)?;
                     let derived = derive_shared(&sender_sk, &vk)?;
                     let enc_tx = encrypt_blob(&tx_bytes, &derived.sym_key, &signed_tx_hash_raw)?;
@@ -9142,6 +10222,14 @@ impl Wallet {
                 .ok_or_else(|| Error::Internal {
                     details: s!("missing expiration"),
                 })?;
+            let sender_transport_endpoint =
+                sender_transport_endpoint
+                    .as_deref()
+                    .ok_or_else(|| Error::Internal {
+                        details: s!("missing sender transport endpoint"),
+                    })?;
+            let sender_proxy_url =
+                self.convert_transport_endpoint_url(sender_transport_endpoint)?;
             let retention_grace = sender_proxy_retention_grace(&sender_proxy_url).await?;
             broadcast_deadline = Some(expiration.saturating_add(i64::from(retention_grace)));
             let proxy_client = ProxyClient::new(&sender_proxy_url)?;
@@ -9170,10 +10258,16 @@ impl Wallet {
                 .await?;
             if let Some(err) = res.error {
                 match map_proxy_error(err) {
-                    // a prior ACK clean nulled the signed TX for this operation; re-supplying it
-                    // is expected and ignored, the consignment(s) are posted and the local state
-                    // is updated
-                    Error::SignedTxCleared => {}
+                    // this wallet revoked the signed TX after a post error at an earlier end, and
+                    // the mark is missing (its save failed, or a backup from before it was
+                    // restored)
+                    Error::SignedTxCleared => {
+                        self.transfer_artifacts
+                            .get_mut(&signed_txid)
+                            .expect("artifacts checked above")
+                            .send_cancelled = true;
+                        return Err(Error::SendCancelled);
+                    }
                     // the operation has expired: if it was registered earlier (by this wallet
                     // before a crash) only the local state is left to update, from which the
                     // refresh settles or fails the operation, otherwise it can no longer be
@@ -9188,7 +10282,11 @@ impl Wallet {
                     }
                     e => return Err(e),
                 }
+            } else {
+                // the sender proxy tells whether it has just registered the operation
+                maybe_delivered = res.result != Some(true);
             }
+            registration = Some((proxy_client, transfer_ids));
         }
 
         // an expired operation can no longer progress, so its consignments are not posted
@@ -9202,9 +10300,10 @@ impl Wallet {
                         asset_id,
                         &sender_sk,
                         &sender_pubkey_hex,
-                        &sender_transport_endpoint,
+                        sender_transport_endpoint.as_deref(),
                         &consignment_hashes[asset_id],
                         batch,
+                        &mut maybe_delivered,
                     )
                     .await;
                 if post_result.is_err() {
@@ -9216,42 +10315,76 @@ impl Wallet {
         // keep the used flags, so a retry doesn't post to the same endpoints again
         let artifacts = self
             .transfer_artifacts
-            .get_mut(&txid)
+            .get_mut(&signed_txid)
             .expect("artifacts checked above");
         artifacts.asset_infos = asset_infos.clone();
-        post_result?;
-        artifacts.signed_tx = Some(tx_bytes.clone());
-        if artifacts.inputs.is_empty() {
-            artifacts.inputs = psbt
-                .unsigned_tx
-                .input
-                .iter()
-                .map(|i| i.previous_output.into())
-                .collect();
+        if let Err(e) = post_result {
+            // a recipient may have the signed TX: keep the send unless the sender proxy revokes
+            // it. Ask for the revocation after any post error of a registered send
+            if let Some((proxy_client, transfer_ids)) = &registration {
+                match clean_ack_signed(proxy_client, transfer_ids, &sender_sk).await {
+                    Ok(CleanAckOutcome::Revoked) => {
+                        info!(
+                            self.logger,
+                            "Signed TX revoked after a failed post, dropping the send: {e}"
+                        );
+                        artifacts.send_cancelled = true;
+                        return Err(e);
+                    }
+                    Ok(CleanAckOutcome::Released) => {
+                        warn!(
+                            self.logger,
+                            "Signed TX not revoked after a failed post, as it's been released"
+                        );
+                        maybe_delivered = true;
+                    }
+                    other => warn!(
+                        self.logger,
+                        "Signed TX not revoked after a failed post: {other:?}"
+                    ),
+                }
+            }
+            // no recipient can have the consignment or the signed TX: nothing happened
+            if !maybe_delivered {
+                return Err(e);
+            }
+            warn!(
+                self.logger,
+                "Saving the operation, as a recipient may have its consignment: {e}"
+            );
         }
+        artifacts.signed_tx = Some(tx_bytes.clone());
 
         let batch_transfer_idx = if info_contents.donation {
             // Broadcast immediately for donations
             let mut runtime = self.rgb_runtime()?;
+            // Save before broadcast: the outputs are then the wallet's own.
+            let idx = self
+                ._update_or_save_transfers(
+                    txid.clone(),
+                    &asset_infos,
+                    &info_contents,
+                    TransferStatus::WaitingConfirmations,
+                    &consignment_hashes,
+                    &[],
+                    true,
+                )
+                .await?;
             self._broadcast_psbt(psbt).await?;
-            Self::_consume_broadcast_fascia(&mut runtime, fascia)?;
-            let idx = self._update_or_save_transfers(
-                txid.clone(),
-                &asset_infos,
-                &info_contents,
-                TransferStatus::WaitingConfirmations,
-                &consignment_hashes,
-            )?;
-            self.keep_only_consignments(&txid);
+            runtime.consume_fascia(fascia, None)?;
             idx
         } else {
-            let idx = self._update_or_save_transfers(
-                txid.clone(),
-                &asset_infos,
-                &info_contents,
-                TransferStatus::WaitingCounterparty,
-                &consignment_hashes,
-            )?;
+            let idx = self
+                ._update_or_save_transfers(
+                    txid.clone(),
+                    &asset_infos,
+                    &info_contents,
+                    TransferStatus::WaitingCounterparty,
+                    &consignment_hashes,
+                    &tx_inputs(&psbt.unsigned_tx),
+                    true,
+                )
+                .await?;
             if broadcast_deadline.is_some() {
                 let batch_transfer = self
                     .database
@@ -9269,6 +10402,66 @@ impl Wallet {
         self.update_backup_info(false)?;
 
         info!(self.logger, "Send (end) completed");
+        Ok(OperationResult {
+            txid,
+            batch_transfer_idx,
+            entropy: info_contents.entropy,
+        })
+    }
+
+    pub(crate) async fn _send_end_db_update_only(
+        &mut self,
+        online: Online,
+        signed_psbt: String,
+    ) -> Result<OperationResult, Error> {
+        info!(self.logger, "Sending (end) db update only...");
+        self.check_online(online)?;
+        let psbt = Psbt::from_str(&signed_psbt)?;
+        let unsigned = psbt.unsigned_tx.compute_txid().to_string();
+        self._check_end_initiated(&unsigned)?;
+        let tx = psbt.extract_tx().map_err(InternalError::from)?;
+        let txid = tx.compute_txid().to_string();
+        let artifacts = self
+            .transfer_artifacts
+            .get(&txid)
+            .ok_or_else(|| Error::UnknownTransfer { txid: txid.clone() })?;
+        // another operation (including a non-donation send) would skip its checks and steps
+        let info_contents = artifacts
+            .batch_info
+            .clone()
+            .filter(|b| b.donation && artifacts.is_operation(|t| *t == TypeOfTransition::Transfer))
+            .ok_or_else(|| Error::WrongOperation { txid: txid.clone() })?;
+        let asset_infos = artifacts.asset_infos.clone();
+
+        // this also updates BDK and the UTXOs in the DB
+        self._broadcast_signed_tx(tx).await?;
+
+        let mut consignment_hashes = HashMap::new();
+        {
+            let bytes = self.transfer_artifacts[&txid].consignment_bytes.borrow();
+            for asset_id in asset_infos.keys() {
+                let consignment = bytes.get(asset_id).ok_or_else(|| Error::IO {
+                    details: format!("consignment for asset {asset_id} not found"),
+                })?;
+                consignment_hashes
+                    .insert(asset_id.clone(), hex::encode(sha256_digest(consignment)));
+            }
+        }
+        let batch_transfer_idx = self
+            ._update_or_save_transfers(
+                txid.clone(),
+                &asset_infos,
+                &info_contents,
+                TransferStatus::WaitingConfirmations,
+                &consignment_hashes,
+                &[],
+                true,
+            )
+            .await?;
+        self.keep_only_consignments(&txid);
+        self.update_backup_info(false)?;
+
+        info!(self.logger, "Send (end) db update only completed");
         Ok(OperationResult {
             txid,
             batch_transfer_idx,
@@ -9294,7 +10487,7 @@ impl Wallet {
         let res = self
             ._send_btc(online, address, amount, fee_rate, skip_sync)
             .await;
-        self.commit(cp, res, |_| false).await
+        crate::abort::shield(self.commit(cp, res, |_| false)).await
     }
 
     async fn _send_btc(
@@ -9308,10 +10501,10 @@ impl Wallet {
         info!(self.logger, "Sending BTC...");
         self._check_xprv()?;
         let psbt = self
-            ._send_btc_begin(online.clone(), address, amount, fee_rate, skip_sync, true)
+            ._send_btc_begin(online, address, amount, fee_rate, skip_sync, true)
             .await?;
         let signed_psbt = self.sign_psbt(psbt, None)?;
-        let res = self._send_btc_end(online, signed_psbt).await?;
+        let res = crate::abort::end(self._send_btc_end(online, signed_psbt)).await?;
         info!(self.logger, "Send BTC completed");
         Ok(res)
     }
@@ -9360,11 +10553,15 @@ impl Wallet {
         let mut unspendable = self._get_unspendable_bdk_outpoints()?;
         unspendable.extend(self.get_reserved_vanilla_outpoints()?);
 
+        let change = self.vanilla_change()?;
         let mut tx_builder = self.bdk_wallet.build_tx();
         tx_builder
             .unspendable(unspendable)
             .add_recipient(script_pubkey, BdkAmount::from_sat(amount))
             .fee_rate(fee_rate_checked);
+        if let Some(change) = change {
+            tx_builder.drain_to(change);
+        }
 
         let mut psbt = tx_builder.finish().map_err(|e| match e {
             bdk_wallet::error::CreateTxError::CoinSelection(InsufficientFunds {
@@ -9455,7 +10652,7 @@ impl Wallet {
     ) -> Result<String, Error> {
         let cp = self.checkpoint("drain_to");
         let res = self._drain_to(online, address, fee_rate).await;
-        self.commit(cp, res, |_| false).await
+        crate::abort::shield(self.commit(cp, res, |_| false)).await
     }
 
     async fn _drain_to(
@@ -9467,10 +10664,10 @@ impl Wallet {
         info!(self.logger, "Draining to '{}'...", address);
         self._check_xprv()?;
         let psbt = self
-            ._drain_to_begin(online.clone(), address, fee_rate, true)
+            ._drain_to_begin(online, address, fee_rate, true)
             .await?;
         let signed_psbt = self.sign_psbt(psbt, None)?;
-        let res = self._drain_to_end(online, signed_psbt).await?;
+        let res = crate::abort::end(self._drain_to_end(online, signed_psbt)).await?;
         info!(self.logger, "Drain completed");
         Ok(res)
     }
@@ -9597,7 +10794,7 @@ impl Wallet {
                 min_confirmations,
             )
             .await;
-        self.commit(cp, res, |_| false).await
+        crate::abort::shield(self.commit(cp, res, |_| false)).await
     }
 
     async fn _inflate(
@@ -9610,10 +10807,10 @@ impl Wallet {
     ) -> Result<OperationResult, Error> {
         info!(self.logger, "Inflating amounts: {:?}...", inflation_amounts);
         self._check_xprv()?;
-        self.check_online(online.clone())?;
+        self.check_online(online)?;
         let begin = self
             ._inflate_begin(
-                online.clone(),
+                online,
                 asset_id,
                 inflation_amounts,
                 fee_rate,
@@ -9622,7 +10819,7 @@ impl Wallet {
             )
             .await?;
         let signed_psbt = self.sign_psbt(begin.psbt, None)?;
-        let res = self._inflate_end(online, signed_psbt).await?;
+        let res = crate::abort::end(self._inflate_end(online, signed_psbt)).await?;
         info!(self.logger, "Inflate completed");
         Ok(res)
     }
@@ -9668,6 +10865,7 @@ impl Wallet {
             self.logger,
             "Inflating (begin) amounts: {:?}...", inflation_amounts
         );
+        self.check_online(online)?;
 
         let asset = self.database.check_asset_exists(asset_id.clone())?;
         let schema = asset.schema;
@@ -9690,7 +10888,7 @@ impl Wallet {
         }
 
         let (fee_rate_checked, unspents, input_unspents, mut runtime) =
-            self._get_transfer_begin_data(online, fee_rate)?;
+            self._get_transfer_begin_data(fee_rate)?;
 
         let assignments_needed = AssignmentsCollection {
             inflation,
@@ -9733,7 +10931,7 @@ impl Wallet {
                 assignment: Assignment::Fungible(*amt),
                 transport_endpoints: vec![],
                 public_key: vec![],
-                encryption: Encryption::Required,
+                encryption: Encryption::Unsupported,
                 invoice_expiration: None,
             })
         }
@@ -9776,16 +10974,7 @@ impl Wallet {
         // release the RGB stock so the wallet state can be saved
         drop(runtime);
 
-        if dry_run {
-            // a dry run reserves nothing: the end saves the transfer
-            let txid = Psbt::from_str(&begin_data.psbt)?
-                .unsigned_tx
-                .compute_txid()
-                .to_string();
-            if let Some(artifacts) = self.transfer_artifacts.get_mut(&txid) {
-                artifacts.inputs.clear();
-            }
-        } else {
+        if !dry_run {
             self.update_backup_info(false)?;
         }
 
@@ -9822,14 +11011,13 @@ impl Wallet {
         self.check_online(online)?;
 
         let psbt = Psbt::from_str(&signed_psbt)?;
+        self._check_end_initiated(&psbt.unsigned_tx.compute_txid().to_string())?;
         let txid = psbt
             .clone()
             .extract_tx()
             .map_err(InternalError::from)?
             .compute_txid()
             .to_string();
-
-        self._check_end_initiated(&txid)?;
 
         let artifacts = self
             .transfer_artifacts
@@ -9849,10 +11037,23 @@ impl Wallet {
         })?;
         let transfer_info_map = artifacts.asset_infos.clone();
 
+        // Save before broadcast: the outputs are then the wallet's own.
+        let batch_transfer_idx = self
+            ._update_or_save_transfers(
+                txid.clone(),
+                &transfer_info_map,
+                &info_contents,
+                TransferStatus::WaitingConfirmations,
+                &HashMap::new(),
+                &[],
+                false,
+            )
+            .await?;
+
         // the artifacts stay until the stock has the fascia, so a failed sync can be retried
         let mut runtime = self.rgb_runtime()?;
         let tx = self._broadcast_psbt(psbt).await?;
-        Self::_consume_broadcast_fascia(&mut runtime, fascia)?;
+        runtime.consume_fascia(fascia, None)?;
         // Drop runtime so Stock returns to RefCell before auto-save
         drop(runtime);
 
@@ -9863,14 +11064,6 @@ impl Wallet {
                 ..Default::default()
             },
         );
-
-        let batch_transfer_idx = self._update_or_save_transfers(
-            txid.clone(),
-            &transfer_info_map,
-            &info_contents,
-            TransferStatus::WaitingConfirmations,
-            &HashMap::new(),
-        )?;
 
         let (asset_id, transfer_info) = transfer_info_map.into_iter().next().unwrap();
         // a test BFA mint has no known circulating supply
@@ -9923,7 +11116,7 @@ impl Wallet {
                 min_confirmations,
             )
             .await;
-        self.commit(cp, res, |_| false).await
+        crate::abort::shield(self.commit(cp, res, |_| false)).await
     }
 
     async fn _burn(
@@ -9939,7 +11132,7 @@ impl Wallet {
         self._check_xprv()?;
         let begin = self
             ._burn_begin(
-                online.clone(),
+                online,
                 asset_id,
                 amount,
                 burn_reason,
@@ -9949,7 +11142,7 @@ impl Wallet {
             )
             .await?;
         let signed_psbt = self.sign_psbt(begin.psbt, None)?;
-        let res = self._burn_end(online, signed_psbt).await?;
+        let res = crate::abort::end(self._burn_end(online, signed_psbt)).await?;
         info!(self.logger, "Burn completed");
         Ok(res)
     }
@@ -10002,7 +11195,7 @@ impl Wallet {
         dry_run: bool,
     ) -> Result<BurnBeginResult, Error> {
         info!(self.logger, "Burning (begin) amount: {}...", amount);
-        self.check_online(online.clone())?;
+        self.check_online(online)?;
 
         let asset = self.database.check_asset_exists(asset_id)?;
         let schema = asset.schema;
@@ -10104,8 +11297,9 @@ impl Wallet {
         min_confirmations: u8,
         dry_run: bool,
     ) -> Result<BeginOperationData, Error> {
+        self.check_online(online)?;
         let (fee_rate_checked, unspents, input_unspents, mut runtime) =
-            self._get_transfer_begin_data(online, fee_rate)?;
+            self._get_transfer_begin_data(fee_rate)?;
 
         let asset_id = asset.id;
         let asset_spend = self._select_rgb_inputs(
@@ -10151,16 +11345,7 @@ impl Wallet {
             .await?;
         drop(runtime);
 
-        if dry_run {
-            // a dry run reserves nothing: the end saves the transfer
-            let txid = Psbt::from_str(&begin_data.psbt)?
-                .unsigned_tx
-                .compute_txid()
-                .to_string();
-            if let Some(artifacts) = self.transfer_artifacts.get_mut(&txid) {
-                artifacts.inputs.clear();
-            }
-        } else {
+        if !dry_run {
             self.update_backup_info(false)?;
         }
 
@@ -10176,9 +11361,10 @@ impl Wallet {
         main_transition: TypeOfTransition,
     ) -> Result<(OperationResult, BTreeMap<String, InfoAssetTransfer>), Error> {
         let psbt = Psbt::from_str(&signed_psbt)?;
-        let txid = psbt.unsigned_tx.compute_txid().to_string();
-
-        let batch_transfer = self._check_end_initiated(&txid)?;
+        let unsigned = psbt.unsigned_tx.compute_txid().to_string();
+        self._check_end_initiated(&unsigned)?;
+        let tx = psbt.clone().extract_tx().map_err(InternalError::from)?;
+        let txid = tx.compute_txid().to_string();
 
         let artifacts = self
             .transfer_artifacts
@@ -10197,7 +11383,7 @@ impl Wallet {
         let mut fascia = fascia_from_bytes(fascia_bytes)?;
 
         // the consignment carries the signed transaction
-        fascia.update_witness_tx(psbt.clone().extract_tx().map_err(InternalError::from)?);
+        fascia.update_witness_tx(tx);
         let mut runtime = self.rgb_runtime()?;
         let mut consignment_bytes = HashMap::new();
         for (asset_id, transfer_info) in &transfer_info_map {
@@ -10220,37 +11406,32 @@ impl Wallet {
             consignment_bytes.insert(asset_id.clone(), bytes);
         }
 
-        let tx = self._broadcast_psbt(psbt).await?;
-        runtime.consume_fascia(fascia, None)?;
-        runtime.upsert_witness(RgbTxid::from_str(&txid).unwrap(), WitnessOrd::Tentative)?;
-        // Drop runtime so Stock returns to RefCell before auto-save
-        drop(runtime);
+        let consignment_hashes: HashMap<String, String> = consignment_bytes
+            .iter()
+            .map(|(asset_id, bytes)| (asset_id.clone(), hex::encode(sha256_digest(bytes))))
+            .collect();
 
-        let batch_transfer_idx = match batch_transfer {
-            Some(batch_transfer) => {
-                let mut updated: DbBatchTransferActMod = batch_transfer.into();
-                updated.status = ActiveValue::Set(TransferStatus::WaitingConfirmations);
-                self.database.update_batch_transfer(&mut updated)?.idx
-            }
-            None => self._save_transfers(
+        // Save before broadcast: the outputs are then the wallet's own.
+        let batch_transfer_idx = self
+            ._update_or_save_transfers(
                 txid.clone(),
                 &transfer_info_map,
-                info_contents.extra_allocations,
-                info_contents.btc_change,
+                &info_contents,
                 TransferStatus::WaitingConfirmations,
-                info_contents.min_confirmations,
-                None,
-                None,
-                None,
-                info_contents.unsigned_psbt,
-                &HashMap::new(),
-            )?,
-        };
+                &consignment_hashes,
+                &[],
+                false,
+            )
+            .await?;
+        let tx = self._broadcast_psbt(psbt).await?;
+        runtime.consume_fascia(fascia, None)?;
+        // Drop runtime so Stock returns to RefCell before auto-save
+        drop(runtime);
         self.transfer_artifacts.insert(
             txid.clone(),
             TransferArtifacts {
                 signed_tx: Some(bdk_wallet::bitcoin::consensus::encode::serialize(&tx)),
-                consignment_bytes,
+                consignment_bytes: consignment_bytes.into(),
                 ..Default::default()
             },
         );
@@ -10295,7 +11476,7 @@ impl Wallet {
                 skip_contract_checks,
             )
             .await;
-        self.commit(cp, res, |_| false).await
+        crate::abort::shield(self.commit(cp, res, |_| false)).await
     }
 
     async fn _link(
@@ -10314,7 +11495,7 @@ impl Wallet {
         self._check_xprv()?;
         let begin = self
             ._link_begin(
-                online.clone(),
+                online,
                 asset_id,
                 linked_to_contract,
                 fee_rate,
@@ -10324,7 +11505,7 @@ impl Wallet {
             )
             .await?;
         let signed_psbt = self.sign_psbt(begin.psbt, None)?;
-        let res = self._link_end(online, signed_psbt).await?;
+        let res = crate::abort::end(self._link_end(online, signed_psbt)).await?;
         info!(self.logger, "Link completed");
         Ok(res)
     }
@@ -10384,7 +11565,7 @@ impl Wallet {
             self.logger,
             "Linking (begin) to contract: {}...", linked_to_contract
         );
-        self.check_online(online.clone())?;
+        self.check_online(online)?;
 
         let asset = self.database.check_asset_exists(asset_id)?;
         let schema = asset.schema;
@@ -10657,10 +11838,10 @@ impl Wallet {
         let (_, transfer) = self.database.get_incoming_transfer(
             &batch_transfer.get_transfers(&db_data.asset_transfers, &db_data.transfers)?,
         )?;
-        Ok(transfer
-            .recipient_id
-            .as_ref()
-            .is_some_and(|r| self.received_mints.contains_key(r)))
+        Ok(transfer.recipient_id.is_some()
+            && self
+                .received_mints
+                .contains_key(&self.get_receive_dir(&transfer)))
     }
 
     /// Begin a BFA mint: spend one mint right to mint `recipient`'s amount, backed by a lock of
@@ -10717,7 +11898,7 @@ impl Wallet {
         sender_transport_endpoint: String,
     ) -> Result<MintBeginResult, Error> {
         info!(self.logger, "Minting (begin) to: {:?}...", recipient);
-        self.check_online(online.clone())?;
+        self.check_online(online)?;
 
         let asset = self.database.check_asset_exists(asset_id.clone())?;
         let schema = asset.schema;
@@ -10728,15 +11909,13 @@ impl Wallet {
             });
         }
         match recipient.assignment {
-            Assignment::Fungible(0) => return Err(Error::InvalidAmountZero),
             Assignment::Fungible(_) => {}
             _ => return Err(Error::InvalidAssignment),
         }
-        TransportEndpoint::new(sender_transport_endpoint.clone())?;
         let operation_sk = crate::encryption::gen_ed25519();
 
         let (fee_rate_checked, unspents, input_unspents, mut runtime) =
-            self._get_transfer_begin_data(online, fee_rate)?;
+            self._get_transfer_begin_data(fee_rate)?;
 
         // refuse to spend the last mint right, so the wallet can still mint
         let mint_rights = input_unspents
@@ -10764,6 +11943,12 @@ impl Wallet {
             Self::max_input_allocations(&TypeOfTransition::Mint),
         )?;
 
+        // a mint recipient always uses a proxy
+        if recipient.transport_endpoints.is_empty() {
+            return Err(Error::InvalidTransportEndpoints {
+                details: s!("no valid transport endpoints"),
+            });
+        }
         let now_ts = now().unix_timestamp();
         let mut witness_recipients: Vec<(ScriptBuf, u64)> = vec![];
         let mut local_recipient = self._parse_recipient(
@@ -10864,15 +12049,12 @@ impl Wallet {
         self.transfer_artifacts
             .get_mut(&txid)
             .expect("prepared above")
-            .consignment_bytes = built;
+            .consignment_bytes = built.into();
         drop(runtime);
 
         let artifacts = &self.transfer_artifacts[&txid];
-        let info_contents = artifacts.batch_info.clone().ok_or(Error::Internal {
-            details: s!("missing batch info in transfer artifacts"),
-        })?;
         let mut asset_infos = artifacts.asset_infos.clone();
-        let consignment = artifacts.consignment_bytes[&asset_id].clone();
+        let consignment = artifacts.consignment_bytes.borrow()[&asset_id].clone();
         let consignment_hash = hex::encode(sha256_digest(&consignment));
         let sender_pubkey_hex = hex::encode(operation_sk.verifying_key().to_bytes());
 
@@ -10888,23 +12070,21 @@ impl Wallet {
                 &asset_id,
                 &operation_sk,
                 &sender_pubkey_hex,
-                &sender_transport_endpoint,
+                Some(&sender_transport_endpoint),
                 &consignment_hash,
                 false,
+                // the TX is not signed yet, so delivery does not let a recipient complete the mint
+                &mut false,
             )
             .await;
         post_result?;
         self.transfer_artifacts
             .get_mut(&txid)
             .expect("artifacts read above")
-            .asset_infos = asset_infos.clone();
-        let batch_transfer_idx = self._update_or_save_transfers(
-            txid,
-            &asset_infos,
-            &info_contents,
-            TransferStatus::Initiated,
-            &HashMap::from([(asset_id, consignment_hash)]),
-        )?;
+            .asset_infos = asset_infos;
+        let batch_transfer_idx = begin_data
+            .batch_transfer_idx
+            .expect("a mint begin saves its transfers");
         self.update_backup_info(false)?;
 
         let opid = mint_opid(&fascia_from_bytes(begin_data.fascia.clone())?, contract_id).ok_or(
@@ -10958,8 +12138,10 @@ impl Wallet {
         self.check_online(online)?;
 
         let psbt = Psbt::from_str(&signed_psbt)?;
-        let txid = psbt.unsigned_tx.compute_txid().to_string();
-        let batch_transfer = self._check_end_initiated(&txid)?;
+        let unsigned = psbt.unsigned_tx.compute_txid().to_string();
+        self._check_end_initiated(&unsigned)?;
+        let tx = psbt.extract_tx().map_err(InternalError::from)?;
+        let txid = tx.compute_txid().to_string();
         let artifacts = self
             .transfer_artifacts
             .get(&txid)
@@ -10967,14 +12149,12 @@ impl Wallet {
         if !artifacts.is_operation(|t| *t == TypeOfTransition::Mint) {
             return Err(Error::WrongOperation { txid });
         }
-        let batch_transfer = batch_transfer.ok_or(Error::UnknownTransfer { txid: txid.clone() })?;
-        let entropy = artifacts
-            .batch_info
-            .as_ref()
-            .ok_or(Error::Internal {
-                details: s!("missing batch info in transfer artifacts"),
-            })?
-            .entropy;
+        let batch_transfer = self._get_outgoing_batch_transfer(&txid)?;
+        let asset_infos = artifacts.asset_infos.clone();
+        let batch_info = artifacts.batch_info.clone().ok_or(Error::Internal {
+            details: s!("missing batch info in transfer artifacts"),
+        })?;
+        let entropy = batch_info.entropy;
         let consignment_bytes = artifacts.consignment_bytes.clone();
         let fascia = artifacts.fascia()?;
         let mint = self._sent_mint(artifacts)?;
@@ -10984,25 +12164,39 @@ impl Wallet {
             .find(|(_, t)| t.main_transition == TypeOfTransition::Mint)
             .map(|(asset_id, _)| asset_id.clone())
             .expect("a mint transfer");
+        let consignment_hash = hex::encode(sha256_digest(&consignment_bytes.borrow()[&asset_id]));
 
         let (evm_client, address) = match self._check_mint_lock(&mint).await {
             Ok(checked) => checked,
             Err(e @ Error::MintLockExpired { .. }) => {
-                self._fail_batch_transfer(&batch_transfer)?;
-                self.update_backup_info(false)?;
+                if let Some(batch_transfer) = &batch_transfer {
+                    self._fail_batch_transfer(batch_transfer)?;
+                    self.update_backup_info(false)?;
+                }
                 return Err(e);
             }
             Err(e) => return Err(e),
         };
+        self._update_bfa_known_circulating_supply(&evm_client, &address, asset_id.clone())
+            .await?;
 
+        // Save before broadcast: the outputs are then the wallet's own.
+        let batch_transfer_idx = self
+            ._update_or_save_transfers(
+                txid.clone(),
+                &asset_infos,
+                &batch_info,
+                TransferStatus::WaitingConfirmations,
+                &HashMap::from([(asset_id, consignment_hash)]),
+                &[],
+                false,
+            )
+            .await?;
         let mut runtime = self.rgb_runtime()?;
-        let tx = self._broadcast_psbt(psbt).await?;
-        Self::_consume_broadcast_fascia(&mut runtime, fascia)?;
+        let tx = self._broadcast_signed_tx(tx).await?;
+        runtime.consume_fascia(fascia, None)?;
         drop(runtime);
 
-        let mut updated: DbBatchTransferActMod = batch_transfer.into();
-        updated.status = ActiveValue::Set(TransferStatus::WaitingConfirmations);
-        let batch_transfer_idx = self.database.update_batch_transfer(&mut updated)?.idx;
         self.transfer_artifacts.insert(
             txid.clone(),
             TransferArtifacts {
@@ -11011,9 +12205,6 @@ impl Wallet {
                 ..Default::default()
             },
         );
-        self._update_bfa_known_circulating_supply(&evm_client, &address, asset_id)
-            .await?;
-
         self.update_backup_info(false)?;
 
         info!(self.logger, "Mint (end) completed");
@@ -11027,7 +12218,7 @@ impl Wallet {
     /// Begin a BFA mint of `amount` on one new UTXO, with one mint right as input, for tests only.
     ///
     /// Return the unsigned PSBT and the mint opid. Complete it with `inflate_end`.
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "wasm32"))]
     pub(crate) async fn test_mint_begin(
         &mut self,
         online: Online,
@@ -11036,8 +12227,9 @@ impl Wallet {
         before_block: u64,
     ) -> Result<(String, OpId), Error> {
         let asset = self.database.check_asset_exists(asset_id.clone())?;
+        self.check_online(online)?;
         let (fee_rate_checked, unspents, input_unspents, mut runtime) =
-            self._get_transfer_begin_data(online, 1)?;
+            self._get_transfer_begin_data(1)?;
         let assignments_needed = AssignmentsCollection {
             mint: 1,
             ..Default::default()
@@ -11124,9 +12316,9 @@ impl Wallet {
         skip_sync: bool,
     ) -> Result<Vec<LocalOutput>, Error> {
         info!(self.logger, "Listing unspents vanilla...");
-        self.check_online(online)?;
 
         if !skip_sync {
+            self.check_online(online)?;
             let cp = self.checkpoint("list_unspents_vanilla");
             let res = self.fast_sync(false).await;
             self.commit(cp, res, |_| false).await?;
@@ -11138,7 +12330,10 @@ impl Wallet {
             let mut filtered = Vec::new();
             for u in all_unspents {
                 let confirmations = self
-                    .indexer()
+                    .online_data
+                    .as_ref()
+                    .ok_or(Error::Offline)?
+                    .indexer
                     .get_tx_confirmations(&u.outpoint.txid.to_string())
                     .await?;
                 if let Some(confs) = confirmations
@@ -11252,10 +12447,7 @@ mod go_online_tests {
     fn go_online_replaces_proxy_auth_keys() {
         let mut wallet = make_test_wallet();
         wallet.online_data = Some(OnlineData::for_test(INDEXER_URL));
-        let online = Online {
-            id: 1,
-            indexer_url: INDEXER_URL.to_string(),
-        };
+        let online = Online { id: 1 };
         let seed1 = "11".repeat(32);
         let seed2 = "22".repeat(32);
 
@@ -11291,6 +12483,33 @@ mod go_online_tests {
         assert!(stored_keys(&wallet).is_empty());
         assert_eq!(stored_grace(&wallet), 0);
         assert_eq!(wallet.vanilla_sync_lookback(), 7);
+    }
+
+    #[test]
+    fn new_indexer_invalidates_old_online() {
+        // both wallets start from the same last ID
+        let (mut a, mut b) = (make_test_wallet(), make_test_wallet());
+        for wallet in [&mut a, &mut b] {
+            wallet.online_data = Some(OnlineData {
+                id: u64::MAX - 1,
+                ..OnlineData::for_test(INDEXER_URL)
+            });
+        }
+        let old = Online { id: u64::MAX - 1 };
+        // the regtest genesis hash, so the network check passes
+        let url = fake_esplora(|_: &str| {
+            (
+                "200 OK",
+                b"0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206".to_vec(),
+            )
+        });
+        let new_a = go_online(&mut a, options(&url, &[])).unwrap();
+        let new_b = go_online(&mut b, options(&url, &[])).unwrap();
+        assert_eq!(a.check_online(old), Err(Error::CannotChangeOnline));
+        assert_eq!(a.check_online(new_b), Err(Error::CannotChangeOnline));
+        assert_eq!(b.check_online(new_a), Err(Error::CannotChangeOnline));
+        assert!(a.check_online(new_a).is_ok());
+        assert_eq!(go_online(&mut a, options(&url, &[])), Ok(new_a));
     }
 
     #[test]
@@ -11339,7 +12558,7 @@ mod go_online_tests {
                 ..Default::default()
             })
             .unwrap();
-        wallet.media.insert(digest, b"media".to_vec());
+        wallet.media.borrow_mut().insert(digest, b"media".to_vec());
         let url = fake_esplora(|path: &str| match path {
             "/blocks" => ("200 OK", REGTEST_GENESIS_INFO.to_vec()),
             p if p.starts_with("/scripthash/") => ("200 OK", b"[]".to_vec()),
@@ -11355,7 +12574,7 @@ mod go_online_tests {
         let res = go_online(&mut wallet, checked.clone());
         assert!(res.is_ok(), "{res:?}");
 
-        wallet.media.clear();
+        wallet.media.get_mut().clear();
         let err = Error::Inconsistency {
             details: s!("DB media do not match with the ones stored in media directory"),
         };
@@ -11466,6 +12685,19 @@ mod go_online_tests {
     fn go_online_rejects_invalid_proxy_auth_keys() {
         let mut wallet = make_test_wallet();
         let seed1 = "11".repeat(32);
+        // go_online checks the EVM chains after the proxy keys and the indexer
+        wallet.wallet_data.supported_schemas = vec![AssetSchema::Nia, AssetSchema::Bfa];
+        let bad_evm = |url: &str, keys: &[(&str, &str)]| OnlineOptions {
+            evm_chains: HashMap::from([(
+                31337,
+                EvmChain {
+                    rpc_url: s!("http://127.0.0.1:9"),
+                    min_mint_lock_blocks: 11,
+                    max_mint_lock_blocks: 10,
+                },
+            )]),
+            ..options(url, keys)
+        };
 
         let res = go_online(
             &mut wallet,
@@ -11478,9 +12710,11 @@ mod go_online_tests {
         );
         assert_eq!(res, Err(Error::UnsupportedTransportType));
         for seed in ["not hex", &seed1[..62], &format!("{seed1}00")] {
-            let res = go_online(&mut wallet, options(INDEXER_URL, &[(PROXY_ENDPOINT, seed)]));
+            let res = go_online(&mut wallet, bad_evm(INDEXER_URL, &[(PROXY_ENDPOINT, seed)]));
             assert!(matches!(res, Err(Error::InvalidProxyAuthKey { .. })));
         }
+        let res = go_online(&mut wallet, bad_evm(INDEXER_URL, &[]));
+        assert!(matches!(res, Err(Error::InvalidIndexer { .. })), "{res:?}");
         assert!(wallet.online_data.is_none());
 
         wallet.online_data = Some(OnlineData::for_test(INDEXER_URL));
@@ -11491,7 +12725,7 @@ mod go_online_tests {
         assert!(res.is_ok());
         let keys = HashMap::from([(PROXY_URL.to_string(), [0x11; 32])]);
         for url in [INDEXER_URL, "http://127.0.0.1:2"] {
-            let res = go_online(&mut wallet, options(url, &[(PROXY_ENDPOINT, "not hex")]));
+            let res = go_online(&mut wallet, bad_evm(url, &[(PROXY_ENDPOINT, "not hex")]));
             assert!(matches!(res, Err(Error::InvalidProxyAuthKey { .. })));
             let online_data = wallet.online_data.as_ref().unwrap();
             assert_eq!(online_data.id, 1);
@@ -11575,9 +12809,10 @@ mod separate_signer_tests {
     }
 
     fn assert_signed(signer: &Wallet, psbt: &Psbt) {
-        let signed = signer.sign_psbt(psbt.to_string(), None).unwrap();
-        let signed = Psbt::from_str(&signed).unwrap();
+        let signed_str = signer.sign_psbt(psbt.to_string(), None).unwrap();
+        let signed = Psbt::from_str(&signed_str).unwrap();
         assert!(signed.inputs[0].final_script_witness.is_some());
+        assert!(signer.finalize_psbt(signed_str, None).is_ok());
     }
 
     #[test]
@@ -11593,9 +12828,53 @@ mod separate_signer_tests {
                 &vec![recipient],
                 1000,
                 FeeRate::from_sat_per_vb(1).unwrap(),
+                None,
             )
             .unwrap();
         assert_signed(&signer, &psbt);
+    }
+
+    // A recipient that pays the change script is not taken for the bitcoin change.
+    #[test]
+    fn change_found_by_position() {
+        let (mut wallet, _, outpoint) = funded_wallet_and_signer();
+        wallet.wallet_data.address_reuse_colored_auto = true;
+        let script = wallet
+            .get_first_address(KeychainKind::External)
+            .unwrap()
+            .script_pubkey();
+        let (psbt, btc_change) = wallet
+            ._prepare_psbt(
+                HashSet::from([outpoint]),
+                &vec![(script.clone(), 1000)],
+                FeeRate::from_sat_per_vb(1).unwrap(),
+                None,
+            )
+            .unwrap();
+        let outputs = &psbt.unsigned_tx.output;
+        assert_eq!(outputs[1].script_pubkey, script);
+        assert_eq!(outputs[2].script_pubkey, script);
+        assert_eq!(btc_change.unwrap().vout, 2);
+    }
+
+    #[test]
+    fn try_prepare_psbt_without_free_utxo_needs_slots() {
+        let (mut wallet, _, outpoint) = funded_wallet_and_signer();
+        let script = wallet
+            ._get_new_address(KeychainKind::External)
+            .unwrap()
+            .script_pubkey();
+        let res = wallet._try_prepare_psbt(
+            &[],
+            &mut HashSet::from([outpoint]),
+            &vec![(script, 200_000)],
+            FeeRate::from_sat_per_vb(1).unwrap(),
+            None,
+        );
+        assert!(
+            matches!(res, Err(Error::InsufficientAllocationSlots)),
+            "{res:?}"
+        );
     }
 
     #[test]
@@ -11618,12 +12897,15 @@ mod separate_signer_tests {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod send_end_tests {
+pub(crate) mod send_end_tests {
     use super::*;
     use crate::no_wallet::recipient_id_from_script_buf;
+    use crate::wallet::offline::export_contract_tests::asset_colorings;
     use crate::wallet::offline::test_wallet::{
-        assert_no_partial_change, make_test_wallet, pending_mint_locks, state,
+        add_fake_txos, assert_no_partial_change, make_test_wallet, pending_mint_locks,
+        sign_own_inputs, sign_tx, state, state_but_bdk,
     };
+    use crate::wallet::rust_only::{AssetColoringInfo, ColoringInfo};
     use strict_encoding::StrictDumb;
 
     const INDEXER_URL: &str = "http://127.0.0.1:1";
@@ -11633,13 +12915,40 @@ mod send_end_tests {
         setup_at(INDEXER_URL)
     }
 
+    #[test]
+    fn broadcast_fee_errors_need_an_http_response() {
+        let http = |m: &str| esplora_client::Error::HttpResponse {
+            status: 400,
+            message: m.into(),
+        };
+        let txid = "11".repeat(32);
+        assert_eq!(
+            broadcast_fee_error(
+                &http("sendrawtransaction RPC error: min relay fee not met"),
+                &txid
+            ),
+            Some(Error::MinFeeNotMet { txid: txid.clone() })
+        );
+        assert_eq!(
+            broadcast_fee_error(
+                &http("Fee exceeds maximum configured by user (maxfeerate)"),
+                &txid
+            ),
+            Some(Error::MaxFeeExceeded { txid: txid.clone() })
+        );
+        assert_eq!(
+            broadcast_fee_error(
+                &esplora_client::Error::InvalidHttpHeaderValue(s!("min relay fee not met")),
+                &txid
+            ),
+            None
+        );
+    }
+
     pub(super) fn setup_at(url: &str) -> (Wallet, Online) {
         let mut wallet = make_test_wallet();
         wallet.online_data = Some(OnlineData::for_test(url));
-        let online = Online {
-            id: 1,
-            indexer_url: url.to_string(),
-        };
+        let online = Online { id: 1 };
         (wallet, online)
     }
 
@@ -11683,7 +12992,61 @@ mod send_end_tests {
         (psbt.to_string(), txid)
     }
 
-    fn seed_batch(
+    // A wallet that holds `amount` of a NIA asset. Return the asset ID and the issuance outpoint.
+    fn issued_wallet(amount: u64) -> (Wallet, String, BdkOutPoint) {
+        let test_wallet = make_test_wallet();
+        let wallet = Wallet::build(test_wallet.get_wallet_data(), test_wallet.get_keys()).unwrap();
+        add_fake_txos(&wallet);
+        let asset_id = wallet
+            .issue_asset_nia(s!("NIA"), s!("Nia"), 0, vec![amount])
+            .unwrap()
+            .asset_id;
+        let idx = wallet.database.iter_colorings().unwrap()[0].txo_idx;
+        let txos = wallet.database.iter_txos().unwrap();
+        let issued = txos.into_iter().find(|t| t.idx == idx).unwrap();
+        (wallet, asset_id, issued.outpoint().into())
+    }
+
+    // A PSBT that spends `inputs` into two P2TR outputs. The OP_RETURN of a coloring goes first.
+    fn coloring_psbt(wallet: &Wallet, inputs: &[BdkOutPoint]) -> Psbt {
+        use bdk_wallet::bitcoin::{Transaction, TxIn, TxOut};
+        let output = TxOut {
+            value: BdkAmount::from_sat(1000),
+            script_pubkey: wallet
+                .bdk_wallet
+                .peek_address(KeychainKind::External, 0)
+                .script_pubkey(),
+        };
+        Psbt::from_unsigned_tx(Transaction {
+            version: bdk_wallet::bitcoin::transaction::Version::TWO,
+            lock_time: bdk_wallet::bitcoin::absolute::LockTime::ZERO,
+            input: inputs
+                .iter()
+                .map(|&previous_output| TxIn {
+                    previous_output,
+                    ..Default::default()
+                })
+                .collect(),
+            output: vec![output.clone(), output],
+        })
+        .unwrap()
+    }
+
+    fn info(asset_id: &str, output_map: HashMap<u32, u64>) -> ColoringInfo {
+        ColoringInfo {
+            asset_info_map: HashMap::from([(
+                ContractId::from_str(asset_id).unwrap(),
+                AssetColoringInfo {
+                    output_map,
+                    static_blinding: None,
+                },
+            )]),
+            static_blinding: None,
+            nonce: None,
+        }
+    }
+
+    pub(crate) fn seed_batch(
         wallet: &Wallet,
         txid: &str,
         status: TransferStatus,
@@ -11706,6 +13069,9 @@ mod send_end_tests {
                 user_driven: ActiveValue::Set(true),
                 batch_transfer_idx: ActiveValue::Set(batch_idx),
                 asset_id: ActiveValue::Set(Some(s!("asset"))),
+                transition_type: ActiveValue::Set(
+                    (!incoming).then_some(TypeOfTransition::Transfer),
+                ),
                 ..Default::default()
             })
             .unwrap();
@@ -11719,6 +13085,62 @@ mod send_end_tests {
             })
             .unwrap();
         batch_idx
+    }
+
+    #[test]
+    fn tx_inputs_spent_elsewhere_without_a_txid() {
+        let (wallet, _) = setup();
+        let batch = DbBatchTransfer {
+            idx: 1,
+            txid: None,
+            status: TransferStatus::WaitingCounterparty,
+            created_at: 0,
+            updated_at: 0,
+            expiration: None,
+            min_confirmations: 1,
+            operation_secret_key: None,
+            broadcast_deadline: None,
+            retention_deadline: None,
+            unsigned_psbt: None,
+        };
+        assert_eq!(wallet.tx_inputs_spent_elsewhere(&batch), Ok(false));
+    }
+
+    // A pending send that spends the given assignments.
+    pub(crate) fn pending_send_on(w: &Wallet, inputs: &[(i32, Assignment)]) -> i32 {
+        let batch = seed_batch(w, "p", TransferStatus::WaitingCounterparty, false, None);
+        let asset_transfer_idx = batch_transfer_row(w, batch).asset_transfer_idx;
+        for (txo_idx, assignment) in inputs {
+            w.database
+                .set_coloring(DbColoringActMod {
+                    txo_idx: ActiveValue::Set(*txo_idx),
+                    asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
+                    r#type: ActiveValue::Set(ColoringType::Input),
+                    assignment: ActiveValue::Set(assignment.clone()),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        batch
+    }
+
+    // The send is in the chain and its inputs are spent.
+    pub(crate) fn confirm(w: &Wallet, batch: i32, txos: &[i32]) {
+        let mut bt = DbBatchTransferActMod {
+            idx: ActiveValue::Set(batch),
+            status: ActiveValue::Set(TransferStatus::WaitingConfirmations),
+            ..Default::default()
+        };
+        w.database.update_batch_transfer(&mut bt).unwrap();
+        for txo in txos {
+            w.database
+                .update_txo(DbTxoActMod {
+                    idx: ActiveValue::Set(*txo),
+                    spent: ActiveValue::Set(true),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
     }
 
     // An outgoing batch of one proxy recipient (`recipient_pubkey()`), registered on the sender
@@ -11791,6 +13213,7 @@ mod send_end_tests {
             donation: false,
             min_confirmations: 1,
             expiration_timestamp: None,
+            created_at: 0,
             entropy: 0,
             operation_secret_key: Some(OPERATION_SEED.to_vec()),
             sender_transport_endpoint: None,
@@ -11840,6 +13263,38 @@ mod send_end_tests {
             .create()
     }
 
+    const FEE_CAP: &[u8] = b"Fee exceeds maximum configured by user (maxfeerate)";
+
+    // an esplora that refuses every broadcast for its fee and knows no TX
+    fn fee_refusing_esplora() -> String {
+        let route = esplora_route(None);
+        fake_esplora(move |p| {
+            if p.ends_with("/tx") {
+                ("400 Bad Request", FEE_CAP.to_vec())
+            } else {
+                route(p)
+            }
+        })
+    }
+
+    // a TX that a sender with OPERATION_SEED releases to RECIPIENT_SEED: (signed_tx,
+    // signed_tx_hash, sender_pk)
+    fn released_tx() -> (String, String, String) {
+        let tx_bytes = raw_tx(&dummy_psbt().0);
+        let hash = hex::encode(sha256_digest(&tx_bytes));
+        let (k, h) =
+            Wallet::shared_key_and_hash(&OPERATION_SEED, &hex::encode(recipient_pubkey()), &hash)
+                .unwrap();
+        let b64 = general_purpose::STANDARD.encode(encrypt_blob(&tx_bytes, &k, &h).unwrap());
+        (b64, hash, sender_pk())
+    }
+
+    // the ack.post fields that release `released_tx()`
+    fn released_fields() -> String {
+        let (tx, hash, pk) = released_tx();
+        format!(r#","signed_tx":"{tx}","signed_tx_hash":"{hash}","sender_pk":"{pk}""#)
+    }
+
     fn recipient(id: &str, used: bool, usable: bool) -> LocalRecipient {
         LocalRecipient {
             recipient_id: id.to_string(),
@@ -11873,7 +13328,7 @@ mod send_end_tests {
             },
             recipients,
             asset_spend: AssetSpend {
-                txo_map: HashMap::new(),
+                input_outpoints: vec![],
                 assignments_collected: AssignmentsCollection::default(),
                 input_btc_amt: 0,
             },
@@ -11897,6 +13352,7 @@ mod send_end_tests {
             donation: false,
             min_confirmations: 1,
             expiration_timestamp: Some(i64::MAX),
+            created_at: 0,
             entropy: 0,
             operation_secret_key: Some(OPERATION_SEED.to_vec()),
             sender_transport_endpoint: Some(s!("rpc://127.0.0.1:1")),
@@ -11915,7 +13371,11 @@ mod send_end_tests {
         TransferArtifacts {
             batch_info: Some(batch_info(HashMap::new())),
             fascia: Some(dumb_fascia()),
-            consignment_bytes: asset_infos.keys().map(|k| (k.clone(), vec![1])).collect(),
+            consignment_bytes: asset_infos
+                .keys()
+                .map(|k| (k.clone(), vec![1]))
+                .collect::<HashMap<_, _>>()
+                .into(),
             asset_infos,
             signed_tx: None,
             ..Default::default()
@@ -11930,7 +13390,10 @@ mod send_end_tests {
     fn seed_asset(wallet: &mut Wallet, media: Option<&[u8]>) {
         let media_idx = media.map(|bytes| {
             let digest = hex::encode(sha256_digest(bytes));
-            wallet.media.insert(digest.clone(), bytes.to_vec());
+            wallet
+                .media
+                .borrow_mut()
+                .insert(digest.clone(), bytes.to_vec());
             wallet
                 .database
                 .set_media(DbMediaActMod {
@@ -11972,13 +13435,10 @@ mod send_end_tests {
 
     fn inflate_artifacts() -> TransferArtifacts {
         let inflate = info_asset(TypeOfTransition::Inflate, vec![], HashMap::new());
-        TransferArtifacts {
-            expiration: i64::MAX,
-            ..artifacts(BTreeMap::from([(s!("asset"), inflate)]))
-        }
+        artifacts(BTreeMap::from([(s!("asset"), inflate)]))
     }
 
-    fn seed_txo(wallet: &Wallet, txid: &str, vout: u32) -> i32 {
+    pub(crate) fn seed_txo(wallet: &Wallet, txid: &str, vout: u32) -> i32 {
         wallet
             .database
             .set_txo(DbTxoActMod {
@@ -11991,6 +13451,13 @@ mod send_end_tests {
                 ..Default::default()
             })
             .unwrap()
+    }
+
+    // A TXO to spend. Return its index and its outpoint.
+    fn seed_input(wallet: &Wallet) -> (i32, BdkOutPoint) {
+        let txid = Txid::from_byte_array([3; 32]);
+        let idx = seed_txo(wallet, &txid.to_string(), 0);
+        (idx, BdkOutPoint::new(txid, 0))
     }
 
     // A flagged TXO, as a sync or an accepted consignment leaves it.
@@ -12026,24 +13493,71 @@ mod send_end_tests {
 
     // Make the wallet know a TX that pays each of `scripts`, in order, and return its TXID.
     fn apply_tx_paying(wallet: &mut Wallet, scripts: &[ScriptBuf]) -> String {
-        let tx = BdkTransaction {
+        let prev = OutPoint::new(Txid::from_byte_array([2; 32]), 0);
+        pay_from(wallet, prev, scripts, 0).to_string()
+    }
+
+    // rgb-lib skips only the inputs of a waiting send and checks every existing unspent DB TXO
+    #[test]
+    fn go_online_skips_only_inputs_of_waiting_sends() {
+        let url = fake_esplora(|path: &str| match path {
+            "/blocks" => ("200 OK", REGTEST_GENESIS_INFO.to_vec()),
+            p if p.starts_with("/scripthash/") => ("200 OK", b"[]".to_vec()),
+            _ => ("200 OK", GENESIS_HASH.to_vec()),
+        });
+        let checked = OnlineOptions {
+            skip_consistency_check: false,
+            ..super::go_online_tests::options(&url, &[])
+        };
+        let mut wallet = make_test_wallet();
+        let input = OutPoint::new(Txid::from_byte_array([2; 32]), 0);
+        seed_txo(&wallet, &input.txid.to_string(), input.vout);
+        // the TX spends `input` and another TX spends its output
+        let script = new_script(&mut wallet);
+        let txid = apply_tx_paying(&mut wallet, &[script]);
+        let spend = BdkTransaction {
             version: bdk_wallet::bitcoin::transaction::Version::TWO,
             lock_time: bdk_wallet::bitcoin::absolute::LockTime::ZERO,
             input: vec![bdk_wallet::bitcoin::TxIn {
-                previous_output: OutPoint::new(Txid::from_byte_array([2; 32]), 0),
+                previous_output: OutPoint::new(Txid::from_str(&txid).unwrap(), 0),
                 ..Default::default()
             }],
-            output: scripts
-                .iter()
-                .map(|script| bdk_wallet::bitcoin::TxOut {
-                    value: BdkAmount::from_sat(1000),
-                    script_pubkey: script.clone(),
-                })
-                .collect(),
+            output: vec![TxOut {
+                value: BdkAmount::from_sat(500),
+                script_pubkey: wallet
+                    .bdk_wallet
+                    .reveal_next_address(KeychainKind::Internal)
+                    .script_pubkey(),
+            }],
         };
-        let txid = tx.compute_txid().to_string();
-        wallet.bdk_wallet.apply_unconfirmed_txs([(tx, 0)]);
-        txid
+        let spend = sign_tx(&wallet, spend);
+        wallet
+            .bdk_wallet
+            .apply_unconfirmed_txs([(spend.clone(), 1)]);
+        assert!(wallet.bdk_wallet.get_tx(spend.compute_txid()).is_some());
+        let idx = seed_batch(
+            &wallet,
+            &txid,
+            TransferStatus::WaitingConfirmations,
+            false,
+            None,
+        );
+
+        assert_eq!(
+            block_on(wallet.go_online(checked.clone())),
+            Err(Error::Inconsistency {
+                details: format!("spent bitcoins with another wallet: [\"{input}\"]"),
+            })
+        );
+
+        let mut batch = DbBatchTransferActMod {
+            idx: ActiveValue::Set(idx),
+            status: ActiveValue::Set(TransferStatus::WaitingCounterparty),
+            ..Default::default()
+        };
+        wallet.database.update_batch_transfer(&mut batch).unwrap();
+        let res = block_on(wallet.go_online(checked));
+        assert!(res.is_ok(), "{res:?}");
     }
 
     fn seed_witness_receive(
@@ -12103,7 +13617,6 @@ mod send_end_tests {
                 ),
                 consignment_hash: "00".repeat(32),
                 batch: false,
-                unsafe_txids: BTreeSet::new(),
             },
         );
         batch_idx
@@ -12137,6 +13650,12 @@ mod send_end_tests {
         wallet.database.update_batch_transfer(&mut batch).unwrap();
     }
 
+    fn set_invoice_expiration(wallet: &Wallet, batch_idx: i32, expiration: i64) {
+        let mut transfer: DbTransferActMod = batch_transfer_row(wallet, batch_idx).into();
+        transfer.invoice_expiration = ActiveValue::Set(Some(expiration));
+        wallet.database.update_transfer(&mut transfer).unwrap();
+    }
+
     fn batch_transfer_row(wallet: &Wallet, batch_idx: i32) -> DbTransfer {
         let db_data = wallet.database.get_db_data(false).unwrap();
         db_data
@@ -12152,6 +13671,54 @@ mod send_end_tests {
             .transfers
             .pop()
             .unwrap()
+    }
+
+    #[test]
+    fn out_of_band_ack_skips_a_proxy_send() {
+        let (mut wallet, _) = setup();
+        seed_batch(&wallet, "failed", TransferStatus::Failed, false, None);
+        let proxy = seed_batch(
+            &wallet,
+            "proxy",
+            TransferStatus::WaitingCounterparty,
+            false,
+            None,
+        );
+        let endpoint = LocalTransportEndpoint {
+            transport_type: TransportType::JsonRpc,
+            endpoint: ENDPOINT.to_string(),
+            used: false,
+            usable: true,
+        };
+        let idx = batch_transfer_row(&wallet, proxy).idx;
+        wallet
+            .save_transfer_transport_endpoint(idx, &endpoint)
+            .unwrap();
+        // A failed send does not hide the pending proxy send.
+        assert_eq!(
+            block_on(wallet._provide_out_of_band_ack(s!("recipient"))).map(|_| ()),
+            Err(Error::CannotProvideOutOfBandAck {
+                details: s!(
+                    "recipient uses an automated transport; use refresh() to complete it instead"
+                )
+            })
+        );
+        let oob = seed_batch(
+            &wallet,
+            "oob",
+            TransferStatus::WaitingCounterparty,
+            false,
+            None,
+        );
+        // A sender proxy row alone keeps the send eligible.
+        let oob_idx = batch_transfer_row(&wallet, oob).idx;
+        wallet
+            .save_sender_transport_endpoint(oob_idx, ENDPOINT)
+            .unwrap();
+        assert_eq!(
+            block_on(wallet._provide_out_of_band_ack(s!("recipient"))).map(|_| ()),
+            Err(Error::MissingTransferArtifacts { txid: s!("oob") })
+        );
     }
 
     fn ttes_used(wallet: &Wallet, batch_idx: i32) -> Vec<bool> {
@@ -12195,6 +13762,19 @@ mod send_end_tests {
     fn fail_transfers_fails_initiated_send() {
         let (mut wallet, online) = setup();
         let idx = seed_batch(&wallet, "t", TransferStatus::Initiated, false, None);
+        let input = Outpoint {
+            txid: "11".repeat(32),
+            vout: 0,
+        };
+        reserve_colored(&wallet, &input, idx);
+        let vanilla_input = OutPoint::new(Txid::from_byte_array([2; 32]), 0);
+        let wt_idx = seed_vanilla(
+            &wallet,
+            &"aa".repeat(32),
+            WalletTransactionType::SendBtc,
+            vec![vanilla_input.into()],
+        );
+        assert_eq!(wt_idx, idx);
         block_on(assert_no_partial_change(
             &mut wallet,
             "fail_transfers",
@@ -12207,6 +13787,52 @@ mod send_end_tests {
         let res = block_on(wallet.fail_transfers(online, Some(idx), false, true));
         assert_eq!(res, Ok(true));
         assert_eq!(status(&wallet, idx), TransferStatus::Failed);
+        assert!(wallet.get_reserved_outpoints().unwrap().is_empty());
+        assert_eq!(
+            wallet.get_reserved_vanilla_outpoints().unwrap(),
+            vec![vanilla_input]
+        );
+    }
+
+    fn reserve_colored(wallet: &Wallet, outpoint: &Outpoint, batch_transfer_idx: i32) {
+        wallet
+            .database
+            .set_reserved_txos(vec![outpoint.clone()], None, Some(batch_transfer_idx))
+            .unwrap();
+    }
+
+    #[test]
+    fn broadcast_releases_only_colored_reservations() {
+        let (psbt, _) = dummy_psbt();
+        let mut tx = Psbt::from_str(&psbt).unwrap().unsigned_tx;
+        let vanilla_input = OutPoint::new(Txid::from_byte_array([2; 32]), 0);
+        tx.input.push(bdk_wallet::bitcoin::TxIn {
+            previous_output: vanilla_input,
+            ..Default::default()
+        });
+        let txid = tx.compute_txid().to_string();
+        let (mut wallet, _) = setup_at(&fake_esplora(move |path| match path {
+            "/tx" => ("200 OK", txid.clone().into_bytes()),
+            _ => ("404 Not Found", vec![]),
+        }));
+        let batch = seed_batch(&wallet, "a", TransferStatus::Initiated, false, None);
+        let spent = tx.input[0].previous_output;
+        let kept = Outpoint::from(OutPoint::new(spent.txid, spent.vout + 1));
+        reserve_colored(&wallet, &spent.into(), batch);
+        reserve_colored(&wallet, &kept, batch);
+        seed_vanilla(
+            &wallet,
+            &"aa".repeat(32),
+            WalletTransactionType::SendBtc,
+            vec![vanilla_input.into()],
+        );
+
+        block_on(wallet._broadcast_signed_tx(tx)).unwrap();
+        assert_eq!(wallet.get_reserved_outpoints().unwrap(), vec![kept]);
+        assert_eq!(
+            wallet.get_reserved_vanilla_outpoints().unwrap(),
+            vec![vanilla_input]
+        );
     }
 
     #[test]
@@ -12236,7 +13862,7 @@ mod send_end_tests {
 
     #[test]
     fn send_end_after_fail_or_end() {
-        let (psbt, txid) = dummy_psbt();
+        let (psbt, txid, _) = two_txid_psbt();
         for st in [
             TransferStatus::Failed,
             TransferStatus::WaitingConfirmations,
@@ -12284,18 +13910,51 @@ mod send_end_tests {
     fn send_end_refuses_other_operation() {
         let (psbt, txid) = dummy_psbt();
         let (mut wallet, online) = setup();
+        let db_update_only_err = |wallet: &mut Wallet| {
+            block_on(wallet.send_end_db_update_only(online.clone(), psbt.clone())).unwrap_err()
+        };
         let inflate = info_asset(TypeOfTransition::Inflate, vec![], HashMap::new());
         wallet.transfer_artifacts.insert(
             txid.clone(),
-            artifacts(BTreeMap::from([(s!("asset"), inflate)])),
+            artifacts(BTreeMap::from([(s!("asset"), inflate.clone())])),
         );
         let res = send_end_err(&mut wallet, &online, &psbt);
         assert_eq!(res, Error::WrongOperation { txid: txid.clone() });
+        let res = db_update_only_err(&mut wallet);
+        assert_eq!(res, Error::WrongOperation { txid: txid.clone() });
+        let mut empty = artifacts(BTreeMap::new());
+        empty.batch_info.as_mut().unwrap().donation = true;
+        wallet.transfer_artifacts.insert(txid.clone(), empty);
+        let res = send_end_err(&mut wallet, &online, &psbt);
+        assert_eq!(res, Error::WrongOperation { txid: txid.clone() });
+        let res = db_update_only_err(&mut wallet);
+        assert_eq!(res, Error::WrongOperation { txid: txid.clone() });
+
+        // the DB-only end takes only a donation transfer
+        let transfer = info_asset(TypeOfTransition::Transfer, vec![], HashMap::new());
+        wallet.transfer_artifacts.insert(
+            txid.clone(),
+            artifacts(BTreeMap::from([(s!("asset"), transfer)])),
+        );
+        let res = db_update_only_err(&mut wallet);
+        assert_eq!(res, Error::WrongOperation { txid: txid.clone() });
+        let mut donation_inflate = artifacts(BTreeMap::from([(s!("asset"), inflate)]));
+        donation_inflate.batch_info.as_mut().unwrap().donation = true;
         wallet
             .transfer_artifacts
-            .insert(txid.clone(), artifacts(BTreeMap::new()));
-        let res = send_end_err(&mut wallet, &online, &psbt);
+            .insert(txid.clone(), donation_inflate);
+        let res = db_update_only_err(&mut wallet);
         assert_eq!(res, Error::WrongOperation { txid });
+
+        // the error carries the signed TXID
+        let (psbt, _, signed) = two_txid_psbt();
+        let transfer = info_asset(TypeOfTransition::Transfer, vec![], HashMap::new());
+        wallet.transfer_artifacts.insert(
+            signed.clone(),
+            artifacts(BTreeMap::from([(s!("asset"), transfer)])),
+        );
+        let res = block_on(wallet.send_end_db_update_only(online.clone(), psbt)).unwrap_err();
+        assert_eq!(res, Error::WrongOperation { txid: signed });
     }
 
     #[test]
@@ -12323,7 +13982,7 @@ mod send_end_tests {
         let parsed = Psbt::from_str(&psbt).unwrap();
         for recorded in VANILLA_TYPES {
             let (mut wallet, online) = setup();
-            seed_vanilla(&wallet, &txid, recorded, TransferStatus::Initiated, vec![]);
+            seed_vanilla(&wallet, &txid, recorded, vec![]);
             let errs = vanilla_end_errs(&mut wallet, &online, &psbt);
             for (err, r#type) in errs.into_iter().zip(VANILLA_TYPES) {
                 if r#type != recorded {
@@ -12342,19 +14001,21 @@ mod send_end_tests {
         wallet: &Wallet,
         txid: &str,
         r#type: WalletTransactionType,
-        status: TransferStatus,
         inputs: Vec<Outpoint>,
     ) -> i32 {
-        wallet
+        let idx = wallet
             .database
             .set_wallet_transaction(DbWalletTransactionActMod {
                 txid: ActiveValue::Set(txid.to_string()),
                 r#type: ActiveValue::Set(r#type),
-                status: ActiveValue::Set(status),
-                inputs: ActiveValue::Set(inputs),
                 ..Default::default()
             })
-            .unwrap()
+            .unwrap();
+        wallet
+            .database
+            .set_reserved_txos(inputs, Some(idx), None)
+            .unwrap();
+        idx
     }
 
     #[test]
@@ -12374,13 +14035,10 @@ mod send_end_tests {
         let res = block_on(wallet.fail_transfers(online.clone(), None, false, true));
         assert_eq!(res, Ok(false));
         block_on(wallet.refresh(online.clone(), None, vec![], true)).unwrap();
-        assert_eq!(
-            wallet.list_pending_vanilla_txs().unwrap(),
-            vec![PendingVanillaTx {
-                txid: txid.clone(),
-                r#type: WalletTransactionType::SendBtc
-            }]
-        );
+        let pending = wallet.list_pending_vanilla_txs().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].txid, txid);
+        assert_eq!(pending[0].r#type, WalletTransactionType::SendBtc);
         assert_eq!(
             wallet.get_reserved_vanilla_outpoints().unwrap(),
             vec![input]
@@ -12388,9 +14046,11 @@ mod send_end_tests {
 
         let res = block_on(wallet.send_btc_end(online, psbt));
         assert_eq!(res, Ok(txid.clone()));
-        let row = wallet.database.get_wallet_transaction_by_txid(&txid);
-        let status = row.unwrap().unwrap().status;
-        assert_eq!(status, TransferStatus::WaitingConfirmations);
+        let row = wallet
+            .database
+            .get_wallet_transaction_with_reserved_txos_by_txid(&txid);
+        assert!(row.unwrap().unwrap().1.is_empty());
+        assert!(wallet.get_reserved_vanilla_outpoints().unwrap().is_empty());
     }
 
     #[test]
@@ -12407,20 +14067,19 @@ mod send_end_tests {
 
     #[test]
     fn abort_pending_vanilla_tx_is_atomic() {
-        let (_, txid) = dummy_psbt();
+        let (psbt, txid) = dummy_psbt();
         let (mut wallet, _) = setup();
         seed_vanilla(
             &wallet,
             &txid,
             WalletTransactionType::SendBtc,
-            TransferStatus::Initiated,
-            vec![],
+            tx_inputs(&Psbt::from_str(&psbt).unwrap().unsigned_tx),
         );
         block_on(assert_no_partial_change(
             &mut wallet,
             "abort_pending_vanilla_tx",
             0,
-            async |w| w.abort_pending_vanilla_tx(txid.clone()),
+            async |w| w.abort_pending_vanilla_tx(txid.clone()).await,
         ));
     }
 
@@ -12462,18 +14121,274 @@ mod send_end_tests {
                     script_pubkey,
                 };
                 wallet.bdk_wallet.insert_txout(input, txout);
+                let mut signed = parsed.clone();
+                sign_own_inputs(&wallet, &mut signed);
+                let psbt = signed.to_string();
                 seed_txo(&wallet, &input.txid.to_string(), input.vout);
                 wallet._record_vanilla_begin(&parsed, r#type).unwrap();
                 let res = block_on(assert_no_partial_change(&mut wallet, fault, 1, async |w| {
                     end(w, &online, &psbt, r#type).await
                 }));
                 assert_eq!(res, vec![txid.clone()]);
-                assert_eq!(block_on(end(&mut wallet, &online, &psbt, r#type)), Ok(()));
-                let row = wallet.database.get_wallet_transaction_by_txid(&txid);
-                let status = row.unwrap().unwrap().status;
-                assert_eq!(status, TransferStatus::WaitingConfirmations);
+                // a repeated end broadcasts again
+                for _ in 0..2 {
+                    assert_eq!(block_on(end(&mut wallet, &online, &psbt, r#type)), Ok(()));
+                    assert_eq!(wallet.broadcast_txs.len(), 1);
+                    assert_eq!(wallet.broadcast_txs[0].compute_txid().to_string(), txid);
+                }
+                assert!(wallet.get_reserved_vanilla_outpoints().unwrap().is_empty());
+                assert!(
+                    wallet
+                        .database
+                        .get_wallet_transaction_by_txid(&txid)
+                        .unwrap()
+                        .is_some()
+                );
             }
         }
+    }
+
+    // A wallet reusing its first colored address, with a pending witness receive on it.
+    fn reusing_wallet_with_receive(receive_dir: bool) -> (Wallet, ScriptBuf) {
+        let (mut wallet, _) = setup();
+        wallet.wallet_data.address_reuse_colored_auto = true;
+        let first = wallet.get_first_address(KeychainKind::External).unwrap();
+        let spk = first.script_pubkey();
+        let status = TransferStatus::WaitingCounterparty;
+        let idx = seed_witness_receive(&wallet, &"44".repeat(32), status, None, &spk);
+        if receive_dir {
+            let rid = recipient_id_from_script_buf(spk.clone(), BitcoinNetwork::Regtest);
+            set_receive_dir(&wallet, idx, &rid);
+        }
+        set_pending_witness_scripts(&wallet, &[&spk]);
+        (wallet, spk)
+    }
+
+    fn use_esplora(wallet: &mut Wallet, url: String) -> Online {
+        wallet.online_data = Some(OnlineData::for_test(&url));
+        Online { id: 1 }
+    }
+
+    fn txo_at(wallet: &Wallet, txid: &str, vout: u32) -> DbTxo {
+        let txos = wallet.database.iter_txos().unwrap();
+        txos.into_iter()
+            .find(|t| t.txid == txid && t.vout == vout)
+            .unwrap()
+    }
+
+    #[test]
+    fn create_utxos_outputs_never_pay_a_receive() {
+        let (mut wallet, spk) = reusing_wallet_with_receive(false);
+        let url = fake_esplora(|path| match path {
+            "/tx" => ("200 OK", vec![]),
+            _ => ("404 Not Found", vec![]),
+        });
+        let online = use_esplora(&mut wallet, url);
+        let (psbt, txid) = dummy_psbt_to(spk.clone());
+        seed_txo(&wallet, &Txid::from_byte_array([1; 32]).to_string(), 0);
+        expect_registered_at_broadcast(&wallet, &txid, 0);
+        assert_eq!(block_on(wallet.create_utxos_end(online, psbt)), Ok(1));
+        assert_checked_at_broadcast();
+        let txo = txo_at(&wallet, &txid, 0);
+        assert!(txo.exists && !txo.pending_witness);
+        assert!(db_pending_witness_scripts(&wallet).contains(&spk.to_hex_string()));
+    }
+
+    // A sync between a failed end and its retry can flag an own output. The retry clears it.
+    #[test]
+    fn create_utxos_end_retry_keeps_outputs_own() {
+        let (mut wallet, spk) = reusing_wallet_with_receive(true);
+        let (psbt, txid) = dummy_psbt_to(spk.clone());
+        let online = use_esplora(
+            &mut wallet,
+            fake_esplora(esplora_route(Some(raw_tx(&psbt)))),
+        );
+        let parsed = Psbt::from_str(&psbt).unwrap();
+        let input = parsed.unsigned_tx.input[0].previous_output;
+        let input_spk = wallet
+            .bdk_wallet
+            .reveal_next_address(KeychainKind::External)
+            .script_pubkey();
+        let txout = TxOut {
+            value: BdkAmount::from_sat(2000),
+            script_pubkey: input_spk,
+        };
+        wallet.bdk_wallet.insert_txout(input, txout);
+        let mut signed = parsed.clone();
+        sign_own_inputs(&wallet, &mut signed);
+        let psbt = signed.to_string();
+        seed_txo(&wallet, &input.txid.to_string(), input.vout);
+        let create_utxos = WalletTransactionType::CreateUtxos;
+        wallet._record_vanilla_begin(&parsed, create_utxos).unwrap();
+        let fault = "after_broadcast";
+        let res = block_on(assert_no_partial_change(&mut wallet, fault, 1, async |w| {
+            w.create_utxos_end(online.clone(), psbt.clone()).await
+        }));
+        assert_eq!(res, vec![txid.clone()]);
+
+        let scripts = wallet._reconcile_pending_witness().unwrap();
+        wallet
+            .update_db_colored_txos_from_bdk(false, &scripts)
+            .unwrap();
+        let txo = txo_at(&wallet, &txid, 0);
+        assert!(txo.exists && txo.pending_witness);
+
+        assert_eq!(block_on(wallet.create_utxos_end(online, psbt)), Ok(1));
+        let txo = txo_at(&wallet, &txid, 0);
+        assert!(txo.exists && !txo.pending_witness);
+        assert!(db_pending_witness_scripts(&wallet).contains(&spk.to_hex_string()));
+    }
+
+    // A send to oneself on the first colored address, with an earlier receive pending there and a
+    // later one settled. The payment waits for a receive and the change is available.
+    #[test]
+    fn own_change_beside_a_payment_to_a_reused_address() {
+        let (mut wallet, spk) = reusing_wallet_with_receive(true);
+        let earlier = wallet.database.iter_batch_transfers().unwrap()[0].idx;
+        let status = TransferStatus::Settled;
+        let later = seed_witness_receive(&wallet, &"55".repeat(32), status, None, &spk);
+        set_receive_dir(&wallet, later, "later");
+        let txid = apply_tx_paying(&mut wallet, &[spk.clone(), spk.clone()]);
+        let sync = |wallet: &Wallet| {
+            let scripts = wallet._reconcile_pending_witness().unwrap();
+            wallet
+                .update_db_colored_txos_from_bdk(false, &scripts)
+                .unwrap();
+        };
+        // A sync between a failed end and its retry flags the change. The retry clears it.
+        sync(&wallet);
+        assert!(txo_at(&wallet, &txid, 1).pending_witness);
+        let change = BtcChange {
+            vout: 1,
+            amount: 1000,
+        };
+        block_on(wallet._save_transfers(
+            txid.clone(),
+            &BTreeMap::new(),
+            HashMap::new(),
+            Some(change),
+            TransferStatus::WaitingConfirmations,
+            1,
+            None,
+            now().unix_timestamp(),
+            None,
+            None,
+            None,
+            &HashMap::new(),
+            &[],
+        ))
+        .unwrap();
+        sync(&wallet);
+        assert!(txo_at(&wallet, &txid, 0).pending_witness);
+        assert!(!txo_at(&wallet, &txid, 1).pending_witness);
+        let txos = wallet.database.get_unspent_txos(vec![]).unwrap();
+        let unspents = wallet
+            .database
+            .get_rgb_allocations(txos, None, None, None, None);
+        let available = wallet.get_available_allocations(unspents.unwrap(), &[], None);
+        let vouts: Vec<u32> = available
+            .unwrap()
+            .iter()
+            .filter(|u| u.utxo.txid == txid)
+            .map(|u| u.utxo.vout)
+            .collect();
+        assert_eq!(vouts, vec![1]);
+        assert!(db_pending_witness_scripts(&wallet).contains(&spk.to_hex_string()));
+
+        // The payment is released when no receive on the address is pending.
+        fail_receive(&mut wallet, earlier);
+        sync(&wallet);
+        assert!(!txo_at(&wallet, &txid, 0).pending_witness);
+    }
+
+    #[test]
+    fn create_utxos_end_rolls_back_on_failed_broadcast() {
+        let (mut wallet, spk) = reusing_wallet_with_receive(false);
+        let url = fake_esplora(|path| match path {
+            "/tx" => ("500 Internal Server Error", vec![]),
+            p if p.ends_with("/status") => ("200 OK", b"{\"confirmed\":false}".to_vec()),
+            _ => ("404 Not Found", vec![]),
+        });
+        let online = use_esplora(&mut wallet, url);
+        let (psbt, _) = dummy_psbt_to(spk);
+        seed_txo(&wallet, &Txid::from_byte_array([1; 32]).to_string(), 0);
+        let before = wallet.database.iter_txos().unwrap();
+        let res = block_on(wallet.create_utxos_end(online, psbt));
+        assert!(matches!(res, Err(Error::FailedBroadcast { .. })));
+        assert_eq!(wallet.database.iter_txos().unwrap(), before);
+    }
+
+    // A failed batch takes the outputs it registered and that never came to exist.
+    #[test]
+    fn delete_transfers_drops_unbroadcast_outputs() {
+        let (wallet, _) = setup();
+        let txid = "55".repeat(32);
+        seed_batch(&wallet, &txid, TransferStatus::Failed, false, None);
+        let other = seed_batch(
+            &wallet,
+            "66",
+            TransferStatus::WaitingCounterparty,
+            true,
+            None,
+        );
+        let own = wallet.register_own_txo(&txid, 0, 1000).unwrap();
+        let received = wallet.register_own_txo(&txid, 1, 1000).unwrap();
+        let asset_transfer_idx = batch_transfer_row(&wallet, other).asset_transfer_idx;
+        wallet
+            .database
+            .set_coloring(DbColoringActMod {
+                txo_idx: ActiveValue::Set(received),
+                asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
+                r#type: ActiveValue::Set(ColoringType::Receive),
+                assignment: ActiveValue::Set(Assignment::Fungible(1)),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(wallet.delete_transfers(None, false), Ok(true));
+        let left: Vec<i32> = wallet
+            .database
+            .iter_txos()
+            .unwrap()
+            .iter()
+            .map(|t| t.idx)
+            .collect();
+        assert!(!left.contains(&own) && left.contains(&received));
+    }
+
+    // A 1.0.0-beta.6 wallet with `reuse_addresses` gave each witness receive a dir.
+    #[test]
+    fn beta6_reused_address_receives_stay_shared() {
+        let (mut wallet, _) = setup();
+        let spk = wallet
+            .bdk_wallet
+            .reveal_next_address(KeychainKind::External)
+            .script_pubkey();
+        let status = TransferStatus::WaitingCounterparty;
+        let idx = seed_witness_receive(&wallet, &"44".repeat(32), status, None, &spk);
+        let rid = recipient_id_from_script_buf(spk.clone(), BitcoinNetwork::Regtest);
+        let dir = format!("{}_{idx}", wallet.normalize_recipient_id(&rid));
+        set_receive_dir(&wallet, idx, &dir);
+        set_pending_witness_scripts(&wallet, &[&spk]);
+        wallet.received_consignments.insert(dir.clone(), vec![6]);
+        let endpoint = LocalTransportEndpoint {
+            endpoint: ENDPOINT.to_string(),
+            transport_type: TransportType::JsonRpc,
+            used: false,
+            usable: true,
+        };
+        let transfer_idx = batch_transfer_row(&wallet, idx).idx;
+        wallet
+            .save_transfer_transport_endpoint(transfer_idx, &endpoint)
+            .unwrap();
+
+        let scripts = wallet._reconcile_pending_witness().unwrap();
+        assert!(scripts[&spk.to_hex_string()].shared);
+        let transfer = batch_transfer_row(&wallet, idx);
+        let key = wallet.get_receive_dir(&transfer);
+        assert_eq!(key, dir);
+        assert_eq!(wallet.received_consignments[&key], vec![6]);
+        let to_share = wallet.earlier_witness_receives_to_share(&rid).unwrap();
+        assert!(to_share.is_empty());
     }
 
     #[test]
@@ -12497,10 +14412,7 @@ mod send_end_tests {
                 }
             });
             wallet.online_data = Some(OnlineData::for_test(&url));
-            let online = Online {
-                id: 1,
-                indexer_url: url,
-            };
+            let online = Online { id: 1 };
             let input_txid = Txid::from_byte_array([1; 32]).to_string();
             seed_txo(&wallet, &input_txid, 0);
 
@@ -12527,14 +14439,142 @@ mod send_end_tests {
             let row = wallet.database.get_wallet_transaction_by_txid(&txid);
             let row = row.unwrap().unwrap();
             assert_eq!(row.r#type, r#type);
-            assert_eq!(row.status, TransferStatus::WaitingConfirmations);
         }
+    }
+
+    #[test]
+    fn drain_end_with_an_input_not_in_the_db() {
+        let url = fake_esplora(|path| {
+            if path == "/tx" {
+                ("200 OK", vec![])
+            } else {
+                ("404 Not Found", vec![])
+            }
+        });
+        let (mut wallet, online) = setup_at(&url);
+        let spk = wallet
+            .bdk_wallet
+            .reveal_next_address(KeychainKind::External)
+            .script_pubkey();
+        let (psbt, txid) = dummy_psbt_to(spk);
+
+        assert_eq!(
+            block_on(wallet.drain_to_end(online, psbt)),
+            Ok(txid.clone())
+        );
+        let txos = wallet.database.iter_txos().unwrap();
+        let input_txid = Txid::from_byte_array([1; 32]).to_string();
+        assert!(!txos.iter().any(|t| t.txid == input_txid && t.vout == 0));
+        let output = txos.iter().find(|t| t.txid == txid && t.vout == 0).unwrap();
+        assert!(output.exists && !output.spent);
+    }
+
+    #[test]
+    fn get_tx_height_resolves_as_rgb_lib() {
+        let txid = dummy_psbt().1;
+        let height = |url: &str| {
+            let (wallet, online) = setup_at(url);
+            block_on(wallet.get_tx_height(online, txid.clone()))
+        };
+        assert!(matches!(
+            height("http://127.0.0.1:1"),
+            Err(Error::Network { .. })
+        ));
+        assert_eq!(
+            height(&fake_esplora(|_| ("404 Not Found", vec![]))),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn color_psbt_with_an_unknown_contract() {
+        let (wallet, _) = setup();
+        let mut psbt = Psbt::from_str(&dummy_psbt().0).unwrap();
+        let asset_id = ContractId::copy_from_slice([7; 32]).unwrap().to_string();
+        let res = wallet.color_psbt(&mut psbt, info(&asset_id, HashMap::from([(0, 1)])));
+        assert_eq!(res.err(), Some(Error::AssetNotFound { asset_id }));
+    }
+
+    #[test]
+    fn color_psbt_with_a_finalized_psbt() {
+        let (wallet, asset_id, _) = issued_wallet(100);
+        let mut psbt = Psbt::from_str(&dummy_psbt().0).unwrap();
+        psbt.inputs[0].final_script_witness =
+            Some(bdk_wallet::bitcoin::Witness::from_slice(&[vec![1u8; 64]]));
+        let res = wallet.color_psbt(&mut psbt, info(&asset_id, HashMap::from([(0, 100)])));
+        assert!(matches!(res, Err(Error::InvalidPsbt { .. })), "{res:?}");
+    }
+
+    #[test]
+    fn color_psbt_refuses_overflowing_coloring() {
+        let (wallet, asset_id, issued) = issued_wallet(u64::MAX);
+        // the stock keeps the spent allocation, so both outpoints hold u64::MAX
+        let mut psbt = coloring_psbt(&wallet, &[issued]);
+        let all = info(&asset_id, HashMap::from([(0, u64::MAX)]));
+        block_on(wallet.color_psbt_and_consume(&mut psbt, all)).unwrap();
+        let moved = BdkOutPoint::new(psbt.unsigned_tx.compute_txid(), 1);
+
+        for (inputs, output_map, expected) in [
+            (
+                vec![issued, moved],
+                HashMap::from([(0, 1)]),
+                "total asset amount in inputs exceeds u64::MAX",
+            ),
+            (
+                vec![issued],
+                HashMap::from([(0, u64::MAX), (1, 1)]),
+                "total amount in output_map exceeds u64::MAX",
+            ),
+            (
+                vec![issued],
+                HashMap::from([(u32::MAX, 1)]),
+                "vout in output_map is too large",
+            ),
+        ] {
+            let mut psbt = coloring_psbt(&wallet, &inputs);
+            let res = wallet.color_psbt(&mut psbt, info(&asset_id, output_map));
+            assert_eq!(
+                res.err(),
+                Some(Error::InvalidColoringInfo {
+                    details: expected.to_string()
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn dropped_color_psbt_and_consume_restores_the_stock() {
+        use std::{future::Future, pin::pin, task::Poll};
+        let (mut wallet, asset_id, issued) = issued_wallet(100);
+        let coloring = || info(&asset_id, HashMap::from([(0, 100)]));
+        // a history witness with no SPV proof
+        let mut psbt = coloring_psbt(&wallet, &[issued]);
+        block_on(wallet.color_psbt_and_consume(&mut psbt, coloring())).unwrap();
+        let moved = BdkOutPoint::new(psbt.unsigned_tx.compute_txid(), 1);
+        // an indexer that never answers
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        wallet.online_data = Some(OnlineData::for_test(&url));
+        let before = state(&wallet);
+
+        let mut psbt = coloring_psbt(&wallet, &[moved]);
+        block_on(async {
+            let mut call = pin!(wallet.color_psbt_and_consume(&mut psbt, coloring()));
+            // one poll stops the call at the proof lookup, then it drops
+            std::future::poll_fn(|cx| {
+                assert!(call.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        });
+        assert_eq!(state(&wallet), before);
     }
 
     #[test]
     fn vanilla_begin_dry_run_reserves_nothing() {
         use bdk_wallet::bitcoin::{Transaction, TxIn, TxOut};
         let (mut wallet, online) = setup();
+        wallet.wallet_data.address_reuse_vanilla = true;
         let funding_tx = Transaction {
             version: bdk_wallet::bitcoin::transaction::Version::TWO,
             lock_time: bdk_wallet::bitcoin::absolute::LockTime::ZERO,
@@ -12553,6 +14593,12 @@ mod send_end_tests {
         wallet.bdk_wallet.apply_unconfirmed_txs([(funding_tx, 1)]);
         let addr = wallet.get_address().unwrap();
         let before = wallet.database.get_backup_info().unwrap();
+        let revealed = |w: &Wallet| {
+            w.bdk_wallet
+                .spk_index()
+                .last_revealed_index(KeychainKind::Internal)
+        };
+        let revealed_before = revealed(&wallet);
         crate::utils::CLOCK_OFFSET.with(|o| o.set(10));
 
         let send =
@@ -12561,13 +14607,30 @@ mod send_end_tests {
             online.clone(),
             false,
             false,
-            Some(1),
+            Some(2),
             None,
             1,
             true,
             true,
         ));
-        for psbt in [send.unwrap(), create.unwrap()] {
+        let (send, create) = (send.unwrap(), create.unwrap());
+        // The change goes to the first vanilla address. The colored outputs stay distinct.
+        let first = wallet
+            .bdk_wallet
+            .peek_address(KeychainKind::Internal, 0)
+            .script_pubkey();
+        let scripts = |psbt: &str| -> Vec<ScriptBuf> {
+            let tx = Psbt::from_str(psbt).unwrap().unsigned_tx;
+            tx.output.into_iter().map(|o| o.script_pubkey).collect()
+        };
+        assert_eq!(scripts(&send), vec![first.clone(); 2]);
+        let (change, colored): (Vec<_>, Vec<_>) =
+            scripts(&create).into_iter().partition(|s| *s == first);
+        assert_eq!(change.len(), 1);
+        assert_eq!(colored.len(), 2);
+        assert_ne!(colored[0], colored[1]);
+        assert_eq!(revealed(&wallet), revealed_before);
+        for psbt in [send, create] {
             let txid = Psbt::from_str(&psbt).unwrap().unsigned_tx.compute_txid();
             let row = wallet
                 .database
@@ -12581,20 +14644,52 @@ mod send_end_tests {
         let psbt = block_on(wallet.send_btc_begin(online, addr, 1000, 1, true, false)).unwrap();
         let tx = Psbt::from_str(&psbt).unwrap().unsigned_tx;
         let inputs: Vec<OutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
-        let row = wallet
+        let (row, rows) = wallet
             .database
-            .get_wallet_transaction_by_txid(&tx.compute_txid().to_string())
+            .get_wallet_transaction_with_reserved_txos_by_txid(&tx.compute_txid().to_string())
             .unwrap()
             .unwrap();
         assert_eq!(row.r#type, WalletTransactionType::SendBtc);
-        assert_eq!(row.status, TransferStatus::Initiated);
-        let row_inputs: Vec<OutPoint> = row.inputs.iter().map(|o| o.clone().into()).collect();
+        let row_inputs: Vec<OutPoint> =
+            rows.into_iter().map(|r| Outpoint::from(r).into()).collect();
         assert_eq!(row_inputs, inputs);
         assert_eq!(wallet.get_reserved_vanilla_outpoints().unwrap(), inputs);
         assert_ne!(wallet.database.get_backup_info().unwrap(), before);
     }
 
-    fn fund_vanilla(wallet: &mut Wallet, sats: u64) {
+    #[test]
+    fn send_btc_skips_colored_utxos_unknown_to_db() {
+        let (mut wallet, online) = setup();
+        let script = new_script(&mut wallet);
+        let txid = apply_tx_paying(&mut wallet, &[script]);
+        assert!(
+            wallet
+                .filter_unspents(KeychainKind::External)
+                .any(|u| u.outpoint.txid.to_string() == txid)
+        );
+        assert!(wallet.database.iter_txos().unwrap().is_empty());
+        let addr = wallet.get_address().unwrap();
+
+        let res = block_on(wallet.send_btc_begin(online, addr, 500, 1, true, true));
+        assert_eq!(insufficient(res).1, 0);
+    }
+
+    pub(super) fn fund_vanilla(wallet: &mut Wallet, sats: u64) {
+        fund_vanilla_outputs(wallet, &[sats]);
+    }
+
+    // One TX with one internal output for each amount.
+    fn fund_vanilla_outputs(wallet: &mut Wallet, sats: &[u64]) {
+        let output = sats
+            .iter()
+            .map(|sats| TxOut {
+                value: BdkAmount::from_sat(*sats),
+                script_pubkey: wallet
+                    ._get_new_address(KeychainKind::Internal)
+                    .unwrap()
+                    .script_pubkey(),
+            })
+            .collect();
         let tx = BdkTransaction {
             version: BdkTxVersion::TWO,
             lock_time: BdkLockTime::ZERO,
@@ -12602,13 +14697,7 @@ mod send_end_tests {
                 previous_output: OutPoint::new(Txid::from_byte_array([1; 32]), 0),
                 ..Default::default()
             }],
-            output: vec![TxOut {
-                value: BdkAmount::from_sat(sats),
-                script_pubkey: wallet
-                    ._get_new_address(KeychainKind::Internal)
-                    .unwrap()
-                    .script_pubkey(),
-            }],
+            output,
         };
         wallet.bdk_wallet.apply_unconfirmed_txs([(tx, 1)]);
     }
@@ -12679,15 +14768,33 @@ mod send_end_tests {
     }
 
     #[test]
+    fn create_utxos_casting() {
+        let (mut wallet, online) = setup();
+        fund_vanilla(&mut wallet, 100_000_000);
+        let psbt = block_on(wallet.create_utxos_begin(
+            online,
+            true,
+            false,
+            None,
+            Some(390_625),
+            1,
+            true,
+            true,
+        ))
+        .unwrap();
+        assert_eq!(colored_outputs(&wallet, &psbt), [390_625; 5]);
+    }
+
+    #[test]
     fn create_utxos_exact_no_inputs() {
         let (mut wallet, online) = setup();
         let mut n0 = vec![];
         for rate in [1, 100] {
-            let before = state(&wallet);
+            let before = state_but_bdk(&wallet);
             let (needed, available) =
                 insufficient(exact_begin(&mut wallet, &online, false, 5, rate, false));
             assert_eq!(available, 0);
-            assert_eq!(state(&wallet), before);
+            assert_eq!(state_but_bdk(&wallet), before);
             n0.push(needed);
         }
 
@@ -12723,13 +14830,13 @@ mod send_end_tests {
     fn create_utxos_exact_partial_funds() {
         let (mut wallet, online) = setup();
         fund_vanilla(&mut wallet, 2_600);
-        let before = state(&wallet);
+        let before = state_but_bdk(&wallet);
         for dry_run in [false, true] {
             let (needed, available) =
                 insufficient(exact_begin(&mut wallet, &online, false, 5, 1, dry_run));
             assert_eq!(available, 2600);
             assert!(needed > 5000);
-            assert_eq!(state(&wallet), before);
+            assert_eq!(state_but_bdk(&wallet), before);
             assert_nothing_pending(&wallet);
         }
         let res = block_on(wallet.create_utxos(
@@ -12744,7 +14851,7 @@ mod send_end_tests {
         let (needed, available) = insufficient(res);
         assert_eq!(available, 2600);
         assert!(needed > 5000);
-        assert_eq!(state(&wallet), before);
+        assert_eq!(state_but_bdk(&wallet), before);
         assert!(wallet.broadcast_txs.is_empty());
 
         let psbt = block_on(wallet.create_utxos_begin(
@@ -12765,12 +14872,12 @@ mod send_end_tests {
     fn create_utxos_exact_short_by_fee() {
         let (mut wallet, online) = setup();
         fund_vanilla(&mut wallet, 2_050);
-        let before = state(&wallet);
+        let before = state_but_bdk(&wallet);
         let (needed, available) =
             insufficient(exact_begin(&mut wallet, &online, false, 2, 1, false));
         assert_eq!(available, 2050);
         assert!(needed > 2050);
-        assert_eq!(state(&wallet), before);
+        assert_eq!(state_but_bdk(&wallet), before);
         assert_nothing_pending(&wallet);
 
         let psbt = block_on(wallet.create_utxos_begin(
@@ -12799,23 +14906,8 @@ mod send_end_tests {
     }
 
     #[test]
-    fn vanilla_end_after_end() {
-        let (mut wallet, online) = setup();
-        let script_pubkey = wallet
-            .bdk_wallet
-            .reveal_next_address(KeychainKind::External)
-            .script_pubkey();
-        let (psbt, txid) = dummy_psbt_to(script_pubkey);
-        let tx = Psbt::from_str(&psbt).unwrap().unsigned_tx;
-        wallet.bdk_wallet.apply_unconfirmed_txs([(tx, 1)]);
-        for err in vanilla_end_errs(&mut wallet, &online, &psbt) {
-            assert_eq!(err, Error::CannotEndTransfer { txid: txid.clone() });
-        }
-    }
-
-    #[test]
     fn inflate_end_after_fail_or_end() {
-        let (psbt, txid) = dummy_psbt();
+        let (psbt, txid, _) = two_txid_psbt();
         for st in [
             TransferStatus::Failed,
             TransferStatus::WaitingConfirmations,
@@ -12833,6 +14925,68 @@ mod send_end_tests {
         }
     }
 
+    // A PSBT that cannot be extracted, and its txid.
+    fn unextractable_psbt() -> (String, String) {
+        let (psbt, txid) = dummy_psbt();
+        let mut psbt = Psbt::from_str(&psbt).unwrap();
+        psbt.inputs[0].witness_utxo = None;
+        (psbt.to_string(), txid)
+    }
+
+    // A PSBT whose unsigned and signed txids differ, with both txids.
+    fn two_txid_psbt() -> (String, String, String) {
+        let (psbt, unsigned_txid) = dummy_psbt();
+        let mut psbt = Psbt::from_str(&psbt).unwrap();
+        psbt.inputs[0].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51]));
+        let signed_txid = psbt
+            .clone()
+            .extract_tx()
+            .unwrap()
+            .compute_txid()
+            .to_string();
+        assert_ne!(signed_txid, unsigned_txid);
+        (psbt.to_string(), unsigned_txid, signed_txid)
+    }
+
+    #[test]
+    fn send_end_txids_as_rgb_lib() {
+        let (psbt, _) = unextractable_psbt();
+        let (mut wallet, online) = setup();
+        let res = send_end_err(&mut wallet, &online, &psbt);
+        assert!(matches!(res, Error::Internal { .. }), "{res:?}");
+
+        // extract_tx panics on this PSBT, so the online check must come first
+        let (psbt, _) = unextractable_psbt();
+        let mut psbt = Psbt::from_str(&psbt).unwrap();
+        psbt.inputs[0].non_witness_utxo = Some(bdk_wallet::bitcoin::Transaction {
+            version: bdk_wallet::bitcoin::transaction::Version::TWO,
+            lock_time: bdk_wallet::bitcoin::absolute::LockTime::ZERO,
+            input: vec![],
+            output: vec![],
+        });
+        let other = Online {
+            id: online.id + 1,
+            ..online.clone()
+        };
+        let res = send_end_err(&mut wallet, &other, &psbt.to_string());
+        assert_eq!(res, Error::CannotChangeOnline);
+
+        // the status check comes before the extraction
+        let txid = psbt.unsigned_tx.compute_txid().to_string();
+        seed_batch(&wallet, &txid, TransferStatus::Failed, false, None);
+        let res = send_end_err(&mut wallet, &online, &psbt.to_string());
+        assert_eq!(res, Error::CannotEndTransfer { txid });
+    }
+
+    #[test]
+    fn inflate_end_txids_as_rgb_lib() {
+        let (psbt, txid) = unextractable_psbt();
+        let (mut wallet, online) = setup();
+        seed_batch(&wallet, &txid, TransferStatus::Failed, false, None);
+        let res = inflate_end_err(&mut wallet, &online, &psbt);
+        assert_eq!(res, Error::CannotEndTransfer { txid });
+    }
+
     #[test]
     fn inflate_end_refuses_other_operation() {
         let (psbt, txid) = dummy_psbt();
@@ -12840,10 +14994,7 @@ mod send_end_tests {
         let transfer = info_asset(TypeOfTransition::Transfer, vec![], HashMap::new());
         wallet.transfer_artifacts.insert(
             txid.clone(),
-            TransferArtifacts {
-                expiration: i64::MAX,
-                ..artifacts(BTreeMap::from([(s!("asset"), transfer)]))
-            },
+            artifacts(BTreeMap::from([(s!("asset"), transfer)])),
         );
         let res = inflate_end_err(&mut wallet, &online, &psbt);
         assert_eq!(res, Error::WrongOperation { txid: txid.clone() });
@@ -12852,6 +15003,161 @@ mod send_end_tests {
         let res = inflate_end_err(&mut wallet, &online, &psbt);
         assert_eq!(res, Error::WrongOperation { txid: txid.clone() });
         assert!(wallet.transfer_artifacts.contains_key(&txid));
+    }
+
+    #[test]
+    fn burn_link_mint_end_txids_as_rgb_lib() {
+        fn end_err(wallet: &mut Wallet, online: &Online, op: &str, psbt: &str) -> Error {
+            let (online, psbt) = (online.clone(), psbt.to_string());
+            match op {
+                "burn" => block_on(wallet.burn_end(online, psbt)),
+                "link" => block_on(wallet.link_end(online, psbt)),
+                _ => block_on(wallet.mint_end(online, psbt)),
+            }
+            .unwrap_err()
+        }
+        let (psbt, unsigned, signed) = two_txid_psbt();
+        let (bad_psbt, _) = unextractable_psbt();
+        let mut got = vec![];
+        let mut want = vec![];
+        for (op, main) in [
+            ("burn", TypeOfTransition::Burn),
+            ("link", TypeOfTransition::Link),
+            ("mint", TypeOfTransition::Mint),
+        ] {
+            let (mut w, online) = setup();
+            let err = match end_err(&mut w, &online, op, &bad_psbt) {
+                Error::Internal { .. } => Error::Internal { details: s!("") },
+                e => e,
+            };
+            got.push((op, 1, err));
+            want.push((op, 1, Error::Internal { details: s!("") }));
+
+            let (mut w, online) = setup();
+            w.transfer_artifacts
+                .insert(unsigned.clone(), operation_artifacts(main));
+            got.push((op, 2, end_err(&mut w, &online, op, &psbt)));
+            want.push((
+                op,
+                2,
+                Error::UnknownTransfer {
+                    txid: signed.clone(),
+                },
+            ));
+        }
+        let (mut w, online) = setup();
+        w.transfer_artifacts
+            .insert(signed.clone(), operation_artifacts(TypeOfTransition::Burn));
+        got.push(("mint", 3, end_err(&mut w, &online, "mint", &psbt)));
+        want.push((
+            "mint",
+            3,
+            Error::WrongOperation {
+                txid: signed.clone(),
+            },
+        ));
+        // mint end needs no outgoing batch
+        let (mut w, online) = setup();
+        w.transfer_artifacts
+            .insert(signed.clone(), operation_artifacts(TypeOfTransition::Mint));
+        got.push(("mint", 4, end_err(&mut w, &online, "mint", &psbt)));
+        want.push((
+            "mint",
+            4,
+            Error::Internal {
+                details: s!("mint transfer is missing the external chain block"),
+            },
+        ));
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn create_consignments_looks_up_signed_txid() {
+        let (psbt, unsigned, signed) = two_txid_psbt();
+        let (mut w, _) = setup();
+        w.transfer_artifacts
+            .insert(unsigned, operation_artifacts(TypeOfTransition::Burn));
+        let res = block_on(w.create_consignments(psbt));
+        assert_eq!(res, Err(Error::UnknownTransfer { txid: signed }));
+    }
+
+    #[test]
+    fn create_consignments_uses_stored_fascia() {
+        let (mut w, online) = rgb_op_setup(2);
+        let (asset_id, signed) = begin_rgb_send(&mut w, online, false);
+        let tx = Psbt::from_str(&signed).unwrap().unsigned_tx;
+        let txid = tx.compute_txid().to_string();
+        // no post reaches a proxy
+        w.transfer_artifacts
+            .get_mut(&txid)
+            .unwrap()
+            .asset_infos
+            .get_mut(&asset_id)
+            .unwrap()
+            .recipients[0]
+            .transport_endpoints[0]
+            .endpoint = ENDPOINT.to_string();
+        let witness_id = RgbTxid::from_str(&txid).unwrap();
+        let cached = |w: &Wallet| w.get_send_consignment(&asset_id, &txid).unwrap();
+        let carries_signed_tx = |bytes: Vec<u8>| {
+            RgbTransfer::load(&bytes[..])
+                .unwrap()
+                .bundles
+                .iter()
+                .find(|b| b.witness_id() == witness_id)
+                .and_then(|b| Wallet::donation_signed_tx(&b.tx))
+                .is_some()
+        };
+
+        // a retry posts the same bytes, also with another signature
+        block_on(w.send_end(online.clone(), signed.clone())).unwrap_err();
+        let posted = cached(&w);
+        let mut other = Psbt::from_str(&signed).unwrap().extract_tx().unwrap();
+        other.input[0].witness.push([0]);
+        let (_, built) = block_on(w._build_send_consignments(&txid, Some(&other))).unwrap();
+        let retried = built[&asset_id] == posted;
+        let posted_signed = carries_signed_tx(posted);
+
+        // the call builds them again from the stored fascia, without the signed TX
+        block_on(w.create_consignments(signed.clone())).unwrap();
+        let created = carries_signed_tx(cached(&w));
+
+        // a send end adds the signed TX, and keeps it when its post fails
+        block_on(w.send_end(online.clone(), signed.clone())).unwrap_err();
+        let failed = carries_signed_tx(cached(&w));
+
+        // also after a partial post
+        let artifacts = w.transfer_artifacts.get_mut(&txid).unwrap();
+        let info = artifacts.asset_infos.get_mut(&asset_id).unwrap();
+        info.recipients[0].transport_endpoints[0].used = true;
+        block_on(w.create_consignments(signed.clone())).unwrap();
+        block_on(w.send_end(online, signed)).unwrap();
+        let ended = carries_signed_tx(cached(&w));
+
+        assert_eq!(
+            (retried, posted_signed, created, failed, ended),
+            (true, true, false, true, true)
+        );
+    }
+
+    #[test]
+    fn send_end_db_update_only_signed_txid() {
+        let (psbt, _, signed) = two_txid_psbt();
+        let url = fake_esplora(|path| match path {
+            "/tx" => ("200 OK", vec![]),
+            p if p.ends_with("/status") => ("200 OK", b"{\"confirmed\":false}".to_vec()),
+            _ => ("404 Not Found", vec![]),
+        });
+        let (mut w, online) = setup_at(&url);
+        let mut donation = operation_artifacts(TypeOfTransition::Transfer);
+        donation.batch_info.as_mut().unwrap().donation = true;
+        w.transfer_artifacts.insert(signed.clone(), donation);
+        let idx = seed_batch(&w, &signed, TransferStatus::Initiated, false, None);
+        let res = block_on(w.send_end_db_update_only(online, psbt)).unwrap();
+        assert_eq!(
+            (res.txid, res.batch_transfer_idx, status(&w, idx)),
+            (signed, idx, TransferStatus::WaitingConfirmations)
+        );
     }
 
     fn link_end_err(wallet: &mut Wallet, online: &Online, psbt: &str) -> Error {
@@ -12865,7 +15171,7 @@ mod send_end_tests {
 
     #[test]
     fn link_end_refuses_other_operation() {
-        let (psbt, txid) = dummy_psbt();
+        let (psbt, unsigned, txid) = two_txid_psbt();
         let (mut wallet, online) = setup();
         wallet
             .transfer_artifacts
@@ -12878,7 +15184,7 @@ mod send_end_tests {
         let res = block_on(wallet.burn_end(online.clone(), psbt.clone())).unwrap_err();
         assert_eq!(res, Error::WrongOperation { txid: txid.clone() });
         let res = send_end_err(&mut wallet, &online, &psbt);
-        assert_eq!(res, Error::WrongOperation { txid: txid.clone() });
+        assert_eq!(res, Error::WrongOperation { txid: unsigned });
         assert!(wallet.transfer_artifacts.contains_key(&txid));
     }
 
@@ -12902,9 +15208,364 @@ mod send_end_tests {
         }
     }
 
+    // The output of `txid` is in the DB when the broadcast starts.
+    fn expect_registered_at_broadcast(wallet: &Wallet, txid: &str, vout: u32) {
+        let outpoint = Outpoint {
+            txid: txid.to_string(),
+            vout,
+        };
+        let database = wallet.database.clone();
+        let check = move || assert!(database.get_txo(&outpoint).unwrap().is_some());
+        crate::utils::CHECK_AT.with_borrow_mut(|c| *c = Some(("broadcast", Box::new(check))));
+    }
+
+    fn assert_checked_at_broadcast() {
+        assert!(crate::utils::CHECK_AT.with_borrow(Option::is_none));
+    }
+
+    // A wallet with `txos` colorable UTXOs, vanilla funds and IFA support. Its esplora accepts
+    // every broadcast and reports every TX unconfirmed.
+    fn rgb_op_setup(txos: usize) -> (Wallet, Online) {
+        let url = fake_esplora(|path| match path {
+            "/tx" => ("200 OK", vec![]),
+            p if p.ends_with("/status") => ("200 OK", b"{\"confirmed\":false}".to_vec()),
+            _ => ("404 Not Found", vec![]),
+        });
+        let (mut wallet, online) = setup_at(&url);
+        wallet.wallet_data.address_reuse_colored_auto = true;
+        wallet.wallet_data.supported_schemas = vec![AssetSchema::Ifa];
+        let scripts: Vec<ScriptBuf> = (0..txos).map(|_| new_script(&mut wallet)).collect();
+        let funding = apply_tx_paying(&mut wallet, &scripts);
+        for vout in 0..txos as u32 {
+            seed_txo(&wallet, &funding, vout);
+        }
+        fund_vanilla(&mut wallet, 100_000);
+        AssetSchema::Ifa
+            .import_schema_definition(&mut wallet.rgb_runtime().unwrap())
+            .unwrap();
+        (wallet, online)
+    }
+
+    fn issue_ifa(
+        wallet: &Wallet,
+        inflation: Vec<u64>,
+        link_right: bool,
+        linked_from: Option<String>,
+    ) -> String {
+        wallet
+            .issue_asset_ifa(
+                s!("IFA"),
+                s!("Name"),
+                0,
+                vec![100],
+                inflation,
+                None,
+                link_right,
+                linked_from,
+                false,
+            )
+            .unwrap()
+            .asset_id
+    }
+
+    // The transfer of the operation of `txid` records its consignment hash and needs no encryption.
+    fn assert_hash_and_no_encryption(wallet: &Wallet, asset_id: &str, txid: &str) {
+        let transfers = wallet
+            .list_transfers(
+                AssetFilter::Id(asset_id.to_string()),
+                TransferScope::Txid(txid.to_string()),
+            )
+            .unwrap();
+        assert_eq!(transfers.len(), 1);
+        let idx = transfers[0].idx;
+        let row = wallet.database.get_transfer(idx).unwrap().unwrap();
+        let bytes = wallet.get_consignment(idx).unwrap().unwrap();
+        assert_eq!(row.recipient_encryption, Encryption::Unsupported, "{txid}");
+        let hash = hex::encode(sha256_digest(&bytes));
+        assert_eq!(row.consignment_hash, Some(hash), "{txid}");
+    }
+
+    #[test]
+    fn link_end_records_hash_and_encryption() {
+        let (mut wallet, online) = rgb_op_setup(3);
+        let asset_id = issue_ifa(&wallet, vec![], true, None);
+        let linked_to = issue_ifa(&wallet, vec![], false, Some(asset_id.clone()));
+        let begin = block_on(wallet.link_begin(
+            online.clone(),
+            asset_id.clone(),
+            linked_to,
+            1,
+            1,
+            false,
+            false,
+        ))
+        .unwrap();
+        let signed = wallet.sign_psbt(begin.psbt, None).unwrap();
+        let txid = block_on(wallet.link_end(online, signed)).unwrap().txid;
+        assert_hash_and_no_encryption(&wallet, &asset_id, &txid);
+    }
+
+    #[test]
+    fn inflate_begin_records_unsupported_encryption() {
+        let (mut wallet, online) = rgb_op_setup(4);
+        let asset_id = issue_ifa(&wallet, vec![50], false, None);
+        let begin = block_on(wallet.inflate_begin(online, asset_id.clone(), vec![20], 1, 1, false))
+            .unwrap();
+        let transfers = wallet
+            .list_transfers(
+                AssetFilter::Id(asset_id),
+                TransferScope::BatchTransfer(begin.batch_transfer_idx.unwrap()),
+            )
+            .unwrap();
+        assert!(!transfers.is_empty());
+        for t in transfers {
+            let row = wallet.database.get_transfer(t.idx).unwrap().unwrap();
+            assert_eq!(row.recipient_encryption, Encryption::Unsupported);
+        }
+    }
+
+    #[test]
+    fn transfer_kind_follows_transition_type() {
+        let (wallet, _) = setup();
+        for (i, (transition, kind)) in [
+            (TypeOfTransition::Transfer, TransferKind::Send),
+            (TypeOfTransition::TransferInflation, TransferKind::Send),
+            (TypeOfTransition::TransferLink, TransferKind::Send),
+            (TypeOfTransition::Propagate, TransferKind::Send),
+            (TypeOfTransition::Inflate, TransferKind::Inflation),
+            (TypeOfTransition::Burn, TransferKind::Burn),
+            (TypeOfTransition::Link, TransferKind::Link),
+            (TypeOfTransition::Mint, TransferKind::Mint),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let txid = format!("t{i}");
+            let idx = wallet
+                .database
+                .set_batch_transfer(DbBatchTransferActMod {
+                    txid: ActiveValue::Set(Some(txid.clone())),
+                    status: ActiveValue::Set(TransferStatus::WaitingConfirmations),
+                    ..Default::default()
+                })
+                .unwrap();
+            let asset_transfer_idx = wallet
+                .database
+                .set_asset_transfer(DbAssetTransferActMod {
+                    user_driven: ActiveValue::Set(true),
+                    batch_transfer_idx: ActiveValue::Set(idx),
+                    asset_id: ActiveValue::Set(Some(s!("asset"))),
+                    transition_type: ActiveValue::Set(Some(transition)),
+                    ..Default::default()
+                })
+                .unwrap();
+            wallet
+                .database
+                .set_transfer(DbTransferActMod {
+                    asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
+                    recipient_id: ActiveValue::Set(Some(s!("recipient"))),
+                    ..Default::default()
+                })
+                .unwrap();
+            let change = (transition == TypeOfTransition::Transfer).then(|| {
+                let txo_idx = seed_txo(&wallet, &txid, 0);
+                for assignment in [Assignment::Fungible(1), Assignment::InflationRight(1)] {
+                    wallet
+                        .database
+                        .set_coloring(DbColoringActMod {
+                            txo_idx: ActiveValue::Set(txo_idx),
+                            asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
+                            r#type: ActiveValue::Set(ColoringType::Change),
+                            assignment: ActiveValue::Set(assignment),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                }
+                Outpoint {
+                    txid: txid.clone(),
+                    vout: 0,
+                }
+            });
+            let transfers = wallet
+                .list_transfers(AssetFilter::AnyOrNone, TransferScope::BatchTransfer(idx))
+                .unwrap();
+            assert_eq!(transfers[0].kind, kind, "{transition:?}");
+            if let Some(change) = change {
+                assert_eq!(transfers[0].change_utxos, vec![change]);
+            }
+        }
+    }
+
+    // The transactions are listed newest first, with no begun vanilla TX.
+    #[test]
+    fn list_transactions_is_newest_first() {
+        use bdk_wallet::chain::{ConfirmationBlockTime, TxUpdate};
+        let mut wallet = make_test_wallet();
+        for byte in [2, 3] {
+            let prevout = TxOut {
+                value: BdkAmount::from_sat(2000),
+                script_pubkey: ScriptBuf::new(),
+            };
+            let outpoint = OutPoint::new(Txid::from_byte_array([byte; 32]), 0);
+            wallet.bdk_wallet.insert_txout(outpoint, prevout);
+        }
+        let script = new_script(&mut wallet);
+        let unconfirmed = apply_tx_paying(&mut wallet, &[script]);
+        let confirmed = BdkTransaction {
+            version: BdkTxVersion::TWO,
+            lock_time: BdkLockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([3; 32]), 0),
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: BdkAmount::from_sat(1000),
+                script_pubkey: new_script(&mut wallet),
+            }],
+        };
+        let confirmed_txid = confirmed.compute_txid();
+        let anchor = ConfirmationBlockTime {
+            block_id: wallet.bdk_wallet.local_chain().tip().block_id(),
+            confirmation_time: 1,
+        };
+        let mut tx_update = TxUpdate::default();
+        tx_update.anchors.insert((anchor, confirmed_txid));
+        tx_update.txs.push(Arc::new(confirmed));
+        wallet
+            .bdk_wallet
+            .apply_update(bdk_wallet::Update {
+                tx_update,
+                ..Default::default()
+            })
+            .unwrap();
+        for (txid, r#type) in [
+            ("s", WalletTransactionType::SendBtc),
+            ("c", WalletTransactionType::CreateUtxos),
+            ("d", WalletTransactionType::Drain),
+        ] {
+            seed_vanilla(&wallet, txid, r#type, vec![]);
+        }
+        let confirmed = confirmed_txid.to_string();
+        let listed: Vec<String> = block_on(wallet.list_transactions(None, true))
+            .unwrap()
+            .into_iter()
+            .map(|t| t.txid)
+            .collect();
+        assert_eq!(listed, vec![unconfirmed, confirmed]);
+    }
+
+    // A vanilla listing without an indexer fails only when it needs one.
+    #[test]
+    fn vanilla_unspents_offline_without_indexer() {
+        let mut wallet = make_test_wallet();
+        fund_vanilla(&mut wallet, 100_000);
+        let online = Online { id: 1 };
+        assert_eq!(
+            block_on(wallet.list_unspents_vanilla(online.clone(), 1, true)).map(|u| u.len()),
+            Err(Error::Offline)
+        );
+        assert_eq!(
+            block_on(wallet.list_unspents_vanilla(online, 0, true)).map(|u| u.len()),
+            Ok(1)
+        );
+    }
+
+    // After a dry-run burn begin, the end registers the change before it broadcasts it. The
+    // transfer keeps the begin time, records its consignment hash and needs no encryption. The
+    // end uses the signed TXID.
+    #[test]
+    fn dry_run_burn_end_registers_change_before_broadcast() {
+        let (mut wallet, online) = rgb_op_setup(2);
+        let asset = wallet
+            .issue_asset_ifa(
+                s!("IFA"),
+                s!("Name"),
+                0,
+                vec![100],
+                vec![],
+                None,
+                false,
+                None,
+                false,
+            )
+            .unwrap();
+        let before = now().unix_timestamp();
+        let begin = block_on(wallet.burn_begin(
+            online.clone(),
+            asset.asset_id.clone(),
+            10,
+            None,
+            1,
+            1,
+            true,
+        ))
+        .unwrap();
+        let after = now().unix_timestamp();
+        assert!(begin.batch_transfer_idx.is_none());
+        let mut psbt = Psbt::from_str(&wallet.sign_psbt(begin.psbt, None).unwrap()).unwrap();
+        // a scriptSig makes the signed TXID differ from the unsigned one
+        psbt.inputs[0].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51]));
+        let unsigned = psbt.unsigned_tx.compute_txid().to_string();
+        let tx = psbt.clone().extract_tx().unwrap();
+        let txid = tx.compute_txid().to_string();
+        assert_ne!(unsigned, txid);
+        let artifacts = wallet.transfer_artifacts[&unsigned].clone();
+        wallet.transfer_artifacts.insert(txid.clone(), artifacts);
+        let first = wallet
+            .get_first_address(KeychainKind::External)
+            .unwrap()
+            .script_pubkey();
+        let vout = tx
+            .output
+            .iter()
+            .position(|o| o.script_pubkey == first)
+            .unwrap() as u32;
+        expect_registered_at_broadcast(&wallet, &txid, vout);
+        crate::utils::CLOCK_OFFSET.with(|o| o.set(100));
+        let res = block_on(wallet.burn_end(online, psbt.to_string())).unwrap();
+        crate::utils::CLOCK_OFFSET.with(|o| o.set(0));
+        assert_checked_at_broadcast();
+        let ords = wallet
+            .rgb_runtime()
+            .unwrap()
+            .stock
+            .as_store()
+            .all_witness_ords()
+            .unwrap();
+        let got = (
+            ords.contains_key(&RgbTxid::from_str(&unsigned).unwrap()),
+            res.txid,
+            wallet
+                ._get_outgoing_batch_transfer(&txid)
+                .unwrap()
+                .map(|b| b.status),
+            ords.get(&RgbTxid::from_str(&txid).unwrap()).copied(),
+        );
+        let want = (
+            false,
+            txid.clone(),
+            Some(TransferStatus::WaitingConfirmations),
+            Some(WitnessOrd::Tentative),
+        );
+        assert_eq!(got, want);
+        let transfers = wallet
+            .list_transfers(
+                AssetFilter::Id(asset.asset_id.clone()),
+                TransferScope::Txid(txid.clone()),
+            )
+            .unwrap();
+        let created_at = transfers[0].created_at;
+        assert!(
+            before <= created_at && created_at <= after,
+            "{created_at} not in {before}..={after}"
+        );
+        assert_hash_and_no_encryption(&wallet, &asset.asset_id, &txid);
+    }
+
     #[test]
     fn send_end_keeps_artifacts_when_a_post_fails() {
-        let (psbt, txid) = dummy_psbt();
+        // the transfer data uses the signed TXID
+        let (psbt, _, txid) = two_txid_psbt();
         let (mut wallet, online) = setup();
         seed_asset(&mut wallet, None);
         let mut server = mockito::Server::new();
@@ -12926,20 +15587,25 @@ mod send_end_tests {
             .sender_transport_endpoint = Some(format!("rpc://{}", server.host_with_port()));
         transfer_artifacts
             .consignment_bytes
+            .get_mut()
             .insert(s!("asset"), vec![1, 2, 3]);
         wallet
             .transfer_artifacts
             .insert(txid.clone(), transfer_artifacts);
-        // r1 is posted, r2 has no usable endpoint
+        // r1 is posted, r2 has no usable endpoint: the send revokes the signed TX, then fails
+        let clean = rpc_mock(&mut server, "ack.clean", TRUE_BODY);
         let res = send_end_err(&mut wallet, &online, &psbt);
         assert_eq!(res, Error::NoValidTransportEndpoint);
+        clean.assert();
         let kept = &wallet.transfer_artifacts[&txid];
+        assert!(kept.send_cancelled);
         assert!(kept.batch_info.is_some());
         assert!(kept.asset_infos["asset"].recipients[0].transport_endpoints[0].used);
         assert!(kept.signed_tx.is_none());
 
         // the proxy takes the consignment but refuses the media
-        let sender = sender_proxy();
+        let mut sender = sender_proxy();
+        let clean = rpc_mock(&mut sender, "ack.clean", TRUE_BODY);
         let mut proxy = mockito::Server::new();
         let info = INFO_BODY.replace(r#""uptime":1"#, r#""uptime":1,"max_media":"1""#);
         let _info = rpc_mock(&mut proxy, "server.info", &info);
@@ -12952,17 +15618,96 @@ mod send_end_tests {
         let (mut wallet, online, psbt, txid) = media_send(&sender, vec![proxy.url()]);
         let res = send_end_err(&mut wallet, &online, &psbt);
         assert_eq!(res, Error::InvalidContentSignature);
+        clean.assert();
         let kept = &wallet.transfer_artifacts[&txid];
+        assert!(kept.send_cancelled);
         assert!(kept.batch_info.is_some());
         assert!(!kept.asset_infos["asset"].recipients[0].transport_endpoints[0].used);
         assert!(kept.signed_tx.is_none());
     }
 
     #[test]
+    fn mint_begin_refuses_invalid_sender_endpoint() {
+        use crate::api::evm::tests::mock_rpc;
+
+        let (mut wallet, online) = setup();
+        wallet.wallet_data.supported_schemas = vec![AssetSchema::Bfa];
+        // two UTXOs for the mint rights and one for the change
+        let scripts = [(); 3].map(|_| new_script(&mut wallet));
+        let funding = apply_tx_paying(&mut wallet, &scripts);
+        for vout in 0..3 {
+            seed_txo(&wallet, &funding, vout);
+        }
+        fund_vanilla(&mut wallet, 100_000);
+        AssetSchema::Bfa
+            .import_schema_definition(&mut wallet.rgb_runtime().unwrap())
+            .unwrap();
+        let asset = wallet
+            .issue_asset_bfa(
+                s!("BFA"),
+                s!("Name"),
+                0,
+                2,
+                31337,
+                s!("0x00000000000000000000000000000000000000b1"),
+                None,
+                false,
+                None,
+                false,
+            )
+            .unwrap();
+        let mut node = mockito::Server::new();
+        let block = mock_rpc(
+            &mut node,
+            r#"{"method":"eth_blockNumber"}"#,
+            r#""result":"0x1""#,
+        );
+        wallet.online_data.as_mut().unwrap().evm_chains = HashMap::from([(
+            31337,
+            EvmChain {
+                rpc_url: node.url(),
+                min_mint_lock_blocks: 1,
+                max_mint_lock_blocks: 100,
+            },
+        )]);
+        let mut proxy = mockito::Server::new();
+        let _info = rpc_mock(&mut proxy, "server.info", INFO_BODY);
+        let recipient = Recipient {
+            recipient_id: recipient_id_from_script_buf(
+                new_script(&mut wallet),
+                BitcoinNetwork::Regtest,
+            ),
+            witness_data: Some(WitnessData {
+                amount_sat: 1000,
+                blinding: None,
+            }),
+            assignment: Assignment::Fungible(10),
+            transport_endpoints: vec![format!("rpc://{}", proxy.host_with_port())],
+            public_key: Some(hex::encode(recipient_pubkey())),
+            encryption: Encryption::Required,
+            expiration_timestamp: None,
+        };
+        let res = block_on(wallet.mint_begin(
+            online,
+            asset.asset_id,
+            recipient,
+            50,
+            1,
+            1,
+            s!("not an endpoint"),
+        ));
+        assert!(
+            matches!(res, Err(Error::InvalidTransportEndpoint { .. })),
+            "{res:?}"
+        );
+        block.assert();
+    }
+
+    #[test]
     fn update_or_save_transfers_updates_outgoing_batch() {
-        let (wallet, _) = setup();
+        let (mut wallet, _) = setup();
         let txid = s!("t");
-        let input_idx = seed_txo(&wallet, "i", 0);
+        let (input_idx, input) = seed_input(&wallet);
         seed_txo(&wallet, &txid, 2);
         let incoming = seed_batch(&wallet, &txid, TransferStatus::Settled, true, None);
         let mut map = BTreeMap::from([(
@@ -12970,13 +15715,13 @@ mod send_end_tests {
             info_asset(
                 TypeOfTransition::Transfer,
                 vec![recipient("r1", false, true)],
-                HashMap::from([(input_idx, vec![Assignment::Fungible(10)])]),
+                HashMap::from([(input, vec![Assignment::Fungible(10)])]),
             ),
         )]);
         let extra = HashMap::from([(
             s!("other"),
             HashMap::from([(
-                input_idx,
+                input,
                 vec![(
                     Assignment::Fungible(5),
                     ChangeDestination::Utxo(Outpoint {
@@ -12987,55 +15732,60 @@ mod send_end_tests {
             )]),
         )]);
         let info = batch_info(extra);
-        let outgoing = wallet
-            ._save_transfers(
-                txid.clone(),
-                &map,
-                info.extra_allocations.clone(),
-                None,
-                TransferStatus::Initiated,
-                1,
-                None,
-                None,
-                None,
-                None,
-                &HashMap::new(),
-            )
-            .unwrap();
+        let outgoing = block_on(wallet._save_transfers(
+            txid.clone(),
+            &map,
+            info.extra_allocations.clone(),
+            None,
+            TransferStatus::Initiated,
+            1,
+            None,
+            now().unix_timestamp(),
+            None,
+            None,
+            None,
+            &HashMap::new(),
+            &[],
+        ))
+        .unwrap();
         // the Initiated send reserves its input
         let free_idx = seed_txo(&wallet, "f", 0);
-        let db_data = wallet.database.get_db_data(false).unwrap();
-        let unspents = wallet
-            .database
-            .get_rgb_allocations(
-                wallet.database.get_unspent_txos(db_data.txos).unwrap(),
-                Some(db_data.colorings),
-                Some(db_data.batch_transfers),
-                Some(db_data.asset_transfers),
-                Some(db_data.transfers),
-            )
-            .unwrap();
-        let idxs = |u: Vec<LocalUnspent>| u.iter().map(|u| u.utxo.idx).collect::<Vec<_>>();
-        let inputs = idxs(wallet.get_input_unspents(&unspents).unwrap());
-        let available = idxs(
-            wallet
-                .get_available_allocations(unspents, &[], None)
-                .unwrap(),
-        );
-        for found in [inputs, available] {
+        // the input and change candidates of a new send
+        let candidates = |wallet: &Wallet, max_allocations| {
+            let unspents = wallet
+                .database
+                .get_rgb_allocations(
+                    wallet.database.get_unspent_txos(vec![]).unwrap(),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            let idxs = |u: Vec<LocalUnspent>| u.iter().map(|u| u.utxo.idx).collect::<Vec<_>>();
+            let inputs = idxs(wallet.get_input_unspents(&unspents).unwrap());
+            let available = idxs(
+                wallet
+                    .get_available_allocations(unspents, &[], max_allocations)
+                    .unwrap(),
+            );
+            [inputs, available]
+        };
+        for found in candidates(&wallet, None) {
             assert!(found.contains(&free_idx));
             assert!(!found.contains(&input_idx));
         }
         map.get_mut("asset").unwrap().recipients[0].transport_endpoints[0].used = true;
-        let idx = wallet
-            ._update_or_save_transfers(
-                txid.clone(),
-                &map,
-                &info,
-                TransferStatus::WaitingCounterparty,
-                &HashMap::new(),
-            )
-            .unwrap();
+        let idx = block_on(wallet._update_or_save_transfers(
+            txid.clone(),
+            &map,
+            &info,
+            TransferStatus::WaitingCounterparty,
+            &HashMap::new(),
+            &[],
+            true,
+        ))
+        .unwrap();
         assert_eq!(idx, outgoing);
         assert_eq!(
             status(&wallet, outgoing),
@@ -13051,13 +15801,41 @@ mod send_end_tests {
             2
         );
         assert_eq!(ttes_used(&wallet, outgoing), vec![true]);
+        // a pending send keeps its input out of a new send
+        for found in candidates(&wallet, Some(u32::MAX)) {
+            assert!(!found.contains(&input_idx));
+        }
+        wallet
+            .database
+            .del_reserved_txos_for_batch_transfer(outgoing)
+            .unwrap();
+        wallet
+            .database
+            .update_txo(DbTxoActMod {
+                idx: ActiveValue::Set(input_idx),
+                spent: ActiveValue::Set(true),
+                ..Default::default()
+            })
+            .unwrap();
+        wallet
+            .database
+            .update_batch_transfer(&mut DbBatchTransferActMod {
+                idx: ActiveValue::Set(outgoing),
+                status: ActiveValue::Set(TransferStatus::WaitingConfirmations),
+                ..Default::default()
+            })
+            .unwrap();
+        for found in candidates(&wallet, Some(u32::MAX)) {
+            assert!(found.contains(&free_idx));
+            assert!(!found.contains(&input_idx));
+        }
     }
 
     #[test]
     fn update_or_save_transfers_saves_beside_incoming_batch() {
-        let (wallet, _) = setup();
+        let (mut wallet, _) = setup();
         let txid = s!("t");
-        let input_idx = seed_txo(&wallet, "i", 0);
+        let (_, input) = seed_input(&wallet);
         seed_txo(&wallet, &txid, 2);
         let incoming = seed_batch(&wallet, &txid, TransferStatus::Settled, true, None);
         let map = BTreeMap::from([(
@@ -13065,13 +15843,13 @@ mod send_end_tests {
             info_asset(
                 TypeOfTransition::Transfer,
                 vec![recipient("r1", true, true)],
-                HashMap::from([(input_idx, vec![Assignment::Fungible(10)])]),
+                HashMap::from([(input, vec![Assignment::Fungible(10)])]),
             ),
         )]);
         let extra = HashMap::from([(
             s!("other"),
             HashMap::from([(
-                input_idx,
+                input,
                 vec![(
                     Assignment::Fungible(5),
                     ChangeDestination::Utxo(Outpoint {
@@ -13082,15 +15860,16 @@ mod send_end_tests {
             )]),
         )]);
         let info = batch_info(extra);
-        let idx = wallet
-            ._update_or_save_transfers(
-                txid.clone(),
-                &map,
-                &info,
-                TransferStatus::WaitingCounterparty,
-                &HashMap::new(),
-            )
-            .unwrap();
+        let idx = block_on(wallet._update_or_save_transfers(
+            txid.clone(),
+            &map,
+            &info,
+            TransferStatus::WaitingCounterparty,
+            &HashMap::new(),
+            &[],
+            true,
+        ))
+        .unwrap();
         assert_ne!(idx, incoming);
         assert_eq!(status(&wallet, idx), TransferStatus::WaitingCounterparty);
         let db_data = wallet.database.get_db_data(false).unwrap();
@@ -13109,24 +15888,6 @@ mod send_end_tests {
         data.sort();
         assert_eq!(data, vec![(false, 0), (true, 1)]);
         assert_eq!(ttes_used(&wallet, idx), vec![true]);
-    }
-
-    #[test]
-    fn is_batch_transfer_sent_ignores_initiated() {
-        let (wallet, _) = setup();
-        let idx = seed_batch(&wallet, "t", TransferStatus::Initiated, false, None);
-        assert_eq!(wallet.is_batch_transfer_sent("t"), Ok(false));
-        let mut updated: DbBatchTransferActMod = wallet
-            .database
-            .iter_batch_transfers()
-            .unwrap()
-            .into_iter()
-            .find(|bt| bt.idx == idx)
-            .unwrap()
-            .into();
-        updated.status = ActiveValue::Set(TransferStatus::WaitingCounterparty);
-        wallet.database.update_batch_transfer(&mut updated).unwrap();
-        assert_eq!(wallet.is_batch_transfer_sent("t"), Ok(true));
     }
 
     fn last_operation(wallet: &Wallet) -> Option<i128> {
@@ -13330,6 +16091,20 @@ mod send_end_tests {
         );
     }
 
+    #[test]
+    fn create_utxos_input_sum_past_u64_max() {
+        let (mut wallet, online) = setup();
+        fund_vanilla_outputs(&mut wallet, &[u64::MAX, 1]);
+        let res =
+            block_on(wallet.create_utxos_begin(online, false, false, None, None, 1, true, false));
+        assert_eq!(
+            res,
+            Err(Error::Internal {
+                details: s!("total UTXO value cannot exceed u64::MAX")
+            })
+        );
+    }
+
     fn unspent_with(vout: u32, allocations: &[(&str, u64, TransferStatus)]) -> LocalUnspent {
         LocalUnspent {
             utxo: DbTxo {
@@ -13370,7 +16145,7 @@ mod send_end_tests {
     }
 
     fn vouts(spend: &AssetSpend) -> HashSet<u32> {
-        spend.txo_map.values().map(|o| o.vout).collect()
+        spend.input_outpoints.iter().map(|o| o.vout).collect()
     }
 
     fn utxo_slot(vout: u32) -> Option<ChangeDestination> {
@@ -13659,6 +16434,20 @@ mod send_end_tests {
             Err(Error::InsufficientAssignments { available, .. })
                 if available.fungible == u64::MAX - 1
         ));
+        let unspents = vec![
+            unspent_with(0, &[("a", 66, TransferStatus::Settled)]),
+            unspent_with(1, &[("a", u64::MAX, TransferStatus::Settled)]),
+        ];
+        let spend = wallet
+            ._select_rgb_inputs(
+                s!("a"),
+                &fungible(u64::MAX - 1),
+                unspents,
+                &mut SelectedInputs::default(),
+                MAX_UTXO_ASSET_ALLOCATIONS,
+            )
+            .unwrap();
+        assert_eq!(vouts(&spend), HashSet::from([1]));
     }
 
     #[test]
@@ -13837,6 +16626,18 @@ mod send_end_tests {
             check_get_ack_error(proxy_error(-500)).unwrap_err(),
             Error::Proxy { .. }
         ));
+        // not a valid answer to ack.get: not to be mistaken for a batch settled as untrusted
+        let err = JsonRpcError {
+            code: -503,
+            message: s!("invalid signature"),
+            data: Some(serde_json::json!({ "fields": ["signature"] })),
+        };
+        assert_eq!(
+            check_get_ack_error(err),
+            Err(Error::Proxy {
+                details: s!("invalid signature: signature")
+            })
+        );
     }
 
     #[test]
@@ -13886,19 +16687,39 @@ mod send_end_tests {
                 .to_bytes(),
         );
         let valid = transfer_id(&invoice, &sender_pk);
+        let retrieved = "0".repeat(64);
+        let failing = format!("{}1", "0".repeat(63));
+        let forging = format!("{}2", "0".repeat(63));
         let _list = rpc_mock(
             &mut server,
             "transfer.list",
             &format!(
-                r#"{{"jsonrpc":"2.0","id":null,"result":{{"0":"pending","00":"pending","{valid}":"pending"}}}}"#
+                r#"{{"jsonrpc":"2.0","id":null,"result":{{"0":"pending","{retrieved}":"retrieved","{failing}":"pending","{forging}":"pending","{valid}":"pending"}}}}"#
             ),
         );
         let body = format!(
             r#"{{"jsonrpc":"2.0","id":null,"result":{{"consignment":"","sender_transport_endpoint":"","sender_pk":"{sender_pk}","consignment_hash":"","batch":false}}}}"#
         );
-        // the lookup of transfer "0" fails and transfer "00" does not match its sender pubkey
-        let failed = rpc_mock(&mut server, r#""transfer_id":"0""#, INTERNAL_ERROR);
-        let forged = rpc_mock(&mut server, r#""transfer_id":"00""#, &body);
+        // "0" and the retrieved transfer are not fetched. The next lookup fails.
+        // The one after it does not match its sender pubkey.
+        let invalid = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex(s!(r#""transfer_id":"0""#)))
+            .expect(0)
+            .create();
+        let skipped = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex(format!(
+                r#""transfer_id":"{retrieved}""#
+            )))
+            .expect(0)
+            .create();
+        let failed = rpc_mock(
+            &mut server,
+            &format!(r#""transfer_id":"{failing}""#),
+            INTERNAL_ERROR,
+        );
+        let forged = rpc_mock(&mut server, &format!(r#""transfer_id":"{forging}""#), &body);
         let genuine = rpc_mock(&mut server, &format!(r#""transfer_id":"{valid}""#), &body);
         let (tid, res) =
             block_on(wallet.find_invoice_transfer(&server.url(), &invoice, &RECIPIENT_SEED))
@@ -13906,9 +16727,87 @@ mod send_end_tests {
                 .unwrap();
         assert_eq!(tid, valid);
         assert_eq!(res.sender_pk, sender_pk);
+        invalid.assert();
+        skipped.assert();
         failed.assert();
         forged.assert();
         genuine.assert();
+    }
+
+    #[test]
+    fn list_proxy_invoice_transfers_keeps_all_states_sorted() {
+        let (wallet, _) = setup();
+        let mut server = mockito::Server::new();
+        let a64 = "a".repeat(64);
+        let b64 = "b".repeat(64);
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":null,"result":{{"{b64}":"retrieved","{a64}":"pending"}}}}"#
+        );
+        let _mock = rpc_mock(&mut server, "transfer.list", &body);
+        let url = server.url();
+        assert_eq!(
+            block_on(wallet.list_proxy_invoice_transfers(&url, "iid", &RECIPIENT_SEED)).unwrap(),
+            Some(vec![
+                (a64, ProxyTransferState::Pending),
+                (b64, ProxyTransferState::Retrieved)
+            ])
+        );
+    }
+
+    #[test]
+    fn proxy_seal_blinding_checks_the_keys() {
+        let expected = derive_shared(
+            &ed25519_from_seed(&RECIPIENT_SEED),
+            &ed25519_from_seed(&OPERATION_SEED).verifying_key(),
+        )
+        .unwrap()
+        .seal_blinding;
+        assert_eq!(
+            Wallet::proxy_seal_blinding(&RECIPIENT_SEED, &sender_pk()).unwrap(),
+            Some(expected)
+        );
+        assert_eq!(
+            Wallet::proxy_seal_blinding(&RECIPIENT_SEED, "zz").unwrap(),
+            None
+        );
+        assert_eq!(
+            Wallet::proxy_seal_blinding(&RECIPIENT_SEED, "00").unwrap(),
+            None
+        );
+        assert!(matches!(
+            Wallet::proxy_seal_blinding(&[8; 31], &sender_pk()),
+            Err(Error::Internal { .. })
+        ));
+    }
+
+    #[test]
+    fn release_transfer_data_picks_the_call() {
+        let (wallet, _) = setup();
+        let mut server = mockito::Server::new();
+        let tid = "0".repeat(64);
+        for (delete, method, message) in [
+            (true, "transfer.delete", delete_transfer_message(&tid)),
+            (
+                false,
+                "transfer.retrieved",
+                transfer_retrieved_message(&tid),
+            ),
+        ] {
+            let sig = hex::encode(sign_ed25519(
+                &ed25519_from_seed(&RECIPIENT_SEED),
+                &sha256_digest(message.as_bytes()),
+            ));
+            let mock = server
+                .mock("POST", "/")
+                .match_body(mockito::Matcher::PartialJsonString(format!(
+                    r#"{{"method":"{method}","params":{{"transfer_id":"{tid}","signature":"{sig}"}}}}"#
+                )))
+                .with_header("content-type", "application/json")
+                .with_body(TRUE_BODY)
+                .create();
+            block_on(wallet.release_transfer_data(&server.url(), &tid, &RECIPIENT_SEED, delete));
+            mock.assert();
+        }
     }
 
     // A witness receive waiting for its consignment on the recipient proxies `endpoints`.
@@ -13943,6 +16842,23 @@ mod send_end_tests {
                 .unwrap();
         }
         (idx, rid)
+    }
+
+    // Give the receive of `idx` a known transfer ID, found on its last proxy.
+    fn mark_transfer_found(wallet: &Wallet, idx: i32, rid: &str) {
+        let transfer = batch_transfer_row(wallet, idx);
+        let mut updated: DbTransferActMod = transfer.clone().into();
+        updated.proxy_transfer_id = ActiveValue::Set(Some(valid_tid(rid)));
+        wallet.database.update_transfer(&mut updated).unwrap();
+        let ttes = wallet
+            .database
+            .get_transfer_transport_endpoints_data(transfer.idx);
+        let mut tte: DbTransferTransportEndpointActMod = ttes.unwrap().pop().unwrap().0.into();
+        tte.used = ActiveValue::Set(true);
+        wallet
+            .database
+            .update_transfer_transport_endpoint(&mut tte)
+            .unwrap();
     }
 
     // The receive is unchanged and still waits for its consignment.
@@ -14031,16 +16947,24 @@ mod send_end_tests {
 
     #[test]
     fn receive_lookup_failures_keep_the_receive_pending() {
-        let check = |url: String, mocks: &[(&str, String)], expected: fn(&Error) -> bool| {
+        let check = |url: String, mocks: &[(&str, String, usize)], expected: fn(&Error) -> bool| {
             let (mut wallet, online) = setup();
             let mut server = mockito::Server::new();
             let url = if url.is_empty() { server.url() } else { url };
             let (idx, _) = seed_proxy_receive(&mut wallet, &[url.clone()]);
             let _mocks: Vec<_> = mocks
                 .iter()
-                .map(|(method, body)| rpc_mock(&mut server, method, body))
+                .map(|(method, body, status)| {
+                    server
+                        .mock("POST", "/")
+                        .match_body(mockito::Matcher::Regex(method.to_string()))
+                        .with_status(*status)
+                        .with_header("content-type", "application/json")
+                        .with_body(body)
+                        .create()
+                })
                 .collect();
-            let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+            let res = block_on(wallet.refresh(online.clone(), None, vec![], true)).unwrap();
             let failure = res[&idx].failure.as_ref().unwrap();
             assert!(expected(failure), "{failure:?}");
             assert!(matches!(
@@ -14052,6 +16976,10 @@ mod send_end_tests {
                     | Error::ProxyInvalidResponse { endpoint, .. } if *endpoint == url
             ));
             assert_pending(&wallet, idx, &res);
+            // fail_transfers takes the failed lookup as no transfer
+            let res = block_on(wallet.fail_transfers(online, Some(idx), false, true));
+            assert_eq!(res, Ok(true));
+            assert_eq!(status(&wallet, idx), TransferStatus::Failed);
         };
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let silent_url = format!("http://{}", silent.local_addr().unwrap());
@@ -14060,18 +16988,34 @@ mod send_end_tests {
             matches!(e, Error::ProxyUnreachable { .. })
         });
 
-        let list = ("transfer.list", INTERNAL_ERROR.to_string());
+        let list = ("transfer.list", INTERNAL_ERROR.to_string(), 200);
         check(String::new(), &[list], |e| {
-            matches!(e, Error::ProxyJsonRpcError { code: -32603, .. })
+            matches!(
+                e,
+                Error::ProxyJsonRpcError {
+                    json_rpc_code: -32603,
+                    ..
+                }
+            )
         });
-        let list = ("transfer.list", s!(r#"{"result":"nope"}"#));
+        let list = ("transfer.list", s!(r#"{"result":"nope"}"#), 200);
         check(String::new(), &[list], |e| {
             matches!(e, Error::ProxyInvalidResponse { .. })
         });
-        let list = ("transfer.list", list_body("0"));
-        let consignment = ("consignment.get", INTERNAL_ERROR.to_string());
+        let list = ("transfer.list", s!("unavailable"), 503);
+        check(String::new(), &[list], |e| {
+            matches!(e, Error::ProxyHttpError { status: 503, .. })
+        });
+        let list = ("transfer.list", list_body(&"0".repeat(64)), 200);
+        let consignment = ("consignment.get", INTERNAL_ERROR.to_string(), 200);
         check(String::new(), &[list, consignment], |e| {
-            matches!(e, Error::ProxyJsonRpcError { code: -32603, .. })
+            matches!(
+                e,
+                Error::ProxyJsonRpcError {
+                    json_rpc_code: -32603,
+                    ..
+                }
+            )
         });
     }
 
@@ -14104,6 +17048,464 @@ mod send_end_tests {
         assert_eq!(ttes_used(&wallet, idx), vec![false, true]);
         consignment.assert();
         nack.assert();
+
+        // A known transfer ID is fetched only from its used proxy, with no listing.
+        let (mut wallet, online) = setup();
+        let mut unused = mockito::Server::new();
+        let mut server = mockito::Server::new();
+        let (idx, rid) = seed_proxy_receive(&mut wallet, &[unused.url(), server.url()]);
+        mark_transfer_found(&wallet, idx, &rid);
+        let untouched = unused.mock("POST", "/").expect(0).create();
+        let list = rpc_mock(&mut server, "transfer.list", EMPTY_LIST).expect(0);
+        let body = consignment_body(&server);
+        let consignment = rpc_mock(&mut server, "consignment.get", &body);
+        let nack = nack_mock(&mut server);
+        let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+        assert_eq!(res[&idx].updated_status, Some(TransferStatus::Failed));
+        untouched.assert();
+        list.assert();
+        consignment.assert();
+        nack.assert();
+    }
+
+    #[test]
+    fn fail_transfers_fails_a_receive_with_an_unreachable_proxy() {
+        for known_id in [false, true] {
+            let (mut wallet, online) = setup();
+            let (idx, rid) = seed_proxy_receive(&mut wallet, &[ENDPOINT.to_string()]);
+            if known_id {
+                mark_transfer_found(&wallet, idx, &rid);
+            } else {
+                // a single-use blind receive with a retention deadline after its expiration
+                let mut batch = DbBatchTransferActMod {
+                    idx: ActiveValue::Set(idx),
+                    retention_deadline: ActiveValue::Set(Some(now().unix_timestamp() + 7200)),
+                    ..Default::default()
+                };
+                wallet.database.update_batch_transfer(&mut batch).unwrap();
+                let unblinded_utxo = Outpoint {
+                    txid: "44".repeat(32),
+                    vout: 0,
+                };
+                let seal: BlindSeal<TxPtr> =
+                    wallet.get_blind_seal(unblinded_utxo.clone()).transmutate();
+                let network: ChainNet = wallet.bitcoin_network().into();
+                let blind_rid =
+                    XChainNet::with(network, Beneficiary::BlindedSeal(seal.conceal())).to_string();
+                let mut transfer: DbTransferActMod = batch_transfer_row(&wallet, idx).into();
+                transfer.recipient_type =
+                    ActiveValue::Set(Some(RecipientTypeFull::Blind { unblinded_utxo }));
+                transfer.recipient_id = ActiveValue::Set(Some(blind_rid));
+                wallet.database.update_transfer(&mut transfer).unwrap();
+            }
+            let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+            assert!(matches!(
+                res[&idx].failure,
+                Some(Error::ProxyUnreachable { .. })
+            ));
+            assert_eq!(status(&wallet, idx), TransferStatus::WaitingCounterparty);
+            let res = block_on(wallet.fail_transfers(online, Some(idx), false, true));
+            assert_eq!(res, Ok(true));
+            assert_eq!(status(&wallet, idx), TransferStatus::Failed);
+        }
+    }
+
+    // Link the receive of a batch to a new reusable invoice.
+    fn link_invoice(wallet: &Wallet, batch_idx: i32, quota: u32, deadline: i64) -> i32 {
+        let invoice_idx = wallet
+            .database
+            .set_invoice(DbInvoiceActMod {
+                quota: ActiveValue::Set(quota),
+                deadline: ActiveValue::Set(deadline),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut transfer: DbTransferActMod = batch_transfer_row(wallet, batch_idx).into();
+        transfer.invoice_idx = ActiveValue::Set(Some(invoice_idx));
+        wallet.database.update_transfer(&mut transfer).unwrap();
+        invoice_idx
+    }
+
+    #[test]
+    fn reusable_receive_refuses_spam_and_retries_delete() {
+        let (mut wallet, online) = setup();
+        let mut server = mockito::Server::new();
+        let (idx, rid) = seed_proxy_receive(&mut wallet, &[server.url()]);
+        link_invoice(&wallet, idx, 2, now().unix_timestamp() + 7200);
+        let receive_dir = wallet.get_receive_dir(&batch_transfer_row(&wallet, idx));
+        let mock = |server: &mut mockito::ServerGuard, method: &str, body: &str, hits: usize| {
+            server
+                .mock("POST", "/")
+                .match_body(mockito::Matcher::Regex(method.to_string()))
+                .with_header("content-type", "application/json")
+                .with_body(body)
+                .expect(hits)
+                .create()
+        };
+        let list = mock(
+            &mut server,
+            "transfer.list",
+            &list_body(&valid_tid(&rid)),
+            2,
+        );
+        let body = consignment_body(&server);
+        // Only discovery downloads a reusable transfer with no ID.
+        let consignment = mock(&mut server, "consignment.get", &body, 2);
+        // The first deletion fails.
+        let failed_delete = mock(&mut server, "transfer.delete", INTERNAL_ERROR, 1);
+        let delete = mock(&mut server, "transfer.delete", TRUE_BODY, 1);
+        let nack = nack_mock(&mut server).expect(2);
+        for _ in 0..2 {
+            let res = block_on(wallet.refresh(online.clone(), None, vec![], true)).unwrap();
+            assert_eq!(wallet.database.iter_transfers().unwrap().len(), 1);
+            assert_pending(&wallet, idx, &res);
+            assert_eq!(batch_transfer_row(&wallet, idx).proxy_transfer_id, None);
+            assert!(!wallet.received_consignments.contains_key(&receive_dir));
+        }
+        // A filter without incoming WaitingCounterparty skips discovery.
+        let filter = vec![RefreshFilter {
+            status: RefreshTransferStatus::WaitingConfirmations,
+            incoming: true,
+        }];
+        block_on(wallet.refresh(online, None, filter, true)).unwrap();
+        list.assert();
+        consignment.assert();
+        failed_delete.assert();
+        delete.assert();
+        nack.assert();
+    }
+
+    #[test]
+    fn refresh_releases_handled_transfer_on_commit() {
+        let (mut wallet, online) = setup();
+        let mut server = mockito::Server::new();
+        let (idx, rid) = seed_proxy_receive(&mut wallet, &[server.url()]);
+        let list = rpc_mock(&mut server, "transfer.list", &list_body(&valid_tid(&rid))).expect(2);
+        let body = consignment_body(&server);
+        let consignment = rpc_mock(&mut server, "consignment.get", &body).expect(2);
+        let nack = nack_mock(&mut server).expect(2);
+        let retrieved = rpc_mock(&mut server, "transfer.retrieved", TRUE_BODY).expect(0);
+        // a refresh that rolls back keeps the proxy data
+        block_on(assert_no_partial_change(
+            &mut wallet,
+            "refresh",
+            0,
+            async |w| w.refresh(online, None, vec![], true).await,
+        ));
+        assert_eq!(status(&wallet, idx), TransferStatus::WaitingCounterparty);
+        retrieved.assert();
+        retrieved.remove();
+        let retrieved = rpc_mock(&mut server, "transfer.retrieved", TRUE_BODY).expect(1);
+        let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+        assert_eq!(res[&idx].updated_status, Some(TransferStatus::Failed));
+        assert_eq!(status(&wallet, idx), TransferStatus::Failed);
+        retrieved.assert();
+        list.assert();
+        consignment.assert();
+        nack.assert();
+    }
+
+    #[test]
+    fn refresh_deletes_failed_invoice_transfer_on_commit() {
+        let (mut wallet, online) = setup();
+        let mut server = mockito::Server::new();
+        let (idx, rid) = seed_proxy_receive(&mut wallet, &[server.url()]);
+        link_invoice(&wallet, idx, 2, now().unix_timestamp() + 7200);
+        mark_transfer_found(&wallet, idx, &rid);
+        let mut batch = DbBatchTransferActMod {
+            idx: ActiveValue::Set(idx),
+            status: ActiveValue::Set(TransferStatus::Failed),
+            ..Default::default()
+        };
+        wallet.database.update_batch_transfer(&mut batch).unwrap();
+        let list = rpc_mock(&mut server, "transfer.list", &list_body(&valid_tid(&rid))).expect(2);
+        let delete = rpc_mock(&mut server, "transfer.delete", TRUE_BODY).expect(0);
+        // a refresh that rolls back leaves the deletion to the next refresh
+        block_on(assert_no_partial_change(
+            &mut wallet,
+            "refresh",
+            0,
+            async |w| w.refresh(online, None, vec![], true).await,
+        ));
+        delete.assert();
+        delete.remove();
+        let delete = rpc_mock(&mut server, "transfer.delete", TRUE_BODY).expect(1);
+        block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+        delete.assert();
+        list.assert();
+    }
+
+    #[test]
+    fn failed_save_keeps_releases_for_the_next_save() {
+        let (mut wallet, online) = setup();
+        let mut server = mockito::Server::new();
+        let (idx, rid) = seed_proxy_receive(&mut wallet, &[server.url()]);
+        let list = rpc_mock(&mut server, "transfer.list", &list_body(&valid_tid(&rid))).expect(1);
+        let body = consignment_body(&server);
+        let consignment = rpc_mock(&mut server, "consignment.get", &body).expect(1);
+        let nack = nack_mock(&mut server).expect(1);
+        let retrieved = rpc_mock(&mut server, "transfer.retrieved", TRUE_BODY).expect(0);
+        crate::utils::FAULT.with(|f| f.set(Some("flush")));
+        let res = block_on(wallet.refresh(online, None, vec![], true));
+        crate::utils::FAULT.with(|f| f.set(None));
+        assert_eq!(
+            res.err(),
+            Some(Error::Internal {
+                details: s!("fault injected in flush")
+            })
+        );
+        // the handled state stays in memory
+        assert_eq!(status(&wallet, idx), TransferStatus::Failed);
+        retrieved.assert();
+        retrieved.remove();
+        // the next save runs the release
+        let retrieved = rpc_mock(&mut server, "transfer.retrieved", TRUE_BODY).expect(1);
+        block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+        retrieved.assert();
+        list.assert();
+        consignment.assert();
+        nack.assert();
+    }
+
+    #[test]
+    fn abort_after_the_save_keeps_the_releases() {
+        let (mut wallet, online) = setup();
+        let c = Arc::new(crate::AbortController::new());
+        let mut servers = [mockito::Server::new(), mockito::Server::new()];
+        let mut idxs = vec![];
+        let mut mocks = vec![];
+        for server in &mut servers {
+            let (idx, rid) = seed_proxy_receive(&mut wallet, &[server.url()]);
+            idxs.push(idx);
+            let body = consignment_body(server);
+            mocks.push(rpc_mock(
+                server,
+                "transfer.list",
+                &list_body(&valid_tid(&rid)),
+            ));
+            mocks.push(rpc_mock(server, "consignment.get", &body));
+            mocks.push(nack_mock(server));
+            let fire = c.clone();
+            // the signal fires as the proxy answers the release
+            mocks.push(
+                server
+                    .mock("POST", "/")
+                    .match_body(mockito::Matcher::Regex(s!("transfer.retrieved")))
+                    .with_header("content-type", "application/json")
+                    .with_body_from_request(move |_| {
+                        fire.abort();
+                        TRUE_BODY.as_bytes().to_vec()
+                    })
+                    .expect(1)
+                    .create(),
+            );
+        }
+        let res = block_on(wallet.with_abort(Some(c.signal()), async |w| {
+            w.refresh(online, None, vec![], true).await
+        }));
+        assert!(res.is_ok());
+        assert!(c.signal().aborted());
+        for idx in idxs {
+            assert_eq!(status(&wallet, idx), TransferStatus::Failed);
+        }
+        for mock in mocks {
+            mock.assert();
+        }
+    }
+
+    #[test]
+    fn rollback_and_restore_drop_releases() {
+        let (mut wallet, _) = setup();
+        let ids = |w: &Wallet| -> Vec<String> {
+            w.pending_releases
+                .iter()
+                .map(|r| r.transfer_id.clone())
+                .collect()
+        };
+        wallet.release_transfer_data_on_commit(ENDPOINT, "t1", &RECIPIENT_SEED, false);
+        let savepoint = wallet._transfer_savepoint();
+        wallet.release_transfer_data_on_commit(ENDPOINT, "t2", &RECIPIENT_SEED, false);
+        wallet._rollback_transfer(savepoint);
+        assert_eq!(ids(&wallet), vec![s!("t1")]);
+        let cp = wallet.checkpoint("x");
+        wallet.release_transfer_data_on_commit(ENDPOINT, "t3", &RECIPIENT_SEED, false);
+        let failed = Err::<(), _>(Error::Internal { details: s!("x") });
+        let _ = wallet.commit_in_memory(cp, failed, |_| false);
+        assert_eq!(ids(&wallet), vec![s!("t1")]);
+        // a restore replaces the state that holds the releases
+        *wallet.rgb_stock.borrow_mut() = Some(crate::utils::MemStock::default());
+        let mut invalid = wallet.snapshot().unwrap();
+        invalid.rgb_store = s!("not base64!");
+        assert!(wallet.restore_from_snapshot(invalid).is_err());
+        assert_eq!(ids(&wallet), vec![s!("t1")]);
+        let snapshot = wallet.snapshot().unwrap();
+        wallet.restore_from_snapshot(snapshot).unwrap();
+        assert!(ids(&wallet).is_empty());
+    }
+
+    #[test]
+    fn reconcile_keeps_live_invoice_script() {
+        let (mut wallet, _) = setup();
+        let script = new_script(&mut wallet);
+        let idx = seed_witness_receive(&wallet, "", TransferStatus::Settled, Some(1), &script);
+        link_invoice(&wallet, idx, 2, now().unix_timestamp() + 100);
+        set_pending_witness_scripts(&wallet, &[&script]);
+
+        let kept = wallet._reconcile_pending_witness().unwrap();
+        let shared = WatchedWitnessScript {
+            pending: true,
+            shared: true,
+        };
+        assert_eq!(kept, HashMap::from([(script.to_hex_string(), shared)]));
+        assert_eq!(
+            db_pending_witness_scripts(&wallet),
+            HashSet::from([script.to_hex_string()])
+        );
+
+        crate::utils::CLOCK_OFFSET.with(|o| o.set(200));
+        let kept = wallet._reconcile_pending_witness().unwrap();
+        crate::utils::CLOCK_OFFSET.with(|o| o.set(0));
+        assert!(kept.is_empty());
+        assert!(db_pending_witness_scripts(&wallet).is_empty());
+    }
+
+    #[test]
+    fn new_payments_drops_received_payments() {
+        let (wallet, _) = setup();
+        let consignment =
+            RgbTransfer::load(&include_bytes!("../../tests/fixtures/inspection/send.rgbc")[..])
+                .unwrap();
+        let matcher = consignment
+            .bundles
+            .iter()
+            .flat_map(|wb| wb.bundle.known_transitions.iter())
+            .flat_map(|kt| kt.transition.assignments.values())
+            .flat_map(|ta| ta.seals())
+            .find_map(|seal| match *seal {
+                BuilderSeal::Concealed(s) => Some(ReceiveMatcher::Blind(s)),
+                BuilderSeal::Revealed(_) => None,
+            })
+            .expect("fixture pays a concealed seal");
+        let status = TransferStatus::WaitingCounterparty;
+        let transfer = batch_transfer_row(&wallet, seed_batch(&wallet, "", status, true, None));
+        let new = |except: Option<i32>| {
+            let (payments, dropped) = wallet
+                .new_payments(&consignment, &matcher, &transfer, except)
+                .unwrap();
+            let txids: Vec<_> = payments
+                .iter()
+                .map(|p| p.bundle.witness_id().to_string())
+                .collect();
+            (txids, dropped)
+        };
+        let set_transfer = |batch_idx: i32, f: &dyn Fn(&mut DbTransferActMod)| {
+            let mut t: DbTransferActMod = batch_transfer_row(&wallet, batch_idx).into();
+            f(&mut t);
+            wallet.database.update_transfer(&mut t).unwrap();
+        };
+        let witness = |vout| Some(RecipientTypeFull::Witness { vout });
+        let waiting = TransferStatus::WaitingConfirmations;
+
+        let (txids, dropped) = new(None);
+        assert_eq!(txids.len(), 1);
+        assert!(!dropped);
+        let txid = txids[0].clone();
+
+        // these transfers do not hold the payment
+        seed_batch(&wallet, &txid, waiting, false, None);
+        seed_batch(&wallet, &txid, TransferStatus::Failed, true, None);
+        let other = seed_batch(&wallet, &txid, waiting, true, None);
+        set_transfer(other, &|t| {
+            t.recipient_id = ActiveValue::Set(Some(s!("other")))
+        });
+        let other_vout = seed_batch(&wallet, &txid, waiting, true, None);
+        set_transfer(other_vout, &|t| {
+            t.recipient_type = ActiveValue::Set(witness(Some(1)))
+        });
+        assert_eq!(new(None), (vec![txid.clone()], false));
+
+        // a witness receive with the same vout holds the payment
+        let holder = seed_batch(&wallet, &txid, waiting, true, None);
+        set_transfer(holder, &|t| {
+            t.recipient_type = ActiveValue::Set(witness(None))
+        });
+        assert_eq!(new(None), (vec![], true));
+        let holder_idx = batch_transfer_row(&wallet, holder).idx;
+        assert_eq!(new(Some(holder_idx)), (vec![txid.clone()], false));
+
+        // a blind receive holds the payment
+        set_transfer(holder, &|t| t.recipient_type = ActiveValue::Set(None));
+        assert_eq!(new(None), (vec![], true));
+
+        // a witness receive holds a witness payment at its vout only
+        let w_vouts = |m: &ReceiveMatcher| {
+            let (payments, dropped) = wallet
+                .new_payments(&consignment, m, &transfer, None)
+                .unwrap();
+            (payments.iter().map(|p| p.vout).collect::<Vec<_>>(), dropped)
+        };
+        let (w_matcher, w_txid, vout) = consignment
+            .bundles
+            .iter()
+            .flat_map(|wb| {
+                wb.bundle
+                    .known_transitions
+                    .iter()
+                    .flat_map(|kt| kt.transition.assignments.values())
+                    .flat_map(|ta| ta.seals())
+                    .filter_map(move |seal| match *seal {
+                        BuilderSeal::Revealed(s) if s.txid == TxPtr::WitnessTx => {
+                            let vout = s.vout.into_u32();
+                            let script = wb.tx.output[vout as usize].script_pubkey.clone();
+                            Some((
+                                ReceiveMatcher::Witness(script, Some(s.blinding)),
+                                wb.witness_id().to_string(),
+                                vout,
+                            ))
+                        }
+                        _ => None,
+                    })
+            })
+            .find(|(m, _, _)| !w_vouts(m).0.is_empty())
+            .expect("fixture pays an unspent witness seal");
+        assert_eq!(w_vouts(&w_matcher), (vec![Some(vout)], false));
+        let w_holder = seed_batch(&wallet, &w_txid, waiting, true, None);
+        set_transfer(w_holder, &|t| {
+            t.recipient_type = ActiveValue::Set(witness(Some(vout + 1)))
+        });
+        assert_eq!(w_vouts(&w_matcher), (vec![Some(vout)], false));
+        set_transfer(w_holder, &|t| {
+            t.recipient_type = ActiveValue::Set(witness(Some(vout)))
+        });
+        assert_eq!(w_vouts(&w_matcher), (vec![], true));
+    }
+
+    #[test]
+    fn delete_transfers_keeps_live_invoice_transfers() {
+        let (wallet, _) = setup();
+        let failed = TransferStatus::Failed;
+        let idx = seed_batch(&wallet, &"33".repeat(32), failed, true, None);
+        let other = seed_batch(&wallet, &"44".repeat(32), failed, true, None);
+        link_invoice(&wallet, idx, 2, now().unix_timestamp() + 100);
+        let batch_idxs = |wallet: &Wallet| -> Vec<i32> {
+            let batches = wallet.database.iter_batch_transfers().unwrap();
+            batches.iter().map(|bt| bt.idx).collect()
+        };
+
+        assert!(matches!(
+            wallet.delete_transfers(Some(idx), false),
+            Err(Error::CannotDeleteBatchTransfer)
+        ));
+        assert!(wallet.delete_transfers(None, false).unwrap());
+        assert_eq!(batch_idxs(&wallet), vec![idx]);
+        assert!(!wallet.delete_transfers(None, false).unwrap());
+        assert_ne!(idx, other);
+
+        crate::utils::CLOCK_OFFSET.with(|o| o.set(200));
+        let res = wallet.delete_transfers(Some(idx), false);
+        crate::utils::CLOCK_OFFSET.with(|o| o.set(0));
+        assert!(res.unwrap());
+        assert!(batch_idxs(&wallet).is_empty());
     }
 
     #[test]
@@ -14164,7 +17566,8 @@ mod send_end_tests {
         };
         let post = |server: &mockito::ServerGuard| {
             let client = ProxyClient::new(&server.url()).unwrap();
-            block_on(wallet.post_consignment_with_pow(&client, &data, b"consignment")).unwrap()
+            block_on(wallet.post_consignment_with_pow(&client, &data, b"consignment", &mut false))
+                .unwrap()
         };
 
         // the proxy raises the difficulty, then accepts the retry
@@ -14403,14 +17806,22 @@ mod send_end_tests {
         (server, mocks)
     }
 
-    // a send of an asset with media to one recipient with the given endpoints
     fn media_send(
         sender: &mockito::ServerGuard,
         endpoints: Vec<String>,
     ) -> (Wallet, Online, String, String) {
+        send_to(sender, endpoints, Some(b"media"))
+    }
+
+    // a send of an asset, with the given media, to one recipient with the given endpoints
+    fn send_to(
+        sender: &mockito::ServerGuard,
+        endpoints: Vec<String>,
+        media: Option<&[u8]>,
+    ) -> (Wallet, Online, String, String) {
         let (psbt, txid) = dummy_psbt();
         let (mut wallet, online) = setup();
-        seed_asset(&mut wallet, Some(b"media"));
+        seed_asset(&mut wallet, media);
         let mut r1 = recipient("r1", false, true);
         r1.transport_endpoints = endpoints
             .into_iter()
@@ -14439,6 +17850,112 @@ mod send_end_tests {
         rpc_mock(&mut server, "server.info", INFO_BODY);
         rpc_mock(&mut server, "ack.prepare", TRUE_BODY);
         server
+    }
+
+    #[test]
+    fn send_end_tracks_a_send_a_recipient_may_complete() {
+        // a recipient proxy that may store the consignment, then refuses the post
+        let refusing = || {
+            let mut proxy = mockito::Server::new();
+            let info = INFO_BODY.replace(r#""uptime":1"#, r#""uptime":1,"max_media":"1""#);
+            let info = rpc_mock(&mut proxy, "server.info", &info);
+            let post = rpc_mock(
+                &mut proxy,
+                "consignment.post",
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-111,"message":"expired"}}"#,
+            );
+            (proxy, [info, post])
+        };
+
+        // the sender proxy does not revoke the signed TX (an error, already released, operation
+        // unknown): the send is saved
+        for reply in [
+            INTERNAL_ERROR,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-107,"message":"released"}}"#,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-104,"message":"unknown"}}"#,
+        ] {
+            let mut sender = sender_proxy();
+            let clean = rpc_mock(&mut sender, "ack.clean", reply);
+            let (proxy, _mocks) = refusing();
+            let (mut wallet, online, psbt, txid) = media_send(&sender, vec![proxy.url()]);
+            block_on(wallet.send_end(online, psbt)).unwrap();
+            clean.assert();
+            assert_eq!(
+                wallet
+                    ._get_outgoing_batch_transfer(&txid)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                TransferStatus::WaitingCounterparty
+            );
+        }
+
+        // a send whose signed TX was revoked is cancelled, and marked
+        let mut sender = mockito::Server::new();
+        let _info = rpc_mock(&mut sender, "server.info", INFO_BODY);
+        let _prepare = rpc_mock(
+            &mut sender,
+            "ack.prepare",
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-100,"message":"Cannot change","data":{"fields":["signed_tx"]}}}"#,
+        );
+        let (proxy, mocks) = recipient_proxy(Some("1"), 0);
+        let (mut wallet, online, psbt, txid) = media_send(&sender, vec![proxy.url()]);
+        assert_eq!(
+            send_end_err(&mut wallet, &online, &psbt),
+            Error::SendCancelled
+        );
+        assert!(wallet.transfer_artifacts[&txid].send_cancelled);
+        mocks.iter().skip(1).for_each(|m| m.assert());
+    }
+
+    #[test]
+    fn send_end_revokes_after_any_post_error() {
+        const EARLIER: &str = r#"{"jsonrpc":"2.0","id":null,"result":false}"#;
+        const RELEASED: &str =
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-107,"message":"released"}}"#;
+        const UNKNOWN: &str =
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-104,"message":"unknown"}}"#;
+        const NULL: &str = r#"{"jsonrpc":"2.0","id":null,"result":null}"#;
+        // (ack.prepare, ack.clean, saved, marked)
+        for (prepare_body, clean_body, saved, marked) in [
+            // a refused post asks for the revocation
+            (TRUE_BODY, TRUE_BODY, false, true),
+            // a released TX saves the send
+            (TRUE_BODY, RELEASED, true, false),
+            (TRUE_BODY, UNKNOWN, false, false),
+            // a send registered earlier may have its consignments
+            (EARLIER, UNKNOWN, true, false),
+            // only a true result shows a new registration
+            (NULL, INTERNAL_ERROR, true, false),
+        ] {
+            let mut sender = mockito::Server::new();
+            let _info = rpc_mock(&mut sender, "server.info", INFO_BODY);
+            let prepare = rpc_mock(&mut sender, "ack.prepare", prepare_body);
+            let clean = rpc_mock(&mut sender, "ack.clean", clean_body);
+            let (mut wallet, online, psbt, txid) =
+                send_to(&sender, vec![s!("http://127.0.0.1:1")], None);
+            let res = block_on(wallet.send_end(online.clone(), psbt.clone()));
+            clean.assert();
+            assert_eq!(wallet.transfer_artifacts[&txid].send_cancelled, marked);
+            let batch_transfer = wallet._get_outgoing_batch_transfer(&txid).unwrap();
+            if saved {
+                assert!(res.is_ok());
+                assert_eq!(
+                    batch_transfer.unwrap().status,
+                    TransferStatus::WaitingCounterparty
+                );
+            } else {
+                assert!(matches!(res, Err(Error::Proxy { .. })));
+                assert!(batch_transfer.is_none());
+            }
+            if marked {
+                assert_eq!(
+                    send_end_err(&mut wallet, &online, &psbt),
+                    Error::SendCancelled
+                );
+                prepare.assert();
+            }
+        }
     }
 
     #[test]
@@ -14509,18 +18026,23 @@ mod send_end_tests {
         let sender = sender_proxy();
         let (proxy, mocks) = recipient_proxy(Some("1"), 0);
         let (mut wallet, online, psbt, txid) = media_send(&sender, vec![proxy.url()]);
-        wallet.media.clear();
+        wallet.media.get_mut().clear();
         assert!(matches!(
             send_end_err(&mut wallet, &online, &psbt),
             Error::IO { .. }
         ));
         mocks.iter().skip(1).for_each(|m| m.assert());
         assert!(wallet.transfer_artifacts.contains_key(&txid));
+
+        // an out-of-band send reads no media
+        let (mut wallet, online, psbt, _) = media_send(&sender, vec![]);
+        wallet.media.get_mut().clear();
+        block_on(wallet.send_end(online, psbt)).unwrap();
     }
 
     #[test]
     fn send_end_sets_broadcast_deadline() {
-        let (psbt, txid) = dummy_psbt();
+        let (psbt, unsigned_txid, txid) = two_txid_psbt();
         let (mut wallet, online) = setup();
         seed_asset(&mut wallet, None);
         let mut server = mockito::Server::new();
@@ -14539,6 +18061,7 @@ mod send_end_tests {
         info.sender_transport_endpoint = Some(format!("rpc://{}", server.host_with_port()));
         transfer_artifacts
             .consignment_bytes
+            .get_mut()
             .insert(s!("asset"), vec![1, 2, 3]);
         wallet
             .transfer_artifacts
@@ -14549,19 +18072,77 @@ mod send_end_tests {
         artifact.asset_infos.get_mut("asset").unwrap().recipients[0].transport_endpoints[0]
             .endpoint = endpoint;
 
-        let signed_tx = raw_tx(&psbt);
-        block_on(wallet.send_end(online, psbt)).unwrap();
+        let tx = Psbt::from_str(&psbt).unwrap().extract_tx().unwrap();
+        let signed_tx = bdk_wallet::bitcoin::consensus::serialize(&tx);
+        let res = block_on(wallet.send_end(online, psbt)).unwrap();
+        assert_eq!(wallet.get_reserved_outpoints().unwrap(), tx_inputs(&tx));
+        // the result and the batch use the unsigned TXID, the signed TX uses the signed one
+        assert_eq!(res.txid, unsigned_txid);
         assert_eq!(wallet.transfer_artifacts[&txid].signed_tx, Some(signed_tx));
         let batch = wallet
             .database
             .iter_batch_transfers()
             .unwrap()
             .into_iter()
-            .find(|bt| bt.txid.as_deref() == Some(txid.as_str()))
+            .find(|bt| bt.txid.as_deref() == Some(unsigned_txid.as_str()))
             .unwrap();
         // the expiration plus the retention grace advertised by the sender proxy
         assert_eq!(batch.broadcast_deadline, Some(expiration + 100));
         assert_eq!(batch.status, TransferStatus::WaitingCounterparty);
+    }
+
+    #[test]
+    fn dropped_send_end_after_dry_run_reserves_nothing() {
+        use std::{future::poll_fn, pin::pin, task::Poll};
+        let (psbt, unsigned_txid, txid) = two_txid_psbt();
+        // the input is not in the DB, so the save syncs it
+        let input = Psbt::from_str(&psbt).unwrap().unsigned_tx.input[0].previous_output;
+        let indexer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        indexer.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", indexer.local_addr().unwrap());
+        let (mut wallet, online) = setup_at(&url);
+        seed_asset(&mut wallet, None);
+        let mut server = mockito::Server::new();
+        let _info = rpc_mock(&mut server, "server.info", INFO_BODY);
+        let _prepare = rpc_mock(&mut server, "ack.prepare", TRUE_BODY);
+        let post = rpc_mock(&mut server, "consignment.post", TRUE_BODY);
+        let mut transfer = info_asset(
+            TypeOfTransition::Transfer,
+            vec![recipient("r1", false, true)],
+            HashMap::from([(input, vec![])]),
+        );
+        transfer.recipients[0].transport_endpoints[0].endpoint = server.url();
+        let mut transfer_artifacts = artifacts(BTreeMap::from([(s!("asset"), transfer)]));
+        let info = transfer_artifacts.batch_info.as_mut().unwrap();
+        info.expiration_timestamp = Some(now().unix_timestamp() + 1000);
+        info.sender_transport_endpoint = Some(format!("rpc://{}", server.host_with_port()));
+        wallet
+            .transfer_artifacts
+            .insert(txid.clone(), transfer_artifacts);
+
+        // drop the call once the save asks the indexer for the input
+        let res = block_on(async {
+            let mut fut = pin!(wallet.send_end(online, psbt));
+            poll_fn(|cx| {
+                if indexer.accept().is_ok() {
+                    return Poll::Ready(None);
+                }
+                cx.waker().wake_by_ref();
+                fut.as_mut().poll(cx).map(Some)
+            })
+            .await
+        });
+        assert!(res.is_none(), "{res:?}");
+        assert!(post.matched());
+        assert!(
+            !wallet
+                .database
+                .iter_batch_transfers()
+                .unwrap()
+                .iter()
+                .any(|bt| bt.txid.as_deref() == Some(unsigned_txid.as_str()))
+        );
+        assert!(wallet.get_reserved_outpoints().unwrap().is_empty());
     }
 
     #[test]
@@ -14664,6 +18245,145 @@ mod send_end_tests {
             .unwrap();
         assert_eq!(first.ack, None);
         assert_eq!(first.ack_signature, None);
+    }
+
+    #[test]
+    fn bad_ack_signature_fails_once_expired() {
+        for signatures in BAD_SIGNATURES {
+            bad_ack_signature(signatures, false);
+        }
+    }
+
+    #[test]
+    fn bad_ack_signature_completes_if_broadcast() {
+        for signatures in BAD_SIGNATURES {
+            bad_ack_signature(signatures, true);
+        }
+    }
+
+    // missing entry, not hex, odd length, null entry, null map
+    const BAD_SIGNATURES: [&str; 5] = [
+        "{}",
+        r#"{"transfer":"not hex"}"#,
+        r#"{"transfer":"0"}"#,
+        r#"{"transfer":null}"#,
+        "null",
+    ];
+
+    // Begin a send of a new asset. Return the asset ID and the signed PSBT.
+    fn begin_rgb_send(wallet: &mut Wallet, online: Online, dry_run: bool) -> (String, String) {
+        let asset_id = issue_ifa(wallet, vec![], false, None);
+        let mut proxy = mockito::Server::new();
+        let _info = rpc_mock(&mut proxy, "server.info", INFO_BODY);
+        let endpoint = format!("rpc://{}", proxy.host_with_port());
+        let script = new_script(wallet);
+        let rid = recipient_id_from_script_buf(script, BitcoinNetwork::Regtest);
+        let public_key = hex::encode(recipient_pubkey());
+        let invoice_id = crate::encryption::invoice_id(&rid, &public_key);
+        let _check = rpc_mock(
+            &mut proxy,
+            "invoice.check",
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":null,"result":{{"{invoice_id}":{{"status":"available","pow_difficulty":"0"}}}}}}"#
+            ),
+        );
+        let expiration = now().unix_timestamp() as u64 + 1000;
+        let recipient = Recipient {
+            recipient_id: rid,
+            witness_data: Some(WitnessData {
+                amount_sat: 1000,
+                blinding: None,
+            }),
+            assignment: Assignment::Fungible(10),
+            transport_endpoints: vec![endpoint.clone()],
+            public_key: Some(public_key),
+            encryption: Encryption::Required,
+            expiration_timestamp: Some(expiration),
+        };
+        let begin = block_on(wallet.send_begin(
+            online,
+            HashMap::from([(asset_id.clone(), vec![recipient])]),
+            true,
+            1,
+            1,
+            expiration,
+            Some(endpoint),
+            None,
+            dry_run,
+        ))
+        .unwrap();
+        (asset_id, wallet.sign_psbt(begin.psbt, None).unwrap())
+    }
+
+    // The sender proxy serves an ACK with the signature map `signatures`. The TX is on-chain when
+    // `broadcast` is set, else the deadlines pass.
+    fn bad_ack_signature(signatures: &str, broadcast: bool) {
+        let (mut wallet, online) = rgb_op_setup(2);
+        let (_, signed) = begin_rgb_send(&mut wallet, online, true);
+        let tx = Psbt::from_str(&signed).unwrap().extract_tx().unwrap();
+        let txid = tx.compute_txid().to_string();
+        let tx = bdk_wallet::bitcoin::consensus::serialize(&tx);
+        wallet.transfer_artifacts.get_mut(&txid).unwrap().signed_tx = Some(tx.clone());
+        let online = use_esplora(&mut wallet, fake_esplora(esplora_route(None)));
+        let mut server = mockito::Server::new();
+        let _ack = rpc_mock(
+            &mut server,
+            "ack.get",
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":null,"result":{{"acks":{{"transfer":true}},"signatures":{signatures}}}}}"#
+            ),
+        );
+        let now = now().unix_timestamp();
+        let idx = seed_outgoing(
+            &wallet,
+            &txid,
+            TransferStatus::WaitingCounterparty,
+            Some(now + 1000),
+            None,
+            &server.url(),
+            None,
+        );
+        let set = |wallet: &Wallet, expiration: i64, deadline: i64| {
+            let mut batch = DbBatchTransferActMod {
+                idx: ActiveValue::Set(idx),
+                expiration: ActiveValue::Set(Some(expiration)),
+                broadcast_deadline: ActiveValue::Set(Some(deadline)),
+                ..Default::default()
+            };
+            wallet.database.update_batch_transfer(&mut batch).unwrap();
+        };
+        let assert_waiting = |wallet: &mut Wallet, online: Online| {
+            let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+            assert!(matches!(
+                res[&idx].failure,
+                Some(Error::InvalidContentSignature)
+            ));
+            let res = block_on(wallet.fail_transfers(online, Some(idx), false, true));
+            assert_eq!(res, Err(Error::CannotFailBatchTransfer));
+            let res = block_on(wallet.fail_transfers(online, None, false, true));
+            assert_eq!(res, Ok(false));
+            assert_eq!(status(wallet, idx), TransferStatus::WaitingCounterparty);
+        };
+
+        assert_waiting(&mut wallet, online);
+        if broadcast {
+            let online = use_esplora(&mut wallet, fake_esplora(esplora_route(Some(tx))));
+            let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+            assert!(res[&idx].failure.is_none());
+            assert_eq!(
+                res[&idx].updated_status,
+                Some(TransferStatus::WaitingConfirmations)
+            );
+            assert_eq!(status(&wallet, idx), TransferStatus::WaitingConfirmations);
+        } else {
+            // expiration alone is not enough
+            set(&wallet, now - 400, now + 1000);
+            assert_waiting(&mut wallet, online);
+            set(&wallet, now - 1000, now - 400);
+            let res = block_on(wallet.fail_transfers(online, Some(idx), false, true));
+            assert_eq!(res, Ok(true));
+            assert_eq!(status(&wallet, idx), TransferStatus::Failed);
+        }
     }
 
     #[test]
@@ -14850,12 +18570,13 @@ mod send_end_tests {
         let now = now().unix_timestamp();
         wallet
             .received_signed_txs
-            .insert(s!("recipient"), raw_tx(&dummy_psbt().0));
+            .insert(s!("dir"), raw_tx(&dummy_psbt().0));
         for expected in [
             TransferStatus::WaitingBroadcast,
             TransferStatus::WaitingConfirmations,
         ] {
             let idx = seed_batch(&wallet, &txid, expected, true, Some(now + 5000));
+            set_receive_dir(&wallet, idx, "dir");
             let mut updated: DbBatchTransferActMod = wallet
                 .database
                 .iter_batch_transfers()
@@ -14912,26 +18633,73 @@ mod send_end_tests {
         }
     }
 
+    // an out-of-band receive in WaitingBroadcast does not call a sender proxy
+    #[test]
+    fn out_of_band_waiting_broadcast_watches_the_chain_only() {
+        let (mut wallet, online) = setup_at(&fake_esplora(esplora_route(None)));
+        let mut server = mockito::Server::new();
+        let proxy = server.mock("POST", "/").expect(0).create();
+        let exp = (now().unix_timestamp() + 3600) as u64;
+        let data = block_on(wallet.witness_receive(
+            None,
+            None,
+            Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
+            exp,
+            vec![],
+            1,
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+        let idx = data.batch_transfer_idx;
+        let mut batch = DbBatchTransferActMod {
+            idx: ActiveValue::Set(idx),
+            txid: ActiveValue::Set(Some("44".repeat(32))),
+            status: ActiveValue::Set(TransferStatus::WaitingBroadcast),
+            ..Default::default()
+        };
+        wallet.database.update_batch_transfer(&mut batch).unwrap();
+        let transfer = batch_transfer_row(&wallet, idx);
+        let mut updated: DbTransferActMod = transfer.clone().into();
+        updated.proxy_transfer_id = ActiveValue::Set(Some(s!("transfer")));
+        updated.consignment_hash = ActiveValue::Set(Some("00".repeat(32)));
+        wallet.database.update_transfer(&mut updated).unwrap();
+        wallet
+            .save_sender_transport_endpoint(transfer.idx, &server.url())
+            .unwrap();
+        let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+        assert_eq!(res[&idx].updated_status, None);
+        assert_eq!(res[&idx].failure, None);
+        assert_eq!(status(&wallet, idx), TransferStatus::WaitingBroadcast);
+        proxy.assert();
+    }
+
     // the ACK refresh takes no broadcast deadline from an expires_at outside the invoice validity
     #[test]
     fn wait_broadcast_refuses_untrusted_expires_at() {
         let now = now().unix_timestamp();
         let expiration = now + 3600;
-        for (expires_at, expected) in [
-            (
-                expiration - i64::from(INVOICE_EXPIRATION_MARGIN_SECS),
-                Some(expiration - i64::from(INVOICE_EXPIRATION_MARGIN_SECS) + 100),
-            ),
-            (expiration + 1, None),
+        let accepted = expiration - i64::from(INVOICE_EXPIRATION_MARGIN_SECS);
+        // (released, expires_at, stored deadline, expected deadline)
+        for (released, expires_at, stored, expected) in [
+            (false, accepted, None, Some(accepted + 100)),
+            (false, expiration + 1, None, None),
+            (false, i64::MAX - 100, None, None),
+            (true, accepted, None, Some(accepted + 100)),
+            (true, expiration + 1, Some(now + 1000), Some(now + 1000)),
+            (true, expiration + 1, None, None),
         ] {
-            let (mut wallet, online) = setup_at(&fake_esplora(esplora_route(None)));
+            let (mut wallet, online) = setup_at(&fee_refusing_esplora());
             let mut server = mockito::Server::new();
             let _info = rpc_mock(&mut server, "server.info", INFO_BODY);
-            let _ack = rpc_mock(
+            let release = if released { released_fields() } else { s!("") };
+            let ack = rpc_mock(
                 &mut server,
                 "ack.post",
                 &format!(
-                    r#"{{"jsonrpc":"2.0","id":null,"result":{{"result":true,"expires_at":"{expires_at}"}}}}"#
+                    r#"{{"jsonrpc":"2.0","id":null,"result":{{"result":true,"expires_at":"{expires_at}"{release}}}}}"#
                 ),
             );
             let idx = seed_batch(
@@ -14944,6 +18712,7 @@ mod send_end_tests {
             let mut batch = DbBatchTransferActMod {
                 idx: ActiveValue::Set(idx),
                 operation_secret_key: ActiveValue::Set(Some(RECIPIENT_SEED.to_vec())),
+                broadcast_deadline: ActiveValue::Set(stored),
                 ..Default::default()
             };
             wallet.database.update_batch_transfer(&mut batch).unwrap();
@@ -14956,8 +18725,6 @@ mod send_end_tests {
                 .save_sender_transport_endpoint(transfer.idx, &server.url())
                 .unwrap();
             let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
-            assert_eq!(res[&idx].updated_status, None);
-            assert_eq!(status(&wallet, idx), TransferStatus::WaitingBroadcast);
             let saved = wallet
                 .database
                 .iter_batch_transfers()
@@ -14967,6 +18734,52 @@ mod send_end_tests {
                 .unwrap()
                 .broadcast_deadline;
             assert_eq!(saved, expected, "expires_at {expires_at}");
+            // with a deadline, the refused broadcast of the released TX is retried until then
+            if released && expected.is_some() {
+                assert_eq!(
+                    res[&idx],
+                    RefreshedTransfer {
+                        updated_status: Some(TransferStatus::WaitingConfirmations),
+                        failure: None,
+                    }
+                );
+                assert_eq!(status(&wallet, idx), TransferStatus::WaitingConfirmations);
+                assert!(
+                    wallet
+                        .received_signed_txs
+                        .contains_key(&wallet.get_receive_dir(&transfer))
+                );
+                continue;
+            }
+            assert_eq!(res[&idx].updated_status, None);
+            assert_eq!(status(&wallet, idx), TransferStatus::WaitingBroadcast);
+            if released {
+                assert!(
+                    matches!(res[&idx].failure, Some(Error::MaxFeeExceeded { .. })),
+                    "{res:?}"
+                );
+                continue;
+            }
+            if expected.is_some() {
+                continue;
+            }
+
+            // a hostile sender proxy cannot keep the receive waiting
+            let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+            assert_eq!(res[&idx].failure, None);
+            assert_eq!(res[&idx].updated_status, None);
+            let res = block_on(wallet.fail_transfers(online, Some(idx), false, true));
+            assert_eq!(res, Err(Error::CannotFailBatchTransfer));
+            assert_eq!(status(&wallet, idx), TransferStatus::WaitingBroadcast);
+            ack.remove();
+            let _expired = rpc_mock(
+                &mut server,
+                "ack.post",
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-105,"message":"expired"}}"#,
+            );
+            let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+            assert_eq!(res[&idx].updated_status, Some(TransferStatus::Failed));
+            assert_eq!(res[&idx].failure, None);
         }
     }
 
@@ -14976,18 +18789,22 @@ mod send_end_tests {
         let now = now().unix_timestamp();
         let expiration = now + 3600;
         let accepted = expiration - i64::from(INVOICE_EXPIRATION_MARGIN_SECS);
-        for (expires_at, invoice_expiration, expected) in [
-            (accepted, Some(expiration), Some(accepted + 100)),
-            (expiration + 1, Some(expiration), None),
-            (accepted, None, None),
+        // (released, expires_at, invoice expiration, expected deadline)
+        for (released, expires_at, invoice_expiration, expected) in [
+            (false, accepted, Some(expiration), Some(accepted + 100)),
+            (false, expiration + 1, Some(expiration), None),
+            (false, accepted, None, None),
+            (true, accepted, Some(expiration), Some(accepted + 100)),
+            (true, expiration + 1, Some(expiration), None),
         ] {
-            let (mut wallet, _) = setup();
+            let (mut wallet, _) = setup_at(&fee_refusing_esplora());
             let mut server = mockito::Server::new();
+            let release = if released { released_fields() } else { s!("") };
             let _ack = rpc_mock(
                 &mut server,
                 "ack.post",
                 &format!(
-                    r#"{{"jsonrpc":"2.0","id":null,"result":{{"result":true,"expires_at":"{expires_at}"}}}}"#
+                    r#"{{"jsonrpc":"2.0","id":null,"result":{{"result":true,"expires_at":"{expires_at}"{release}}}}}"#
                 ),
             );
             let idx = seed_batch(
@@ -15023,15 +18840,104 @@ mod send_end_tests {
                 &RECIPIENT_SEED,
                 Some(100),
                 None,
-            ))
-            .unwrap()
-            .unwrap();
-            assert_eq!(res.status, TransferStatus::WaitingBroadcast);
+            ));
+            // the proxy accepts the ACK and releases the TX, the broadcast fails, and without a
+            // deadline ack_consignment returns the error
+            if released && expected.is_none() {
+                assert!(matches!(res, Err(Error::MaxFeeExceeded { .. })), "{res:?}");
+                continue;
+            }
+            let res = res.unwrap().unwrap();
+            let status = if released {
+                TransferStatus::WaitingConfirmations
+            } else {
+                TransferStatus::WaitingBroadcast
+            };
+            assert_eq!(res.status, status);
             assert_eq!(
                 res.broadcast_deadline, expected,
                 "expires_at {expires_at}, invoice expiration {invoice_expiration:?}"
             );
         }
+    }
+
+    // an abort that cuts the broadcast of a released TX keeps the receive, which sends it again
+    #[test]
+    fn released_tx_kept_when_an_abort_cuts_its_broadcast() {
+        let paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded = paths.clone();
+        let route = esplora_route(None);
+        let (mut wallet, online) = setup_at(&fake_esplora(move |p| {
+            recorded.lock().unwrap().push(p.to_string());
+            if p.ends_with("/tx") {
+                ("200 OK", b"ok".to_vec())
+            } else {
+                route(p)
+            }
+        }));
+        let now = now().unix_timestamp();
+        let mut server = mockito::Server::new();
+        let _info = rpc_mock(&mut server, "server.info", INFO_BODY);
+        let _ack = rpc_mock(
+            &mut server,
+            "ack.post",
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":null,"result":{{"result":true{}}}}}"#,
+                released_fields()
+            ),
+        );
+        let idx = seed_batch(
+            &wallet,
+            &"44".repeat(32),
+            TransferStatus::WaitingBroadcast,
+            true,
+            Some(now + 3600),
+        );
+        let mut batch = DbBatchTransferActMod {
+            idx: ActiveValue::Set(idx),
+            operation_secret_key: ActiveValue::Set(Some(RECIPIENT_SEED.to_vec())),
+            broadcast_deadline: ActiveValue::Set(Some(now + 1000)),
+            ..Default::default()
+        };
+        wallet.database.update_batch_transfer(&mut batch).unwrap();
+        let transfer = wallet.database.iter_transfers().unwrap().pop().unwrap();
+        let mut updated: DbTransferActMod = transfer.clone().into();
+        updated.proxy_transfer_id = ActiveValue::Set(Some(s!("transfer")));
+        updated.consignment_hash = ActiveValue::Set(Some("00".repeat(32)));
+        wallet.database.update_transfer(&mut updated).unwrap();
+        wallet
+            .save_sender_transport_endpoint(transfer.idx, &server.url())
+            .unwrap();
+        let sent = |paths: &Arc<std::sync::Mutex<Vec<String>>>| {
+            paths.lock().unwrap().iter().any(|p| p.ends_with("/tx"))
+        };
+
+        let c = std::rc::Rc::new(crate::AbortController::new());
+        crate::utils::ABORT_AT.with_borrow_mut(|a| *a = Some(("broadcast", c.clone())));
+        let res = block_on(wallet.with_abort(Some(c.signal()), async |w| {
+            w.refresh(online, None, vec![], true).await
+        }));
+        crate::utils::ABORT_AT.with_borrow_mut(|a| *a = None);
+        assert!(c.signal().aborted());
+        assert_eq!(res, Err(Error::Aborted));
+        assert_eq!(status(&wallet, idx), TransferStatus::WaitingConfirmations);
+        assert!(
+            wallet
+                .received_signed_txs
+                .contains_key(&wallet.get_receive_dir(&transfer))
+        );
+        assert!(!sent(&paths));
+
+        paths.lock().unwrap().clear();
+        let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+        assert_eq!(
+            res[&idx],
+            RefreshedTransfer {
+                updated_status: None,
+                failure: None,
+            }
+        );
+        assert!(sent(&paths));
     }
 
     #[test]
@@ -15094,6 +19000,9 @@ mod send_end_tests {
         assert!(!check());
         // past the retention deadline, but not beyond the skew margin
         set(now - 1000, now - 200);
+        assert!(!check());
+        // a retention deadline at the end of time
+        set(now - 1000, i64::MAX);
         assert!(!check());
         // past the retention deadline beyond the skew margin
         set(now - 1000, now - 400);
@@ -15282,6 +19191,148 @@ mod send_end_tests {
         assert_receive_rolled_back(&wallet, idx);
     }
 
+    fn set_receive_dir(wallet: &Wallet, batch_idx: i32, dir: &str) {
+        let mut transfer: DbTransferActMod = batch_transfer_row(wallet, batch_idx).into();
+        transfer.receive_dir = ActiveValue::Set(Some(dir.to_string()));
+        wallet.database.update_transfer(&mut transfer).unwrap();
+    }
+
+    fn received_mint(n: u64) -> ReceivedMint {
+        ReceivedMint {
+            opid: format!("opid{n}"),
+            lock_id: s!("lock"),
+            amount: n,
+            before_block: 1,
+            evm_chain_id: 1,
+            bridge_contract: s!("bridge"),
+        }
+    }
+
+    #[test]
+    fn get_received_mint_lists_each_transfer() {
+        let (mut wallet, _) = setup();
+        let rcv_status = TransferStatus::WaitingCounterparty;
+        let i1 = seed_batch(&wallet, &"11".repeat(32), rcv_status, true, None);
+        let i2 = seed_batch(&wallet, &"22".repeat(32), rcv_status, true, None);
+        seed_batch(&wallet, &"44".repeat(32), rcv_status, false, None);
+        set_receive_dir(&wallet, i1, "dir_1");
+        set_receive_dir(&wallet, i2, "dir_2");
+        let (m1, m2) = (received_mint(1), received_mint(2));
+        wallet.received_mints.insert(s!("dir_1"), m1.clone());
+        wallet.received_mints.insert(s!("dir_2"), m2.clone());
+        // the key of the outgoing transfer
+        wallet
+            .received_mints
+            .insert(s!("recipient"), received_mint(3));
+        let mints = |w: &Wallet, rid: &str| w.get_received_mint(rid.to_string()).unwrap();
+
+        assert_eq!(mints(&wallet, "recipient"), vec![m1, m2]);
+        assert!(mints(&wallet, "unknown").is_empty());
+        assert!(mints(&wallet, "dir_1").is_empty());
+    }
+
+    #[test]
+    fn received_data_kept_per_transfer() {
+        let (mut wallet, _) = setup();
+        let server = mockito::Server::new();
+        let expiration = now().unix_timestamp() + 3600;
+        let script = new_script(&mut wallet);
+        let rid = recipient_id_from_script_buf(script, BitcoinNetwork::Regtest);
+        let mut seed = |dir: &str, transfer_id: &str| {
+            let idx = seed_receive_with_consignment(&mut wallet, &server.url(), expiration);
+            let mut transfer: DbTransferActMod = batch_transfer_row(&wallet, idx).into();
+            transfer.recipient_id = ActiveValue::Set(Some(rid.clone()));
+            transfer.receive_dir = ActiveValue::Set(Some(dir.to_string()));
+            wallet.database.update_transfer(&mut transfer).unwrap();
+            let consignment = wallet.received_consignments.remove("recipient").unwrap();
+            wallet
+                .received_consignments
+                .insert(dir.to_string(), consignment);
+            let mut meta = wallet
+                .received_consignment_meta
+                .remove("recipient")
+                .unwrap();
+            meta.transfer_id = Some(transfer_id.to_string());
+            wallet
+                .received_consignment_meta
+                .insert(dir.to_string(), meta);
+            idx
+        };
+        let i1 = seed("dir_1", "transfer_1");
+        let i2 = seed("dir_2", "transfer_2");
+        wallet
+            .received_consignments
+            .insert(s!("dir_2"), b"other".to_vec());
+        wallet.received_signed_txs.insert(s!("dir_2"), vec![2]);
+        // the digest does not match, so the locks are ignored
+        wallet
+            .pending_mint_locks
+            .insert(s!("dir_2"), pending_mint_locks());
+        // a known mint gets no NACK
+        let (m1, m2) = (received_mint(1), received_mint(2));
+        wallet.received_mints.insert(s!("dir_1"), m1.clone());
+        wallet.received_mints.insert(s!("dir_2"), m2.clone());
+        assert_eq!(
+            wallet.get_received_mint(rid.clone()).unwrap(),
+            vec![m1, m2.clone()]
+        );
+        let wait = |wallet: &mut Wallet, idx: i32| {
+            let db_data = wallet.database.get_db_data(false).unwrap();
+            let bt = db_data
+                .batch_transfers
+                .iter()
+                .find(|bt| bt.idx == idx)
+                .unwrap()
+                .clone();
+            block_on(wallet._wait_consignment_async(&bt, &db_data)).unwrap();
+        };
+
+        // the refusal of one transfer keeps the data of the other
+        wait(&mut wallet, i1);
+        assert_eq!(status(&wallet, i1), TransferStatus::Failed);
+        assert_eq!(
+            batch_transfer_row(&wallet, i1).proxy_transfer_id,
+            Some(s!("transfer_1"))
+        );
+        assert!(!wallet.received_consignments.contains_key("dir_1"));
+        assert!(!wallet.received_consignment_meta.contains_key("dir_1"));
+        assert_eq!(wallet.received_consignments["dir_2"], b"other");
+        assert_eq!(
+            wallet.received_consignment_meta["dir_2"].transfer_id,
+            Some(s!("transfer_2"))
+        );
+        assert!(wallet.received_signed_txs.contains_key("dir_2"));
+        assert!(wallet.pending_mint_locks.contains_key("dir_2"));
+        assert_eq!(status(&wallet, i2), TransferStatus::WaitingCounterparty);
+        assert_eq!(batch_transfer_row(&wallet, i2).proxy_transfer_id, None);
+        assert_eq!(wallet.get_received_mint(rid.clone()).unwrap(), vec![m2]);
+
+        wait(&mut wallet, i2);
+        assert_eq!(status(&wallet, i2), TransferStatus::Failed);
+        assert_eq!(
+            batch_transfer_row(&wallet, i2).proxy_transfer_id,
+            Some(s!("transfer_2"))
+        );
+        assert!(!wallet.received_consignments.contains_key("dir_2"));
+        assert!(!wallet.received_consignment_meta.contains_key("dir_2"));
+        assert!(!wallet.received_signed_txs.contains_key("dir_2"));
+        assert!(!wallet.pending_mint_locks.contains_key("dir_2"));
+        assert!(wallet.get_received_mint(rid.clone()).unwrap().is_empty());
+
+        // a transfer with no receive dir keeps its data under its raw recipient ID
+        let mut transfer = batch_transfer_row(&wallet, i2);
+        transfer.receive_dir = None;
+        assert_eq!(wallet.get_receive_dir(&transfer), rid);
+        // data under the normalized recipient ID belongs to no transfer
+        let normalized = wallet.normalize_recipient_id(&rid);
+        assert_ne!(normalized, rid);
+        wallet
+            .received_signed_txs
+            .insert(normalized.clone(), vec![3]);
+        wallet.clear_received_data(&transfer);
+        assert!(wallet.received_signed_txs.contains_key(&normalized));
+    }
+
     #[test]
     fn fail_transfers_expired_send_with_failing_ack() {
         let (mut wallet, online) = setup_at(&fake_esplora(esplora_route(None)));
@@ -15327,6 +19378,222 @@ mod send_end_tests {
         assert_eq!(status(&wallet, all), TransferStatus::Failed);
     }
 
+    // an issuance does not use the inputs of a pending send
+    #[test]
+    fn no_issue_on_pending_send() {
+        let nia_ifa_wallet = || {
+            let tw = make_test_wallet();
+            let mut wd = tw.get_wallet_data();
+            wd.supported_schemas = vec![AssetSchema::Nia, AssetSchema::Ifa];
+            Wallet::build(wd, tw.get_keys()).unwrap()
+        };
+        let txos_of = |w: &Wallet, asset_id: &str| -> HashSet<i32> {
+            asset_colorings(w, asset_id)
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect()
+        };
+        let txid = "11".repeat(32);
+        let issue_nia =
+            |w: &Wallet, amount| w.issue_asset_nia(s!("NIA"), s!("Nia"), 0, vec![amount]);
+        let issue_ifa = |w: &Wallet, amount, inflation: Vec<u64>| {
+            w.issue_asset_ifa(
+                s!("IFA"),
+                s!("Ifa"),
+                0,
+                vec![amount],
+                inflation,
+                None,
+                false,
+                None,
+                false,
+            )
+        };
+
+        // NIA
+        let w = nia_ifa_wallet();
+        let vout0 = seed_txo(&w, &txid, 0);
+        let asset_1 = issue_nia(&w, 1000).unwrap().asset_id;
+        assert_eq!(txos_of(&w, &asset_1), HashSet::from([vout0]));
+        let batch = pending_send_on(&w, &[(vout0, Assignment::Fungible(1000))]);
+        assert!(matches!(
+            issue_nia(&w, 2000),
+            Err(Error::InsufficientAllocationSlots)
+        ));
+        let vout1 = seed_txo(&w, &txid, 1);
+        let asset_2 = issue_nia(&w, 2000).unwrap().asset_id;
+        assert_eq!(txos_of(&w, &asset_2), HashSet::from([vout1]));
+        confirm(&w, batch, &[vout0]);
+        let asset_3 = issue_nia(&w, 3000).unwrap().asset_id;
+        assert!(!txos_of(&w, &asset_3).contains(&vout0));
+
+        // IFA, with the fungible and the inflation inputs pending
+        let w = nia_ifa_wallet();
+        seed_txo(&w, &txid, 0);
+        seed_txo(&w, &txid, 1);
+        let asset_1 = issue_ifa(&w, 1000, vec![500]).unwrap().asset_id;
+        let inputs = asset_colorings(&w, &asset_1);
+        assert_eq!(txos_of(&w, &asset_1).len(), 2);
+        let mut assignments: Vec<Assignment> = inputs.iter().map(|(_, a)| a.clone()).collect();
+        assignments.sort_by_key(|a| a.main_amount());
+        assert_eq!(
+            assignments,
+            vec![Assignment::InflationRight(500), Assignment::Fungible(1000)]
+        );
+        let batch = pending_send_on(&w, &inputs);
+        assert!(matches!(
+            issue_ifa(&w, 2000, vec![]),
+            Err(Error::InsufficientAllocationSlots)
+        ));
+        let vout2 = seed_txo(&w, &txid, 2);
+        let asset_2 = issue_ifa(&w, 2000, vec![]).unwrap().asset_id;
+        assert_eq!(txos_of(&w, &asset_2), HashSet::from([vout2]));
+        let input_txos: Vec<i32> = inputs.iter().map(|(t, _)| *t).collect();
+        confirm(&w, batch, &input_txos);
+        let asset_3 = issue_ifa(&w, 3000, vec![]).unwrap().asset_id;
+        assert_eq!(txos_of(&w, &asset_3), HashSet::from([vout2]));
+
+        // CFA and UDA, with a NIA input pending
+        let tw = make_test_wallet();
+        let mut wd = tw.get_wallet_data();
+        wd.supported_schemas = vec![AssetSchema::Nia, AssetSchema::Cfa, AssetSchema::Uda];
+        let w = Wallet::build(wd, tw.get_keys()).unwrap();
+        let issue_cfa = |w: &Wallet| w.issue_asset_cfa(s!("Cfa"), None, 0, vec![1000], None);
+        let issue_uda = |w: &Wallet| w.issue_asset_uda(s!("UDA"), s!("Uda"), None, 0, None, vec![]);
+        let vout0 = seed_txo(&w, &txid, 0);
+        issue_nia(&w, 1000).unwrap();
+        let batch = pending_send_on(&w, &[(vout0, Assignment::Fungible(1000))]);
+        assert!(matches!(
+            issue_cfa(&w),
+            Err(Error::InsufficientAllocationSlots)
+        ));
+        assert!(matches!(
+            issue_uda(&w),
+            Err(Error::InsufficientAllocationSlots)
+        ));
+        let vout1 = seed_txo(&w, &txid, 1);
+        let cfa = issue_cfa(&w).unwrap().asset_id;
+        assert_eq!(txos_of(&w, &cfa), HashSet::from([vout1]));
+        confirm(&w, batch, &[vout0]);
+        let uda = issue_uda(&w).unwrap().asset_id;
+        assert_eq!(txos_of(&w, &uda), HashSet::from([vout1]));
+    }
+
+    // An outgoing batch of two proxy recipients: `transfer` and `second`.
+    fn seed_two_recipients(
+        wallet: &Wallet,
+        txid: &str,
+        status: TransferStatus,
+        expiration: Option<i64>,
+        sender_proxy: &str,
+    ) -> i32 {
+        let idx = seed_outgoing(wallet, txid, status, expiration, None, sender_proxy, None);
+        let first = batch_transfer_row(wallet, idx);
+        let second = wallet
+            .database
+            .set_transfer(DbTransferActMod {
+                asset_transfer_idx: ActiveValue::Set(first.asset_transfer_idx),
+                incoming: ActiveValue::Set(false),
+                recipient_id: ActiveValue::Set(Some(s!("second"))),
+                proxy_transfer_id: ActiveValue::Set(Some(s!("second"))),
+                consignment_hash: ActiveValue::Set(Some("00".repeat(32))),
+                recipient_pubkey: ActiveValue::Set(Some(recipient_pubkey())),
+                ..Default::default()
+            })
+            .unwrap();
+        wallet
+            .save_sender_transport_endpoint(second, sender_proxy)
+            .unwrap();
+        idx
+    }
+
+    // a batch that waits for some ACKs can be failed
+    #[test]
+    fn fail_transfers_fails_partially_acked_batch() {
+        let expiration = Some(now().unix_timestamp() + 1000);
+        for (txid, ack_body, expected) in [
+            ("11".repeat(32), ACK_GET_EMPTY.to_string(), vec![None, None]),
+            (
+                "22".repeat(32),
+                ack_get_body(RECIPIENT_SEED, true),
+                vec![Some(true), None],
+            ),
+        ] {
+            let (mut wallet, online) = setup_at(&fake_esplora(esplora_route(None)));
+            let mut server = mockito::Server::new();
+            let _ack = rpc_mock(&mut server, "ack.get", &ack_body);
+            let _clean = rpc_mock(&mut server, "ack.clean", TRUE_BODY);
+            let idx = seed_two_recipients(
+                &wallet,
+                &txid,
+                TransferStatus::WaitingCounterparty,
+                expiration,
+                &server.url(),
+            );
+
+            let res = block_on(wallet.fail_transfers(online, Some(idx), false, true));
+
+            assert_eq!(res, Ok(true));
+            assert_eq!(status(&wallet, idx), TransferStatus::Failed);
+            let acks: Vec<Option<bool>> = wallet
+                .database
+                .iter_transfers()
+                .unwrap()
+                .into_iter()
+                .map(|t| t.ack)
+                .collect();
+            assert_eq!(acks, expected);
+        }
+    }
+
+    // a batch whose TX waits for confirmations cannot be failed
+    #[test]
+    fn fail_transfers_refuses_confirming_batch() {
+        let (mut wallet, online) = setup_at(&fake_esplora(esplora_route(None)));
+        let server = mockito::Server::new();
+        let idx = seed_two_recipients(
+            &wallet,
+            &"11".repeat(32),
+            TransferStatus::WaitingConfirmations,
+            Some(now().unix_timestamp() + 1000),
+            &server.url(),
+        );
+
+        let res = block_on(wallet.fail_transfers(online, Some(idx), false, true));
+
+        assert_eq!(res, Err(Error::CannotFailBatchTransfer));
+        assert_eq!(status(&wallet, idx), TransferStatus::WaitingConfirmations);
+    }
+
+    // deleting a failed batch deletes all its transfers
+    #[test]
+    fn delete_transfers_deletes_whole_batch() {
+        let (wallet, _) = setup();
+        seed_batch(
+            &wallet,
+            &"11".repeat(32),
+            TransferStatus::Settled,
+            true,
+            None,
+        );
+        let kept = wallet.database.get_db_data(false).unwrap();
+        let idx = seed_two_recipients(
+            &wallet,
+            &"22".repeat(32),
+            TransferStatus::Failed,
+            None,
+            "http://127.0.0.1:1",
+        );
+        assert_eq!(wallet.database.iter_batch_transfers().unwrap().len(), 2);
+
+        assert_eq!(wallet.delete_transfers(Some(idx), false), Ok(true));
+
+        let after = wallet.database.get_db_data(false).unwrap();
+        assert_eq!(after.batch_transfers, kept.batch_transfers);
+        assert_eq!(after.asset_transfers, kept.asset_transfers);
+        assert_eq!(after.transfers, kept.transfers);
+    }
+
     #[test]
     fn fail_transfers_expired_receive_with_failing_ack() {
         for all in [false, true] {
@@ -15367,8 +19634,18 @@ mod send_end_tests {
     // the ACKs stored by the refresh tell that the TX was released
     #[test]
     fn fail_transfers_keeps_acks_of_a_failed_broadcast() {
-        for rejection in ["", "min relay fee not met"] {
-            let (psbt, txid) = dummy_psbt();
+        let (psbt, txid) = dummy_psbt();
+        for (rejection, expected) in [
+            ("", None),
+            (
+                "min relay fee not met",
+                Some(Error::MinFeeNotMet { txid: txid.clone() }),
+            ),
+            (
+                "Fee exceeds maximum configured by user (maxfeerate)",
+                Some(Error::MaxFeeExceeded { txid: txid.clone() }),
+            ),
+        ] {
             let route = esplora_route(None);
             let url = fake_esplora(move |path| {
                 if path.ends_with("/tx") {
@@ -15390,24 +19667,39 @@ mod send_end_tests {
                 None,
             );
             wallet.transfer_artifacts.insert(
-                txid,
+                txid.clone(),
                 TransferArtifacts {
                     signed_tx: Some(raw_tx(&psbt)),
                     ..artifacts(BTreeMap::new())
                 },
             );
 
-            let res = block_on(wallet.fail_transfers(online, None, false, true));
+            let res = block_on(wallet.fail_transfers(online.clone(), None, false, true));
 
             assert_eq!(res, Ok(false));
             assert_eq!(status(&wallet, idx), TransferStatus::WaitingCounterparty);
             assert_eq!(batch_transfer_row(&wallet, idx).ack, Some(true));
+            let Some(expected) = expected else {
+                continue;
+            };
+            let res = block_on(wallet.fail_transfers(online.clone(), Some(idx), false, true));
+            assert_eq!(res, Err(Error::CannotFailBatchTransfer));
+
+            // the refresh reports the fee error and keeps the status
+            let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+            assert_eq!(
+                res[&idx],
+                RefreshedTransfer {
+                    updated_status: None,
+                    failure: Some(expected),
+                }
+            );
         }
     }
 
-    // the refresh fails a send that lost its signed TX, and the fail must not be rolled back
+    // a send that lost its signed TX keeps waiting: the call returns the read error
     #[test]
-    fn fail_transfers_fails_a_send_missing_its_signed_tx() {
+    fn fail_transfers_keeps_a_send_missing_its_signed_tx() {
         let (_, txid) = dummy_psbt();
         let (mut wallet, online) = setup_at(&fake_esplora(esplora_route(None)));
         let mut server = mockito::Server::new();
@@ -15423,96 +19715,241 @@ mod send_end_tests {
             &server.url(),
             None,
         );
+        let before = last_operation(&wallet);
 
         let res = block_on(wallet.fail_transfers(online.clone(), Some(idx), false, true));
 
-        assert!(matches!(res, Err(Error::MissingTransferArtifacts { .. })));
-        assert_eq!(status(&wallet, idx), TransferStatus::Failed);
-        assert!(last_operation(&wallet).is_some());
+        assert_eq!(res, Err(Error::MissingTransferArtifacts { txid }));
+        assert_eq!(status(&wallet, idx), status_before);
+        let row = batch_transfer_row(&wallet, idx);
+        assert_eq!((row.ack, row.ack_signature), (None, None));
+        assert_eq!(last_operation(&wallet), before);
 
-        // a refresh keeps this fail too
+        let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+
+        assert_eq!(res[&idx].updated_status, None);
+        assert!(matches!(
+            res[&idx].failure,
+            Some(Error::MissingTransferArtifacts { .. })
+        ));
+        assert_eq!(status(&wallet, idx), status_before);
+        let row = batch_transfer_row(&wallet, idx);
+        assert_eq!((row.ack, row.ack_signature), (None, None));
+    }
+
+    // an expired send with every ACK and no TX on chain cannot be failed: the ACKs stay
+    #[test]
+    fn fail_transfers_denies_an_expired_send_missing_its_signed_tx() {
+        let (_, txid) = dummy_psbt();
+        let (mut wallet, online) = setup_at(&fake_esplora(esplora_route(None)));
+        let mut server = mockito::Server::new();
+        let _ack = rpc_mock(&mut server, "ack.get", &ack_get_body(RECIPIENT_SEED, true));
+        let expiration = Some(now().unix_timestamp() - PROXY_CLOCK_SKEW_MARGIN_SECS as i64 - 1);
         let idx = seed_outgoing(
             &wallet,
-            &"22".repeat(32),
-            status_before,
+            &txid,
+            TransferStatus::WaitingCounterparty,
             expiration,
             None,
             &server.url(),
             None,
         );
+        set_invoice_expiration(&wallet, idx, now().unix_timestamp() + 1000);
 
-        let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+        let res = block_on(wallet.fail_transfers(online, Some(idx), false, true));
 
-        assert_eq!(res[&idx].updated_status, Some(TransferStatus::Failed));
-        assert!(matches!(
-            res[&idx].failure,
-            Some(Error::MissingTransferArtifacts { .. })
-        ));
-        assert_eq!(status(&wallet, idx), TransferStatus::Failed);
+        assert_eq!(res, Err(Error::CannotFailBatchTransfer));
+        assert_eq!(status(&wallet, idx), TransferStatus::WaitingCounterparty);
+        let row = batch_transfer_row(&wallet, idx);
+        assert_eq!(row.ack, Some(true));
+        assert!(row.ack_signature.is_some());
     }
 
-    // a witness receive whose consignment is refused releases the TXO that paid it
+    // a recipient broadcast the TX: the broadcast reads the missing TX and the call rolls back
     #[test]
-    fn refusing_a_consignment_clears_pending_witness_txo() {
-        let (mut wallet, online) = setup();
+    fn fail_transfers_rolls_back_a_send_broadcast_without_its_signed_tx() {
+        let (psbt, txid) = dummy_psbt();
+        let (mut wallet, online) = setup_at(&fake_esplora(esplora_route(Some(raw_tx(&psbt)))));
         let mut server = mockito::Server::new();
-        let _ack = rpc_mock(
-            &mut server,
-            "ack.post",
-            r#"{"jsonrpc":"2.0","id":null,"result":{"result":true}}"#,
-        );
-        let idx = seed_receive_with_consignment(
-            &mut wallet,
+        let _ack = rpc_mock(&mut server, "ack.get", &ack_get_body(RECIPIENT_SEED, true));
+        let expiration = Some(now().unix_timestamp() - PROXY_CLOCK_SKEW_MARGIN_SECS as i64 - 1);
+        let idx = seed_outgoing(
+            &wallet,
+            &txid,
+            TransferStatus::WaitingCounterparty,
+            expiration,
+            None,
             &server.url(),
-            now().unix_timestamp() + 3600,
+            None,
         );
-        let script = new_script(&mut wallet);
-        let rid = recipient_id_from_script_buf(script.clone(), BitcoinNetwork::Regtest);
-        let mut transfer: DbTransferActMod = batch_transfer_row(&wallet, idx).into();
-        transfer.recipient_type = ActiveValue::Set(Some(RecipientTypeFull::Witness { vout: None }));
-        transfer.recipient_id = ActiveValue::Set(Some(rid.clone()));
-        wallet.database.update_transfer(&mut transfer).unwrap();
-        let consignment = wallet.received_consignments.remove("recipient").unwrap();
-        wallet
-            .received_consignments
-            .insert(rid.clone(), consignment);
-        let meta = wallet
-            .received_consignment_meta
-            .remove("recipient")
-            .unwrap();
-        wallet.received_consignment_meta.insert(rid.clone(), meta);
-        wallet
-            .received_signed_txs
-            .insert(rid.clone(), raw_tx(&dummy_psbt().0));
-        wallet
-            .pending_mint_locks
-            .insert(rid.clone(), pending_mint_locks());
-        let txid = apply_tx_paying(&mut wallet, &[script]);
-        let paid_txo = seed_pending_witness_txo(&wallet, &txid, 0);
-        let unrelated_txo = seed_pending_witness_txo(&wallet, &"22".repeat(32), 0);
-        let kept = |w: &Wallet| {
-            [
-                w.received_consignments.contains_key(&rid),
-                w.received_consignment_meta.contains_key(&rid),
-                w.received_signed_txs.contains_key(&rid),
-                w.pending_mint_locks.contains_key(&rid),
-            ]
-        };
+        set_invoice_expiration(&wallet, idx, now().unix_timestamp() + 1000);
+        let before = last_operation(&wallet);
 
-        // a failed refresh restores the data it cleared
-        block_on(assert_no_partial_change(
-            &mut wallet,
-            "refresh",
-            0,
-            async |w| w.refresh(online.clone(), None, vec![], true).await,
-        ));
-        assert_eq!(kept(&wallet), [true; 4]);
+        let res = block_on(wallet.fail_transfers(online, Some(idx), false, true));
+
+        assert_eq!(res, Err(Error::MissingTransferArtifacts { txid }));
+        assert_eq!(status(&wallet, idx), TransferStatus::WaitingCounterparty);
+        let row = batch_transfer_row(&wallet, idx);
+        assert_eq!((row.ack, row.ack_signature), (None, None));
+        assert_eq!(last_operation(&wallet), before);
+    }
+
+    // the spent check of a released send reads its signed TX: a missing or bad one is an error
+    #[test]
+    fn refresh_errs_when_spent_check_has_no_signed_tx() {
+        let (_, txid) = dummy_psbt();
+        let (mut wallet, online) = setup_at(&fake_esplora(esplora_route(None)));
+        let mut server = mockito::Server::new();
+        let _ack = rpc_mock(&mut server, "ack.get", &ack_get_body(RECIPIENT_SEED, true));
+        let now = now().unix_timestamp();
+        let idx = seed_outgoing(
+            &wallet,
+            &txid,
+            TransferStatus::WaitingCounterparty,
+            Some(now + 1000),
+            None,
+            &server.url(),
+            None,
+        );
+        set_invoice_expiration(&wallet, idx, now - 1000);
+
+        let res = block_on(wallet.refresh(online.clone(), None, vec![], true)).unwrap();
+
+        assert_eq!(res[&idx].updated_status, None);
+        assert_eq!(
+            res[&idx].failure,
+            Some(Error::MissingTransferArtifacts { txid: txid.clone() })
+        );
+        assert_eq!(status(&wallet, idx), TransferStatus::WaitingCounterparty);
+
+        wallet.transfer_artifacts.insert(
+            txid,
+            TransferArtifacts {
+                signed_tx: Some(vec![0]),
+                ..artifacts(BTreeMap::new())
+            },
+        );
+
         let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
 
-        assert_eq!(res[&idx].updated_status, Some(TransferStatus::Failed));
-        assert_eq!(kept(&wallet), [false; 4]);
-        assert!(!pending_witness(&wallet, paid_txo));
-        assert!(pending_witness(&wallet, unrelated_txo));
+        assert_eq!(res[&idx].updated_status, None);
+        assert!(matches!(
+            &res[&idx].failure,
+            Some(Error::Internal { details }) if details.starts_with("invalid signed TX")
+        ));
+        assert_eq!(status(&wallet, idx), TransferStatus::WaitingCounterparty);
+    }
+
+    #[test]
+    fn broadcast_received_tx_rejects_bad_base64() {
+        let (mut wallet, _) = setup();
+        let script = wallet
+            .bdk_wallet
+            .reveal_next_address(KeychainKind::External)
+            .script_pubkey();
+        let idx = seed_witness_receive(
+            &wallet,
+            &"44".repeat(32),
+            TransferStatus::WaitingCounterparty,
+            Some(0),
+            &script,
+        );
+        let transfer = batch_transfer_row(&wallet, idx);
+        let pk_hex = hex::encode(recipient_pubkey());
+
+        let res = block_on(wallet.broadcast_received_tx(
+            &transfer,
+            "!",
+            &"00".repeat(32),
+            &pk_hex,
+            &[1; 32],
+            false,
+        ));
+
+        assert!(
+            matches!(&res, Err(Error::Internal { details }) if details.starts_with("Base64 decode error")),
+            "{res:?}"
+        );
+    }
+
+    // A refused witness consignment releases the TXO that paid it.
+    // A shared script is not released.
+    #[test]
+    fn refusing_a_consignment_clears_pending_witness_txo() {
+        // (reusable invoice, shared address)
+        for (reusable, shared) in [(false, false), (true, true), (false, true)] {
+            let (mut wallet, online) = setup();
+            let mut server = mockito::Server::new();
+            let _ack = rpc_mock(
+                &mut server,
+                "ack.post",
+                r#"{"jsonrpc":"2.0","id":null,"result":{"result":true}}"#,
+            );
+            let idx = seed_receive_with_consignment(
+                &mut wallet,
+                &server.url(),
+                now().unix_timestamp() + 3600,
+            );
+            let script = new_script(&mut wallet);
+            let rid = recipient_id_from_script_buf(script.clone(), BitcoinNetwork::Regtest);
+            let mut transfer: DbTransferActMod = batch_transfer_row(&wallet, idx).into();
+            transfer.recipient_type =
+                ActiveValue::Set(Some(RecipientTypeFull::Witness { vout: None }));
+            transfer.recipient_id = ActiveValue::Set(Some(rid.clone()));
+            wallet.database.update_transfer(&mut transfer).unwrap();
+            let key = if shared {
+                wallet.normalize_recipient_id(&rid)
+            } else {
+                rid.clone()
+            };
+            if reusable {
+                link_invoice(&wallet, idx, 2, now().unix_timestamp() + 3600);
+            }
+            if shared {
+                set_receive_dir(&wallet, idx, &key);
+            }
+            let consignment = wallet.received_consignments.remove("recipient").unwrap();
+            wallet
+                .received_consignments
+                .insert(key.clone(), consignment);
+            let meta = wallet
+                .received_consignment_meta
+                .remove("recipient")
+                .unwrap();
+            wallet.received_consignment_meta.insert(key.clone(), meta);
+            wallet
+                .received_signed_txs
+                .insert(key.clone(), raw_tx(&dummy_psbt().0));
+            wallet
+                .pending_mint_locks
+                .insert(key.clone(), pending_mint_locks());
+            let txid = apply_tx_paying(&mut wallet, &[script]);
+            let paid_txo = seed_pending_witness_txo(&wallet, &txid, 0);
+            let unrelated_txo = seed_pending_witness_txo(&wallet, &"22".repeat(32), 0);
+            let kept = |w: &Wallet| {
+                [
+                    w.received_consignments.contains_key(&key),
+                    w.received_consignment_meta.contains_key(&key),
+                    w.received_signed_txs.contains_key(&key),
+                    w.pending_mint_locks.contains_key(&key),
+                ]
+            };
+
+            // A failed refresh restores the data it cleared.
+            block_on(assert_no_partial_change(
+                &mut wallet,
+                "refresh",
+                0,
+                async |w| w.refresh(online.clone(), None, vec![], true).await,
+            ));
+            assert_eq!(kept(&wallet), [true; 4]);
+            let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+
+            assert_eq!(res[&idx].updated_status, Some(TransferStatus::Failed));
+            assert_eq!(kept(&wallet), [false; 4]);
+            assert_eq!(pending_witness(&wallet, paid_txo), shared);
+            assert!(pending_witness(&wallet, unrelated_txo));
+        }
     }
 
     #[test]
@@ -15532,9 +19969,26 @@ mod send_end_tests {
         let txid = apply_tx_paying(&mut wallet, &[script]);
         let script_txo = seed_pending_witness_txo(&wallet, &txid, 0);
 
+        // A shared script stays flagged.
+        let script = new_script(&mut wallet);
+        let reusable = seed_witness_receive(&wallet, "", status_before, None, &script);
+        link_invoice(&wallet, reusable, 2, now().unix_timestamp() + 3600);
+        set_receive_dir(&wallet, reusable, "dir");
+        let txid = apply_tx_paying(&mut wallet, &[script]);
+        let shared_txo = seed_pending_witness_txo(&wallet, &txid, 0);
+
+        // A reused address stays flagged while another receive on it is pending.
+        let script = new_script(&mut wallet);
+        let reused = seed_witness_receive(&wallet, "", status_before, None, &script);
+        let pending = seed_witness_receive(&wallet, "", status_before, None, &script);
+        set_receive_dir(&wallet, reused, "dir_a");
+        set_receive_dir(&wallet, pending, "dir_b");
+        let txid = apply_tx_paying(&mut wallet, &[script]);
+        let reused_txo = seed_pending_witness_txo(&wallet, &txid, 0);
+
         let unrelated_txo = seed_pending_witness_txo(&wallet, &"22".repeat(32), 0);
 
-        for idx in [by_outpoint, by_script] {
+        for idx in [by_outpoint, by_script, reusable, reused] {
             let batch_transfer = wallet
                 .database
                 .iter_batch_transfers()
@@ -15547,7 +20001,16 @@ mod send_end_tests {
 
         assert!(!pending_witness(&wallet, outpoint_txo));
         assert!(!pending_witness(&wallet, script_txo));
+        assert!(pending_witness(&wallet, shared_txo));
+        assert!(pending_witness(&wallet, reused_txo));
         assert!(pending_witness(&wallet, unrelated_txo));
+    }
+
+    fn watched(pending: bool) -> WatchedWitnessScript {
+        WatchedWitnessScript {
+            pending,
+            shared: false,
+        }
     }
 
     fn set_pending_witness_scripts(wallet: &Wallet, scripts: &[&ScriptBuf]) {
@@ -15581,6 +20044,331 @@ mod send_end_tests {
             .into_iter()
             .map(|s| s.script)
             .collect()
+    }
+
+    // Make the wallet know an unconfirmed TX that spends `prev` and pays 1000 sat to each script.
+    fn pay_from(
+        wallet: &mut Wallet,
+        prev: OutPoint,
+        scripts: &[ScriptBuf],
+        last_seen: u64,
+    ) -> Txid {
+        let tx = BdkTransaction {
+            version: BdkTxVersion::TWO,
+            lock_time: BdkLockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: prev,
+                ..Default::default()
+            }],
+            output: scripts
+                .iter()
+                .map(|script| TxOut {
+                    value: BdkAmount::from_sat(1000),
+                    script_pubkey: script.clone(),
+                })
+                .collect(),
+        };
+        let txid = tx.compute_txid();
+        let tx = sign_tx(wallet, tx);
+        wallet.bdk_wallet.apply_unconfirmed_txs([(tx, last_seen)]);
+        txid
+    }
+
+    // An unconfirmed TX from outside the wallet. A distinct `prev` per TX avoids conflicts.
+    fn incoming(wallet: &mut Wallet, prev: u8, scripts: &[ScriptBuf], last_seen: u64) -> Txid {
+        let prev = OutPoint::new(Txid::from_byte_array([prev; 32]), 0);
+        pay_from(wallet, prev, scripts, last_seen)
+    }
+
+    fn vanilla_script(wallet: &mut Wallet) -> ScriptBuf {
+        wallet
+            .bdk_wallet
+            .reveal_next_address(KeychainKind::Internal)
+            .address
+            .script_pubkey()
+    }
+
+    // Confirm a TX of the wallet at the chain tip.
+    fn confirm_tx(wallet: &mut Wallet, txid: Txid) {
+        use bdk_wallet::chain::{ConfirmationBlockTime, TxUpdate};
+        let anchor = ConfirmationBlockTime {
+            block_id: wallet.bdk_wallet.local_chain().tip().block_id(),
+            confirmation_time: 1,
+        };
+        let mut tx_update = TxUpdate::default();
+        tx_update.anchors.insert((anchor, txid));
+        wallet
+            .bdk_wallet
+            .apply_update(bdk_wallet::Update {
+                tx_update,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    // A confirmed vanilla output of the wallet.
+    fn confirmed_vanilla(wallet: &mut Wallet) -> OutPoint {
+        let script = vanilla_script(wallet);
+        let txid = incoming(wallet, 8, &[script], 1);
+        confirm_tx(wallet, txid);
+        OutPoint::new(txid, 0)
+    }
+
+    fn db_txo(wallet: &Wallet, txid: Txid, vout: u32) -> Option<DbTxo> {
+        let outpoint = Outpoint {
+            txid: txid.to_string(),
+            vout,
+        };
+        wallet.database.get_txo(&outpoint).unwrap()
+    }
+
+    #[test]
+    fn non_canonical_txs_spks_watched_for_14_days() {
+        let (mut wallet, _) = setup_at(INDEXER_URL);
+        let [c1, c2, c3, c4, c5, c6, c7] = [(); 7].map(|_| new_script(&mut wallet));
+        let v = vanilla_script(&mut wallet);
+        let now = now().unix_timestamp() as u64;
+        let old = now - DROPPED_TX_WATCH_SECS - 10;
+        let t1 = incoming(&mut wallet, 4, &[c1.clone()], 1);
+        let t2 = incoming(&mut wallet, 5, &[c2], old);
+        let t3 = incoming(&mut wallet, 6, &[v.clone()], 1);
+        incoming(&mut wallet, 7, &[c3], 1);
+        // a TX that conflicts with a confirmed TX, and its child
+        confirmed_vanilla(&mut wallet);
+        let conflict = incoming(&mut wallet, 8, &[c4], now);
+        pay_from(&mut wallet, OutPoint::new(conflict, 0), &[c5], now);
+        // a TX replaced by a TX seen later, with no eviction
+        incoming(&mut wallet, 9, &[c6.clone()], now - 10);
+        incoming(&mut wallet, 9, &[c7], now);
+        wallet
+            .bdk_wallet
+            .apply_evicted_txs([(t1, now), (t2, old + 5), (t3, now)]);
+        assert_eq!(
+            wallet.non_canonical_txs_spks(KeychainKind::External),
+            HashSet::from([c1, c6])
+        );
+        assert_eq!(
+            wallet.non_canonical_txs_spks(KeychainKind::Internal),
+            HashSet::from([v])
+        );
+    }
+
+    #[test]
+    fn replaced_tx_txos_dropped_or_marked() {
+        let (mut wallet, _) = setup_at(INDEXER_URL);
+        let [s0, s1, s2, s3, s4, s5] = [(); 6].map(|_| new_script(&mut wallet));
+        let t = incoming(&mut wallet, 4, &[s0, s1, s2.clone(), s3, s4.clone()], 1);
+        let k = incoming(&mut wallet, 7, &[s5], 1);
+        wallet
+            .update_db_colored_txos_from_bdk(false, &HashMap::new())
+            .unwrap();
+        let idx = |vout| db_txo(&wallet, t, vout).unwrap().idx;
+        let (receive, issue, uncolored, spent, shared) = (idx(0), idx(1), idx(2), idx(3), idx(4));
+        for (txo_idx, r#type) in [
+            (receive, ColoringType::Receive),
+            (issue, ColoringType::Receive),
+            (issue, ColoringType::Issue),
+        ] {
+            wallet
+                .database
+                .set_coloring(DbColoringActMod {
+                    txo_idx: ActiveValue::Set(txo_idx),
+                    asset_transfer_idx: ActiveValue::Set(1),
+                    r#type: ActiveValue::Set(r#type),
+                    assignment: ActiveValue::Set(Assignment::Fungible(1)),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        for (txo_idx, pending_witness, spent) in [
+            (uncolored, true, false),
+            (spent, false, true),
+            (shared, true, false),
+        ] {
+            wallet
+                .database
+                .update_txo(DbTxoActMod {
+                    idx: ActiveValue::Set(txo_idx),
+                    pending_witness: ActiveValue::Set(pending_witness),
+                    spent: ActiveValue::Set(spent),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        wallet.bdk_wallet.apply_evicted_txs([(t, 2)]);
+
+        let shared_script = s4.to_hex_string();
+        let shared_entry = WatchedWitnessScript {
+            pending: true,
+            shared: true,
+        };
+        let mut scripts = HashMap::from([(shared_script.clone(), shared_entry)]);
+        wallet.drop_db_txos_of_replaced_txs(&mut scripts).unwrap();
+
+        assert!(!db_txo(&wallet, t, 0).unwrap().exists);
+        assert!(db_txo(&wallet, t, 1).unwrap().exists);
+        assert!(db_txo(&wallet, t, 2).is_none());
+        assert!(db_txo(&wallet, t, 3).is_some());
+        assert!(db_txo(&wallet, t, 4).is_none());
+        let script = s2.to_hex_string();
+        assert!(db_pending_witness_scripts(&wallet).contains(&script));
+        assert_eq!(
+            scripts,
+            HashMap::from([(script, watched(true)), (shared_script, shared_entry)])
+        );
+        assert!(db_txo(&wallet, k, 0).unwrap().exists);
+        assert!(wallet.bdk_dropped_tx(&t.to_string()));
+        assert!(!wallet.bdk_dropped_tx(&k.to_string()));
+        assert!(!wallet.bdk_dropped_tx(&Txid::from_byte_array([9; 32]).to_string()));
+    }
+
+    // A colored sync keeps an unconfirmed spend of a wallet output that has a foreign input only
+    // when the spend is signed and esplora reports the foreign prevout.
+    #[test]
+    fn colored_sync_keeps_only_verified_spends() {
+        for (signed, foreign_prevout, kept) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            let (mut wallet, _) = setup_at(INDEXER_URL);
+            let funded = new_script(&mut wallet);
+            let paid = new_script(&mut wallet);
+            let funding = incoming(&mut wallet, 8, &[funded.clone()], 1);
+            confirm_tx(&mut wallet, funding);
+            let foreign = OutPoint::new(Txid::from_byte_array([5; 32]), 0);
+            let foreign_txout = TxOut {
+                value: BdkAmount::from_sat(5000),
+                script_pubkey: ScriptBuf::new(),
+            };
+            let spend = BdkTransaction {
+                version: BdkTxVersion::TWO,
+                lock_time: BdkLockTime::ZERO,
+                input: [OutPoint::new(funding, 0), foreign]
+                    .map(|previous_output| TxIn {
+                        previous_output,
+                        ..Default::default()
+                    })
+                    .to_vec(),
+                output: vec![TxOut {
+                    value: BdkAmount::from_sat(5500),
+                    script_pubkey: paid.clone(),
+                }],
+            };
+            let spend_txid = spend.compute_txid();
+            let mut psbt = Psbt::from_unsigned_tx(spend).unwrap();
+            psbt.inputs[1].witness_utxo = Some(foreign_txout.clone());
+            if signed {
+                sign_own_inputs(&wallet, &mut psbt);
+            }
+            let spend = psbt.extract_tx_unchecked_fee_rate();
+            let funding_txout = wallet
+                .bdk_wallet
+                .tx_graph()
+                .get_txout(OutPoint::new(funding, 0))
+                .cloned();
+            let prevouts = [funding_txout, foreign_prevout.then_some(foreign_txout)];
+            let vin: Vec<_> = spend
+                .input
+                .iter()
+                .zip(prevouts)
+                .map(|(txin, prevout)| {
+                    serde_json::json!({
+                        "txid": txin.previous_output.txid,
+                        "vout": txin.previous_output.vout,
+                        "prevout": prevout.map(|p| serde_json::json!({
+                            "value": p.value.to_sat(),
+                            "scriptpubkey": p.script_pubkey,
+                        })),
+                        "scriptsig": txin.script_sig,
+                        "witness": txin.witness,
+                        "sequence": txin.sequence.0,
+                        "is_coinbase": false,
+                    })
+                })
+                .collect();
+            let body = serde_json::to_vec(&[serde_json::json!({
+                "txid": spend_txid,
+                "version": spend.version.0,
+                "locktime": spend.lock_time.to_consensus_u32(),
+                "vin": vin,
+                "vout": [{ "value": 5500, "scriptpubkey": paid }],
+                "size": spend.total_size(),
+                "weight": spend.weight().to_wu(),
+                "status": { "confirmed": false },
+                "fee": 1000,
+            })])
+            .unwrap();
+            let hash = <sha256::Hash as Sha256Hash>::hash(paid.as_bytes());
+            let paid_path = format!("/scripthash/{hash:x}/txs");
+            let url = fake_esplora(move |path| {
+                if path == paid_path {
+                    ("200 OK", body.clone())
+                } else {
+                    super::abort_tests::scan_route(path)
+                }
+            });
+            wallet.online_data = Some(OnlineData::for_test(&url));
+
+            let options = SyncOptions {
+                keychain: SyncKeychain::Colored,
+                strategy: SyncStrategy::FullSync,
+            };
+            block_on(wallet.sync_wallet(options, false)).unwrap();
+
+            let msg = format!("signed: {signed}, foreign prevout: {foreign_prevout}");
+            assert_eq!(
+                wallet.bdk_wallet.get_tx(spend_txid).is_some(),
+                kept,
+                "{msg}"
+            );
+            assert_eq!(db_txo(&wallet, spend_txid, 0).is_some(), kept, "{msg}");
+        }
+    }
+
+    #[test]
+    fn sync_evicts_unreported_incoming_txs() {
+        for strategy in [SyncStrategy::FullSync, SyncStrategy::FastSync] {
+            let (mut wallet, _) = setup_at(&fake_esplora(super::abort_tests::scan_route));
+            let c = new_script(&mut wallet);
+            let c2 = new_script(&mut wallet);
+            let v = vanilla_script(&mut wallet);
+            let f = confirmed_vanilla(&mut wallet);
+            let tc = incoming(&mut wallet, 4, &[c.clone()], 1);
+            let tv = incoming(&mut wallet, 6, &[v.clone()], 1);
+            let o = pay_from(&mut wallet, f, &[c2], 1);
+            wallet
+                .update_db_colored_txos_from_bdk(false, &HashMap::new())
+                .unwrap();
+            assert!(db_txo(&wallet, tc, 0).is_some());
+            assert!(db_txo(&wallet, o, 0).is_some());
+
+            for keychain in [
+                SyncKeychain::Colored,
+                SyncKeychain::Vanilla { lookback: 20 },
+            ] {
+                block_on(wallet.sync_wallet(SyncOptions { keychain, strategy }, false)).unwrap();
+            }
+
+            let msg = format!("{strategy:?}");
+            assert!(wallet.bdk_wallet.get_tx(tc).is_none(), "{msg}");
+            assert!(wallet.bdk_wallet.get_tx(tv).is_none(), "{msg}");
+            assert!(wallet.bdk_wallet.get_tx(o).is_some(), "{msg}");
+            assert!(db_txo(&wallet, tc, 0).is_none(), "{msg}");
+            assert!(db_txo(&wallet, o, 0).unwrap().exists, "{msg}");
+            assert!(
+                wallet
+                    .non_canonical_txs_spks(KeychainKind::External)
+                    .contains(&c),
+                "{msg}"
+            );
+            assert!(
+                wallet
+                    .non_canonical_txs_spks(KeychainKind::Internal)
+                    .contains(&v),
+                "{msg}"
+            );
+        }
     }
 
     #[test]
@@ -15625,6 +20413,8 @@ mod send_end_tests {
             output,
         };
         let funding_txid = apply_tx_paying(&mut wallet, &[funded.clone()]);
+        // confirmed, so only the unconfirmed spender makes the sync request `funded`
+        confirm_tx(&mut wallet, Txid::from_str(&funding_txid).unwrap());
         let vanilla_funding = tx(
             OutPoint::new(Txid::from_byte_array([3; 32]), 0),
             vec![TxOut {
@@ -15634,17 +20424,18 @@ mod send_end_tests {
         );
         let vanilla_txid = vanilla_funding.compute_txid();
         // unconfirmed TXs: one spends a colored output, one a vanilla output
-        wallet.bdk_wallet.apply_unconfirmed_txs([
-            (vanilla_funding, 0),
-            (
-                tx(
-                    OutPoint::new(Txid::from_str(&funding_txid).unwrap(), 0),
-                    vec![],
-                ),
-                0,
+        wallet
+            .bdk_wallet
+            .apply_unconfirmed_txs([(vanilla_funding, 0)]);
+        let spends = [
+            tx(
+                OutPoint::new(Txid::from_str(&funding_txid).unwrap(), 0),
+                vec![],
             ),
-            (tx(OutPoint::new(vanilla_txid, 0), vec![]), 0),
-        ]);
+            tx(OutPoint::new(vanilla_txid, 0), vec![]),
+        ]
+        .map(|spend| (sign_tx(&wallet, spend), 0));
+        wallet.bdk_wallet.apply_unconfirmed_txs(spends);
 
         let _ = block_on(wallet.fast_sync(true));
 
@@ -15742,6 +20533,14 @@ mod send_end_tests {
             assert_eq!(call(None, false), Err(Error::OnlineNeeded));
             paths.lock().unwrap().clear();
         }
+        // the vanilla listing checks the online object only when it syncs
+        let other = Online { id: online.id + 1 };
+        assert!(block_on(wallet.list_unspents_vanilla(other.clone(), 0, true)).is_ok());
+        assert!(requested().is_empty());
+        assert_eq!(
+            block_on(wallet.list_unspents_vanilla(other, 0, false)).map(|_| ()),
+            Err(Error::CannotChangeOnline)
+        );
     }
 
     #[test]
@@ -15760,8 +20559,8 @@ mod send_end_tests {
         assert_eq!(
             kept,
             HashMap::from([
-                (recent.to_hex_string(), false),
-                (pending.to_hex_string(), true),
+                (recent.to_hex_string(), watched(false)),
+                (pending.to_hex_string(), watched(true)),
             ])
         );
         assert_eq!(
@@ -15776,7 +20575,10 @@ mod send_end_tests {
             .failed_witness_receive_grace_secs = 0;
         let kept = wallet._reconcile_pending_witness().unwrap();
 
-        assert_eq!(kept, HashMap::from([(pending.to_hex_string(), true)]));
+        assert_eq!(
+            kept,
+            HashMap::from([(pending.to_hex_string(), watched(true))])
+        );
         assert_eq!(
             db_pending_witness_scripts(&wallet),
             HashSet::from([pending.to_hex_string()])
@@ -15829,8 +20631,13 @@ mod send_end_tests {
         .into_iter()
         .enumerate()
         {
-            let txid = format!("{}{}", i + 1, i + 1).repeat(32);
             let script = new_script(&mut wallet);
+            // the last receive has a TXO that BDK knows, so its script can be found
+            let txid = if i == 3 {
+                apply_tx_paying(&mut wallet, std::slice::from_ref(&script))
+            } else {
+                format!("{}{}", i + 1, i + 1).repeat(32)
+            };
             let idx = seed_witness_receive(&wallet, &txid, status, Some(0), &script);
             idxs.push(idx);
             let txo_idx = seed_pending_witness_txo(&wallet, &txid, 0);
@@ -15872,6 +20679,8 @@ mod send_end_tests {
         let txid = apply_tx_paying(&mut wallet, &[failed_script.clone()]);
         let failed_paid_txo = seed_pending_witness_txo(&wallet, &txid, 0);
         scripts.push(failed_script.to_hex_string());
+        // a live reusable invoice keeps the script, but the failed receive decides for its TXO
+        link_invoice(&wallet, idxs[3], 2, now().unix_timestamp() + 100);
         // the update sets the fail time to now for the last two failed receives
         for idx in &idxs[3..] {
             wallet
@@ -15899,9 +20708,15 @@ mod send_end_tests {
         assert_eq!(
             kept,
             HashMap::from([
-                (scripts[0].clone(), true),
-                (scripts[3].clone(), false),
-                (scripts[4].clone(), false),
+                (scripts[0].clone(), watched(true)),
+                (
+                    scripts[3].clone(),
+                    WatchedWitnessScript {
+                        pending: true,
+                        shared: true
+                    }
+                ),
+                (scripts[4].clone(), watched(false)),
             ])
         );
         assert_eq!(
@@ -16097,9 +20912,13 @@ mod send_end_tests {
     fn park_on_safe_height(heights: [Option<u32>; 2]) -> (Wallet, Online, DbBatchTransfer) {
         let txids = ["55".repeat(32), "66".repeat(32)];
         let routes = txids.clone();
+        let raw = raw_tx(&dummy_psbt().0);
         let url = fake_esplora(move |path| {
             if path == "/blocks/tip/height" {
                 return ("200 OK", b"100".to_vec());
+            }
+            if routes.iter().any(|t| path == format!("/tx/{t}/raw")) {
+                return ("200 OK", raw.clone());
             }
             let Some(i) = routes
                 .iter()
@@ -16141,9 +20960,11 @@ mod send_end_tests {
                 sender_pubkey: s!("pk"),
                 consignment_hash: "00".repeat(32),
                 batch: false,
-                unsafe_txids: BTreeSet::from(txids),
             },
         );
+        wallet
+            .received_unsafe_txids
+            .insert(s!("recipient"), BTreeSet::from(txids));
         (wallet, online, batch)
     }
 
@@ -16176,6 +20997,54 @@ mod send_end_tests {
         let res = block_on(wallet.fail_transfers(online, Some(batch.idx), false, true));
         assert_eq!(res, Ok(true));
         assert_eq!(status(&wallet, batch.idx), TransferStatus::Failed);
+    }
+
+    // The resume takes the mode from the transport endpoints of the transfer, not of the invoice.
+    #[test]
+    fn wait_safe_height_mode_follows_the_transfer_endpoints() {
+        let (mut wallet, _online, _) = park_on_safe_height([None, None]);
+        let exp = (now().unix_timestamp() + 3600) as u64;
+        let data = block_on(wallet.witness_receive(
+            None,
+            None,
+            Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
+            exp,
+            vec![],
+            1,
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+        let idx = data.batch_transfer_idx;
+        // the invoice has a transport, the transfer has no transport endpoint
+        let transfer = batch_transfer_row(&wallet, idx);
+        let mut invoice = RgbInvoice::from_str(&data.invoice).unwrap();
+        invoice.transports = vec![RgbTransport::from_str("rpc://127.0.0.1:1/json-rpc").unwrap()];
+        let mut updated: DbTransferActMod = transfer.clone().into();
+        updated.invoice_string = ActiveValue::Set(Some(invoice.to_string()));
+        wallet.database.update_transfer(&mut updated).unwrap();
+        let mut batch = DbBatchTransferActMod {
+            idx: ActiveValue::Set(idx),
+            txid: ActiveValue::Set(Some("44".repeat(32))),
+            status: ActiveValue::Set(TransferStatus::WaitingSafeHeight),
+            ..Default::default()
+        };
+        let batch = wallet.database.update_batch_transfer(&mut batch).unwrap();
+        let dir = wallet.get_receive_dir(&transfer);
+        wallet
+            .received_unsafe_txids
+            .insert(dir.clone(), BTreeSet::new());
+        let consignment = include_bytes!("../../tests/fixtures/inspection/send.rgbc");
+        wallet
+            .received_consignments
+            .insert(dir, consignment.to_vec());
+        let db_data = wallet.database.get_db_data(false).unwrap();
+        let res = block_on(wallet._wait_safe_height_async(&batch, &db_data)).unwrap();
+        let status = res.map(|b| b.status);
+        assert_eq!(status, Some(TransferStatus::WaitingBroadcast));
+        assert_eq!(batch_transfer_row(&wallet, idx).ack, Some(true));
     }
 
     // The listing of every scope is the full listing filtered by that scope.
@@ -16303,36 +21172,6 @@ mod send_end_tests {
             ));
         }
         check_scopes_match_all(&wallet, &[any(), AssetFilter::None]);
-
-        // every consignment path has the RGB binary file extension
-        let issue = seed_batch(&wallet, "i", TransferStatus::Settled, true, None);
-        wallet
-            .database
-            .set_coloring(DbColoringActMod {
-                txo_idx: ActiveValue::Set(seed_txo(&wallet, "i", 0)),
-                asset_transfer_idx: ActiveValue::Set(
-                    batch_transfer_row(&wallet, issue).asset_transfer_idx,
-                ),
-                r#type: ActiveValue::Set(ColoringType::Issue),
-                assignment: ActiveValue::Set(Assignment::Fungible(1)),
-                ..Default::default()
-            })
-            .unwrap();
-        let transfers = wallet
-            .list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
-            .unwrap();
-        for (idx, kind, file) in [
-            (issue, TransferKind::Issuance, "asset.rgb"),
-            (send, TransferKind::Send, "consignment_out.rgb"),
-            (rcv_a, TransferKind::ReceiveWitness, "rcv_compose.rgb"),
-        ] {
-            let transfer = transfers
-                .iter()
-                .find(|t| t.batch_transfer_idx == idx && t.kind == kind)
-                .unwrap();
-            let path = transfer.consignment_path.as_deref().unwrap();
-            assert!(Path::new(path).ends_with(file), "{path}");
-        }
     }
 
     #[test]
@@ -16346,13 +21185,13 @@ mod send_end_tests {
         let mut wallet = make_test_wallet_with_keys(keys.clone());
         wallet.online_data = Some(OnlineData::for_test(INDEXER_URL));
         *wallet.rgb_stock.borrow_mut() = Some(MemStock::default());
-        let input_idx = seed_txo(&wallet, "i", 0);
+        let (_, input) = seed_input(&wallet);
         let map = BTreeMap::from([(
             s!("asset"),
             info_asset(
                 TypeOfTransition::Transfer,
                 vec![recipient("r1", false, true)],
-                HashMap::from([(input_idx, vec![Assignment::Fungible(10)])]),
+                HashMap::from([(input, vec![Assignment::Fungible(10)])]),
             ),
         )]);
         // no outgoing batch exists yet, as after a dry-run begin
@@ -16360,15 +21199,16 @@ mod send_end_tests {
             unsigned_psbt: Some(vec![1, 2, 3]),
             ..batch_info(HashMap::new())
         };
-        let send = wallet
-            ._update_or_save_transfers(
-                s!("t"),
-                &map,
-                &info,
-                TransferStatus::WaitingCounterparty,
-                &HashMap::new(),
-            )
-            .unwrap();
+        let send = block_on(wallet._update_or_save_transfers(
+            s!("t"),
+            &map,
+            &info,
+            TransferStatus::WaitingCounterparty,
+            &HashMap::new(),
+            &[],
+            true,
+        ))
+        .unwrap();
         let script = new_script(&mut wallet);
         let status = TransferStatus::WaitingConfirmations;
         let receive = seed_witness_receive(&wallet, "t", status, Some(0), &script);
@@ -16418,11 +21258,52 @@ mod send_end_tests {
             ],
         );
         seed_txo(&wallet, &txid, 0);
-        seed_txo(&wallet, &txid, 1);
+        let middle = seed_txo(&wallet, &txid, 1);
         let unknown_txid = "3".repeat(64);
         seed_txo(&wallet, &unknown_txid, 0);
+        // the middle TXO is spent and waits for confirmations
+        wallet
+            .database
+            .update_txo(DbTxoActMod {
+                idx: ActiveValue::Set(middle),
+                spent: ActiveValue::Set(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let batch = seed_batch(
+            &wallet,
+            "s",
+            TransferStatus::WaitingConfirmations,
+            false,
+            None,
+        );
+        wallet
+            .database
+            .set_coloring(DbColoringActMod {
+                txo_idx: ActiveValue::Set(middle),
+                asset_transfer_idx: ActiveValue::Set(
+                    batch_transfer_row(&wallet, batch).asset_transfer_idx,
+                ),
+                r#type: ActiveValue::Set(ColoringType::Input),
+                assignment: ActiveValue::Set(Assignment::Fungible(1)),
+                ..Default::default()
+            })
+            .unwrap();
 
         let unspents = block_on(wallet.list_unspents(None, false, true)).unwrap();
+        let colored: Vec<(String, u32)> = unspents
+            .iter()
+            .filter(|u| u.utxo.colorable)
+            .map(|u| (u.utxo.outpoint.txid.clone(), u.utxo.outpoint.vout))
+            .collect();
+        assert_eq!(
+            colored,
+            vec![
+                (txid.clone(), 0),
+                (txid.clone(), 1),
+                (unknown_txid.clone(), 0)
+            ]
+        );
         let index = |txid: &str, vout: u32, colorable: bool| {
             let unspent = unspents
                 .iter()
@@ -16518,6 +21399,27 @@ mod send_end_tests {
         assert_ne!(res[&idx].failure, Some(Error::Aborted));
     }
 
+    // a witness receive, whose consignment cannot be parsed
+    fn seed_witness_consignment(wallet: &mut Wallet, proxy_url: &str, expiration: i64) -> i32 {
+        let receive = seed_receive_with_consignment(wallet, proxy_url, expiration);
+        let rid = recipient_id_from_script_buf(new_script(wallet), BitcoinNetwork::Regtest);
+        let mut transfer: DbTransferActMod = batch_transfer_row(wallet, receive).into();
+        transfer.recipient_type = ActiveValue::Set(Some(RecipientTypeFull::Witness { vout: None }));
+        transfer.recipient_id = ActiveValue::Set(Some(rid.clone()));
+        wallet.database.update_transfer(&mut transfer).unwrap();
+        let key = rid.clone();
+        let consignment = wallet.received_consignments.remove("recipient").unwrap();
+        wallet
+            .received_consignments
+            .insert(key.clone(), consignment);
+        let meta = wallet
+            .received_consignment_meta
+            .remove("recipient")
+            .unwrap();
+        wallet.received_consignment_meta.insert(key, meta);
+        receive
+    }
+
     // The refresh refuses a receive and posts its NACK, then aborts on the next transfer.
     #[test]
     fn abort_after_a_write_keeps_the_refresh_of_an_rgb_send() {
@@ -16530,22 +21432,7 @@ mod send_end_tests {
             r#"{"jsonrpc":"2.0","id":null,"result":{"result":true}}"#,
         );
         let receive =
-            seed_receive_with_consignment(&mut wallet, &post.url(), now().unix_timestamp() + 3600);
-        // a witness receive, whose consignment cannot be parsed
-        let rid = recipient_id_from_script_buf(new_script(&mut wallet), BitcoinNetwork::Regtest);
-        let mut transfer: DbTransferActMod = batch_transfer_row(&wallet, receive).into();
-        transfer.recipient_type = ActiveValue::Set(Some(RecipientTypeFull::Witness { vout: None }));
-        transfer.recipient_id = ActiveValue::Set(Some(rid.clone()));
-        wallet.database.update_transfer(&mut transfer).unwrap();
-        let consignment = wallet.received_consignments.remove("recipient").unwrap();
-        wallet
-            .received_consignments
-            .insert(rid.clone(), consignment);
-        let meta = wallet
-            .received_consignment_meta
-            .remove("recipient")
-            .unwrap();
-        wallet.received_consignment_meta.insert(rid, meta);
+            seed_witness_consignment(&mut wallet, &post.url(), now().unix_timestamp() + 3600);
         let mut get = mockito::Server::new();
         let fire = c.clone();
         let _get = get
@@ -16565,6 +21452,49 @@ mod send_end_tests {
         assert_eq!(res.err(), Some(Error::Aborted));
         assert_eq!(status(&wallet, receive), TransferStatus::Failed);
         assert_eq!(status(&wallet, send), TransferStatus::WaitingCounterparty);
+    }
+
+    // fail_transfers refuses a receive and releases it on the proxy. Then the signal fires.
+    #[test]
+    fn fail_transfers_abort_keeps_the_batches_it_handled() {
+        let c = Arc::new(crate::AbortController::new());
+        let (mut wallet, online) = setup();
+        let mut post = mockito::Server::new();
+        let _post = rpc_mock(
+            &mut post,
+            "ack.post",
+            r#"{"jsonrpc":"2.0","id":null,"result":{"result":true}}"#,
+        );
+        // an aborted call sends no release
+        let release = post
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex(s!(r"transfer\.(retrieved|delete)")))
+            .expect(0)
+            .create();
+        let mut other_post = mockito::Server::new();
+        let fire = c.clone();
+        // the signal fires at the NACK of the second batch
+        let _other_post = other_post
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex(s!("ack.post")))
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |_| {
+                fire.abort();
+                br#"{"jsonrpc":"2.0","id":null,"result":{"result":true}}"#.to_vec()
+            })
+            .create();
+        let expired = now().unix_timestamp() - 3600;
+        let receive = seed_witness_consignment(&mut wallet, &post.url(), expired);
+        let other = seed_witness_consignment(&mut wallet, &other_post.url(), expired);
+
+        let res = block_on(wallet.with_abort(Some(c.signal()), async |w| {
+            w.fail_transfers(online, None, false, true).await
+        }));
+
+        assert_eq!(res.err(), Some(Error::Aborted));
+        release.assert();
+        assert_eq!(status(&wallet, receive), TransferStatus::Failed);
+        assert_eq!(status(&wallet, other), TransferStatus::WaitingCounterparty);
     }
 
     #[test]
@@ -16597,29 +21527,6 @@ mod bfa_tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn mint_pays_requested_follows_the_invoice() {
-        let pays = |requested: Option<Assignment>| mint_pays_requested(requested.as_ref(), 100);
-        for requested in [
-            Some(Assignment::Fungible(100)),
-            Some(Assignment::Fungible(0)),
-            Some(Assignment::Any),
-            None,
-        ] {
-            assert!(pays(requested.clone()), "{requested:?}");
-        }
-        for requested in [
-            Assignment::Fungible(99),
-            Assignment::LinkRight,
-            Assignment::InflationRight(100),
-            Assignment::NonFungible,
-            Assignment::MintRight,
-        ] {
-            assert!(!pays(Some(requested.clone())), "{requested:?}");
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
     fn bfa_known_circulating_supply_kept_when_unread() {
         use crate::api::evm::tests::{block_on, mock_rpc};
         use crate::database::memory_db::{ActiveValue, DbAssetActMod};
@@ -16645,18 +21552,8 @@ mod bfa_tests {
             .unwrap();
         let update = |call_body: Option<&str>| {
             let mut server = mockito::Server::new();
-            let latest = match call_body {
-                Some(_) => r#""result":"0x10""#,
-                None => r#""error":{"code":-32000,"message":"node down"}"#,
-            };
-            let mut mocks = vec![mock_rpc(
-                &mut server,
-                r#"{"method":"eth_blockNumber"}"#,
-                latest,
-            )];
-            if let Some(body) = call_body {
-                mocks.push(mock_rpc(&mut server, r#"{"method":"eth_call"}"#, body));
-            }
+            let body = call_body.unwrap_or(r#""error":{"code":-32000,"message":"node down"}"#);
+            let mocks = [mock_rpc(&mut server, r#"{"method":"eth_call"}"#, body)];
             let res = block_on(wallet._update_bfa_known_circulating_supply(
                 &EvmClient::new(&server.url()),
                 &EvmAddress::default(),
@@ -16858,10 +21755,7 @@ mod bfa_tests {
         wallet.wallet_data.supported_schemas = vec![AssetSchema::Nia, AssetSchema::Ifa];
         let url = "http://127.0.0.1:1";
         wallet.online_data = Some(OnlineData::for_test(url));
-        let online = Online {
-            id: 1,
-            indexer_url: url.to_string(),
-        };
+        let online = Online { id: 1 };
         let ifa = ContractId::copy_from_slice([9; 32]).unwrap().to_string();
         let unrelated = ContractId::copy_from_slice([7; 32]).unwrap().to_string();
         let mislinked = ContractId::copy_from_slice([6; 32]).unwrap().to_string();
@@ -17071,14 +21965,13 @@ mod bfa_tests {
             dag.connect_input(test_opout(parent), test_opout(child).op);
         }
         let check = |opouts: &[u8]| {
-            wallet
-                ._check_dag(
-                    &dag,
-                    &reject,
-                    &allow,
-                    &opouts.iter().map(|b| test_opout(*b)).collect(),
-                )
-                .unwrap()
+            rejected_opouts(
+                &dag,
+                &reject,
+                &allow,
+                &opouts.iter().map(|b| test_opout(*b)).collect(),
+            )
+            .unwrap()
         };
         assert_eq!(check(&[3, 4]), HashSet::from([test_opout(3)]));
         assert_eq!(check(&[5]), HashSet::from([test_opout(5)]));
@@ -17091,6 +21984,86 @@ mod bfa_tests {
             block_on(wallet._get_reject_list_async(&source)),
             Err(Error::NoEvmRpcUrl { chain_id: 31337 })
         ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn received_reject_list_check_needs_the_ops_dag() {
+        use crate::api::evm::REJECT_LIST_LENGTH_SELECTOR;
+        use crate::api::evm::tests::*;
+        use crate::wallet::offline::test_wallet::make_test_wallet;
+
+        // A transfer with no bundles, from the BFA issuance. The slice skips the file magic.
+        let mut data = &include_bytes!("../../tests/fixtures/inspection/issuance_bfa.rgbc")[7..];
+        let contract = Contract::strict_decode(&mut StrictReader::with(StreamReader::new::<
+            FILE_MAX_LEN,
+        >(&mut data)))
+        .unwrap();
+        let consignment = RgbTransfer {
+            version: contract.version,
+            transfer: true,
+            genesis: contract.genesis,
+            bundles: Default::default(),
+        };
+        let Some(RejectListSource::Evm(EvmContract { chain_id, .. })) =
+            genesis_reject_list_source_validated(AssetSchema::Bfa, &consignment.genesis).unwrap()
+        else {
+            panic!("the BFA fixture has an EVM reject list")
+        };
+
+        let mut server = mockito::Server::new();
+        // The list is empty. The latest and finalized blocks are the same.
+        let _mocks = [
+            mock_rpc(
+                &mut server,
+                r#"{"method":"eth_blockNumber"}"#,
+                r#""result":"0x10""#,
+            ),
+            mock_finalized_block(&mut server, 0x10),
+            mock_eth_call_hits(
+                &mut server,
+                "0x10",
+                REJECT_LIST_LENGTH_SELECTOR,
+                &format!("0x{:064x}", 0),
+                2,
+            ),
+        ];
+        let mut wallet = make_test_wallet();
+        let mut online_data = OnlineData::for_test(&server.url());
+        online_data.evm_chains = HashMap::from([(
+            chain_id,
+            EvmChain {
+                rpc_url: server.url(),
+                min_mint_lock_blocks: 2,
+                max_mint_lock_blocks: 10,
+            },
+        )]);
+        wallet.online_data = Some(online_data);
+
+        let pending = consignment
+            .clone()
+            .validate_deterministic(
+                &AssetSchema::Bfa.schema_rules(),
+                &ValidationConfig {
+                    chain_net: consignment.genesis.chain_net,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let res = block_on(wallet._check_received_consignment(
+            pending,
+            &consignment,
+            RgbTxid::from_str(&"07".repeat(32)).unwrap(),
+            &HashMap::new(),
+            AssetSchema::Bfa,
+            true,
+        ));
+        assert_eq!(
+            res.err(),
+            Some(Error::Internal {
+                details: s!("no operations DAG to check against the reject list")
+            })
+        );
     }
 
     // Walk the history of an operation with no shared cache.
@@ -17201,20 +22174,85 @@ mod bfa_tests {
         use crate::api::evm::tests::{block_on, test_opout};
         use crate::wallet::offline::test_wallet::make_test_wallet;
 
-        // lines are trimmed, empty lines are skipped and invalid lines are ignored
         let mut server = mockito::Server::new();
         let body = format!(
-            "  {}\r\n\n\t!{} \nnot an opout\n# comment\n",
+            "  {0}\r\n\n  \n\t!{1} \nnot an opout\n# comment\n{2}\n!{2}\n!{3}\n{3}\n",
             test_opout(1),
-            test_opout(2)
+            test_opout(2),
+            test_opout(3),
+            test_opout(4)
         );
+        assert_eq!(parse_reject_list(&body).1, 2);
         let _mock = server.mock("GET", "/").with_body(body).create();
         let mut wallet = make_test_wallet();
         wallet.online_data = Some(OnlineData::for_test(&server.url()));
         let source = RejectListSource::Url(server.url());
         let (reject, allow) = block_on(wallet._get_reject_list_async(&source)).unwrap();
-        assert_eq!(reject, HashSet::from([test_opout(1)]));
-        assert_eq!(allow, HashSet::from([test_opout(2)]));
+        assert_eq!(reject, HashSet::from([test_opout(1), test_opout(4)]));
+        assert_eq!(allow, HashSet::from([test_opout(2), test_opout(3)]));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn reject_list_from_evm() {
+        use crate::api::evm::tests::{test_entry, test_opout};
+
+        let reject_list = |entries: &[(u8, bool)], finalized: usize| {
+            let entries = entries.iter().map(|(b, r)| test_entry(*b, *r)).collect();
+            super::reject_list_from_evm(&EvmRejectList { entries, finalized })
+        };
+        let decisions =
+            |entries: &[(u8, bool)], finalized: usize| reject_list(entries, finalized).unwrap();
+        let set = |bytes: &[u8]| bytes.iter().map(|b| test_opout(*b)).collect::<HashSet<_>>();
+
+        // the latest finalized entry wins
+        let (reject, allow) = decisions(&[(1, true), (2, false), (3, false), (3, true)], 4);
+        assert_eq!(reject, set(&[1, 3]));
+        assert_eq!(allow, set(&[2]));
+
+        // a non-finalized reject counts at once
+        let (reject, allow) = decisions(&[(2, false), (1, true), (2, true)], 1);
+        assert_eq!(reject, set(&[1, 2]));
+        assert!(allow.is_empty());
+
+        // a non-finalized allow does not count
+        let (reject, allow) = decisions(&[(1, true), (2, false), (1, false)], 1);
+        assert_eq!(reject, set(&[1]));
+        assert!(allow.is_empty());
+
+        // a non-finalized reject counts even if a later non-finalized allow replaces it
+        let entries = [(1, false), (1, true), (1, false), (2, true), (2, false)];
+        let (reject, allow) = decisions(&entries, 1);
+        assert_eq!(reject, set(&[1, 2]));
+        assert!(allow.is_empty());
+
+        // when all entries are finalized, the latest entry wins
+        let (reject, allow) = decisions(&entries, 5);
+        assert!(reject.is_empty());
+        assert_eq!(allow, set(&[1, 2]));
+
+        assert!(matches!(
+            reject_list(&[(1, true)], 2),
+            Err(Error::InvalidRejectList { .. })
+        ));
+
+        let err = super::reject_list_from_evm(&EvmRejectList {
+            entries: vec![EvmRejectListEntry {
+                opout: s!("not an opout"),
+                reject: true,
+            }],
+            finalized: 1,
+        })
+        .unwrap_err();
+        // the forms JS receives: the thrown message and the serialized refresh failure
+        assert_eq!(
+            err.to_string(),
+            "Invalid reject list: invalid opout not an opout"
+        );
+        assert_eq!(
+            serde_json::to_value(&err).unwrap(),
+            serde_json::json!({"InvalidRejectList": {"details": "invalid opout not an opout"}})
+        );
     }
 
     #[test]
@@ -17247,14 +22285,16 @@ mod bfa_tests {
         use crate::database::memory_db::{ActiveValue, DbAssetActMod};
 
         let mut wallet = crate::wallet::offline::test_wallet::make_test_wallet();
-        wallet.wallet_data.supported_schemas = vec![AssetSchema::Nia, AssetSchema::Ifa];
+        wallet.wallet_data.supported_schemas =
+            vec![AssetSchema::Nia, AssetSchema::Ifa, AssetSchema::Cfa];
         let url = "http://127.0.0.1:1";
         wallet.online_data = Some(OnlineData::for_test(url));
-        let online = Online {
-            id: 1,
-            indexer_url: url.to_string(),
-        };
-        for (id, schema) in [("rgb:ifa", AssetSchema::Ifa), ("rgb:nia", AssetSchema::Nia)] {
+        let online = Online { id: 1 };
+        for (id, schema) in [
+            ("rgb:ifa", AssetSchema::Ifa),
+            ("rgb:nia", AssetSchema::Nia),
+            ("rgb:cfa", AssetSchema::Cfa),
+        ] {
             wallet
                 .database
                 .set_asset(DbAssetActMod {
@@ -17264,7 +22304,7 @@ mod bfa_tests {
                 })
                 .unwrap();
         }
-        let cases: [(&str, u64, Option<String>, fn(&Error) -> bool); 4] = [
+        let cases: [(&str, u64, Option<String>, fn(&Error) -> bool); 5] = [
             ("rgb:ifa", 0, None, |e| *e == Error::NoBurnAmount),
             ("rgb:ifa", 10, Some(s!("zz")), |e| {
                 matches!(e, Error::InvalidBurnReason { .. })
@@ -17275,6 +22315,11 @@ mod bfa_tests {
             ("rgb:nia", 10, None, |e| {
                 *e == Error::UnsupportedBurn {
                     asset_schema: AssetSchema::Nia,
+                }
+            }),
+            ("rgb:cfa", 10, None, |e| {
+                *e == Error::UnsupportedBurn {
+                    asset_schema: AssetSchema::Cfa,
                 }
             }),
         ];
@@ -17314,10 +22359,12 @@ mod bfa_tests {
         }
 
         let mut wallet = crate::wallet::offline::test_wallet::make_test_wallet();
-        wallet.wallet_data.supported_schemas = vec![AssetSchema::Nia, AssetSchema::Ifa];
+        wallet.wallet_data.supported_schemas =
+            vec![AssetSchema::Nia, AssetSchema::Ifa, AssetSchema::Cfa];
         for (id, schema, supply) in [
             ("rgb:ifa", AssetSchema::Ifa, Some(s!("1000"))),
             ("rgb:nia", AssetSchema::Nia, None),
+            ("rgb:cfa", AssetSchema::Cfa, None),
         ] {
             wallet
                 .database
@@ -17333,10 +22380,7 @@ mod bfa_tests {
             .get_address()
             .unwrap();
         let url = "http://127.0.0.1:1";
-        let online = Online {
-            id: 1,
-            indexer_url: url.to_string(),
-        };
+        let online = Online { id: 1 };
 
         assert!(wallet.online_data.is_none());
         for err in all(&mut wallet, &online, &addr) {
@@ -17350,10 +22394,7 @@ mod bfa_tests {
         wallet.watch_only = false;
 
         wallet.online_data = Some(OnlineData::for_test(url));
-        let other = Online {
-            id: 2,
-            indexer_url: url.to_string(),
-        };
+        let other = Online { id: 2 };
         for err in all(&mut wallet, &other, &addr) {
             assert_eq!(err, Error::CannotChangeOnline);
         }
@@ -17376,7 +22417,7 @@ mod bfa_tests {
                 .unwrap_err(),
             Error::InvalidRecipientMap
         );
-        let cases: [(&str, Vec<u64>, fn(&Error) -> bool); 3] = [
+        let cases: [(&str, Vec<u64>, fn(&Error) -> bool); 4] = [
             ("rgb:ifa", vec![], |e| *e == Error::NoInflationAmounts),
             ("rgb:unknown", vec![1], |e| {
                 matches!(e, Error::AssetNotFound { .. })
@@ -17384,6 +22425,11 @@ mod bfa_tests {
             ("rgb:nia", vec![1], |e| {
                 *e == Error::UnsupportedInflation {
                     asset_schema: AssetSchema::Nia,
+                }
+            }),
+            ("rgb:cfa", vec![1], |e| {
+                *e == Error::UnsupportedInflation {
+                    asset_schema: AssetSchema::Cfa,
                 }
             }),
         ];
@@ -17398,68 +22444,370 @@ mod bfa_tests {
     #[test]
     fn mint_begin_refuses_invalid_input() {
         use crate::api::evm::tests::block_on;
-        use crate::database::memory_db::{ActiveValue, DbAssetActMod};
 
-        let mut wallet = crate::wallet::offline::test_wallet::make_test_wallet();
-        wallet.wallet_data.supported_schemas = vec![AssetSchema::Nia, AssetSchema::Bfa];
-        let url = "http://127.0.0.1:1";
-        wallet.online_data = Some(OnlineData::for_test(url));
-        let online = Online {
-            id: 1,
-            indexer_url: url.to_string(),
-        };
-        for (id, schema) in [("rgb:bfa", AssetSchema::Bfa), ("rgb:nia", AssetSchema::Nia)] {
-            wallet
-                .database
-                .set_asset(DbAssetActMod {
-                    id: ActiveValue::Set(id.to_string()),
-                    schema: ActiveValue::Set(schema),
-                    ..Default::default()
-                })
-                .unwrap();
-        }
+        let (mut wallet, online) = order_wallet(&[
+            ("rgb:bfa", AssetSchema::Bfa),
+            ("rgb:nia", AssetSchema::Nia),
+            ("rgb:cfa", AssetSchema::Cfa),
+        ]);
         let endpoint = "rpc://127.0.0.1:3000/json-rpc";
-        let cases: [(&str, Assignment, &str, fn(&Error) -> bool); 4] = [
-            ("rgb:nia", Assignment::Fungible(10), endpoint, |e| {
+        let cases: [(&str, Assignment, &str, u64, fn(&Error) -> bool); 5] = [
+            ("rgb:nia", Assignment::Fungible(10), endpoint, 1, |e| {
                 *e == Error::UnsupportedMint {
                     asset_schema: AssetSchema::Nia,
                 }
             }),
-            ("rgb:bfa", Assignment::Fungible(0), endpoint, |e| {
-                *e == Error::InvalidAmountZero
+            ("rgb:cfa", Assignment::Fungible(10), endpoint, 1, |e| {
+                *e == Error::UnsupportedMint {
+                    asset_schema: AssetSchema::Cfa,
+                }
             }),
-            ("rgb:bfa", Assignment::InflationRight(10), endpoint, |e| {
-                *e == Error::InvalidAssignment
+            ("rgb:bfa", Assignment::Fungible(0), endpoint, 0, |e| {
+                matches!(e, Error::InvalidFeeRate { .. })
             }),
+            (
+                "rgb:bfa",
+                Assignment::InflationRight(10),
+                endpoint,
+                1,
+                |e| *e == Error::InvalidAssignment,
+            ),
             (
                 "rgb:bfa",
                 Assignment::Fungible(10),
                 "not an endpoint",
-                |e| matches!(e, Error::InvalidTransportEndpoint { .. }),
+                0,
+                |e| matches!(e, Error::InvalidFeeRate { .. }),
             ),
         ];
-        for (id, assignment, sender_endpoint, expected) in cases {
-            let recipient = Recipient {
-                recipient_id: s!("recipient"),
-                witness_data: None,
-                assignment,
-                transport_endpoints: vec![endpoint.to_string()],
-                public_key: None,
-                encryption: Encryption::Required,
-                expiration_timestamp: None,
-            };
+        for (id, assignment, sender_endpoint, fee_rate, expected) in cases {
+            let recipient = recipient(assignment, &[endpoint]);
             let err = block_on(wallet.mint_begin(
                 online.clone(),
                 id.to_string(),
                 recipient,
                 1000,
-                1,
+                fee_rate,
                 1,
                 sender_endpoint.to_string(),
             ))
             .unwrap_err();
             assert!(expected(&err), "{err:?}");
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn recipient(assignment: Assignment, endpoints: &[&str]) -> Recipient {
+        Recipient {
+            recipient_id: s!("recipient"),
+            witness_data: None,
+            assignment,
+            transport_endpoints: endpoints.iter().map(|e| e.to_string()).collect(),
+            public_key: None,
+            encryption: Encryption::Required,
+            expiration_timestamp: None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn order_wallet(assets: &[(&str, AssetSchema)]) -> (Wallet, Online) {
+        use crate::database::memory_db::{ActiveValue, DbAssetActMod};
+
+        let mut wallet = crate::wallet::offline::test_wallet::make_test_wallet();
+        wallet.wallet_data.supported_schemas = vec![
+            AssetSchema::Nia,
+            AssetSchema::Ifa,
+            AssetSchema::Bfa,
+            AssetSchema::Cfa,
+        ];
+        let url = "http://127.0.0.1:1";
+        wallet.online_data = Some(OnlineData::for_test(url));
+        for (id, schema) in assets {
+            wallet
+                .database
+                .set_asset(DbAssetActMod {
+                    id: ActiveValue::Set(id.to_string()),
+                    schema: ActiveValue::Set(*schema),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let online = Online { id: 1 };
+        (wallet, online)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn calls_check_online_first() {
+        use crate::api::evm::tests::block_on;
+
+        let endpoint = "rpc://127.0.0.1:3000/json-rpc";
+        let exp = now().unix_timestamp() as u64 + 100_000;
+        let unknown = s!("rgb:unknown");
+        let (mut wallet, _) = order_wallet(&[]);
+        let wrong = Online { id: 2 };
+        let addr = wallet.get_address().unwrap();
+        let bad = s!("bad");
+        let sync = SyncOptions {
+            keychain: SyncKeychain::Colored,
+            strategy: SyncStrategy::FastSync,
+        };
+        let errors = [
+            block_on(wallet.blind_receive(
+                Some(wrong.clone()),
+                None,
+                Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
+                exp,
+                vec![s!("")],
+                1,
+                None,
+                None,
+            ))
+            .unwrap_err(),
+            block_on(wallet.witness_receive(
+                Some(wrong.clone()),
+                None,
+                Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
+                exp,
+                vec![s!("")],
+                1,
+                None,
+                None,
+                None,
+            ))
+            .unwrap_err(),
+            block_on(wallet.witness_receive(
+                Some(wrong.clone()),
+                None,
+                Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
+                exp,
+                vec![],
+                1,
+                None,
+                None,
+                None,
+            ))
+            .unwrap_err(),
+            block_on(wallet.provide_out_of_band_ack(wrong.clone(), s!("rid"))).unwrap_err(),
+            block_on(wallet.provide_out_of_band_consignment(wrong.clone(), &[], vec![]))
+                .unwrap_err(),
+            block_on(wallet.send_end(wrong.clone(), s!("bad"))).unwrap_err(),
+            block_on(wallet.inflate_end(wrong.clone(), s!("bad"))).unwrap_err(),
+            block_on(wallet.send_begin(
+                wrong.clone(),
+                HashMap::new(),
+                false,
+                1,
+                1,
+                exp,
+                Some(endpoint.to_string()),
+                None,
+                false,
+            ))
+            .unwrap_err(),
+            block_on(wallet.inflate_begin(wrong.clone(), unknown.clone(), vec![1], 1, 1, false))
+                .unwrap_err(),
+            block_on(wallet.refresh(wrong.clone(), Some(unknown.clone()), vec![], true))
+                .unwrap_err(),
+            block_on(wallet.mint_begin(
+                wrong.clone(),
+                unknown.clone(),
+                recipient(Assignment::Fungible(0), &[endpoint]),
+                1000,
+                0,
+                1,
+                endpoint.to_string(),
+            ))
+            .unwrap_err(),
+            block_on(wallet.burn(wrong.clone(), unknown.clone(), 1, None, 1, 1)).unwrap_err(),
+            block_on(wallet.burn_begin(wrong.clone(), unknown.clone(), 1, None, 1, 1, false))
+                .unwrap_err(),
+            block_on(wallet.burn_end(wrong.clone(), bad.clone())).unwrap_err(),
+            block_on(wallet.link(wrong.clone(), unknown.clone(), unknown.clone(), 1, 1, false))
+                .unwrap_err(),
+            block_on(wallet.link_begin(
+                wrong.clone(),
+                unknown.clone(),
+                unknown.clone(),
+                1,
+                1,
+                false,
+                false,
+            ))
+            .unwrap_err(),
+            block_on(wallet.link_end(wrong.clone(), bad.clone())).unwrap_err(),
+            block_on(wallet.drain_to_begin(wrong.clone(), addr.clone(), 1, false)).unwrap_err(),
+            block_on(wallet.drain_to_end(wrong.clone(), bad.clone())).unwrap_err(),
+            block_on(wallet.create_utxos_begin(
+                wrong.clone(),
+                true,
+                false,
+                None,
+                None,
+                1,
+                true,
+                false,
+            ))
+            .unwrap_err(),
+            block_on(wallet.create_utxos_end(wrong.clone(), bad.clone())).unwrap_err(),
+            block_on(wallet.send_btc_begin(wrong.clone(), addr, 1000, 1, true, false)).unwrap_err(),
+            block_on(wallet.send_btc_end(wrong.clone(), bad.clone())).unwrap_err(),
+            block_on(wallet.mint_end(wrong.clone(), bad)).unwrap_err(),
+            block_on(wallet.sync(wrong.clone(), sync)).unwrap_err(),
+            block_on(wallet.fail_transfers(wrong.clone(), None, false, true)).unwrap_err(),
+            block_on(wallet.get_btc_balance(Some(wrong.clone()), false)).unwrap_err(),
+            block_on(wallet.list_transactions(Some(wrong.clone()), false)).unwrap_err(),
+            block_on(wallet.list_unspents(Some(wrong), false, false)).unwrap_err(),
+        ];
+        for err in errors {
+            assert_eq!(err, Error::CannotChangeOnline);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn send_begin_checks_recipient_endpoints() {
+        use crate::api::evm::tests::block_on;
+
+        let endpoint = "rpc://127.0.0.1:3000/json-rpc";
+        let exp = now().unix_timestamp() as u64 + 100_000;
+        let (mut wallet, online) = order_wallet(&[("rgb:ifa", AssetSchema::Ifa)]);
+        let mut send =
+            |recipients: &[(&str, &[&str])], donation, fee_rate, sender: Option<&str>| {
+                let mut map: HashMap<String, Vec<Recipient>> = HashMap::new();
+                for (asset_id, endpoints) in recipients {
+                    map.entry(asset_id.to_string())
+                        .or_default()
+                        .push(recipient(Assignment::Fungible(1), endpoints));
+                }
+                block_on(wallet.send_begin(
+                    online.clone(),
+                    map,
+                    donation,
+                    fee_rate,
+                    1,
+                    exp,
+                    sender.map(|e| e.to_string()),
+                    None,
+                    false,
+                ))
+                .unwrap_err()
+            };
+        let proxy: (&str, &[&str]) = ("rgb:ifa", &[endpoint]);
+        let oob: (&str, &[&str]) = ("rgb:ifa", &[]);
+        let err = send(&[proxy], false, 0, None);
+        assert!(matches!(err, Error::InvalidFeeRate { .. }), "{err:?}");
+        let err = send(&[("rgb:unknown", &[endpoint])], false, 1, None);
+        assert!(matches!(err, Error::AssetNotFound { .. }), "{err:?}");
+        assert_eq!(
+            send(&[proxy], false, 1, None),
+            Error::InvalidTransportEndpoint {
+                details: s!("missing sender transport endpoint")
+            }
+        );
+        // a recipient with no endpoint needs no sender endpoint
+        let err = send(&[oob], false, 1, None);
+        assert!(matches!(err, Error::InvalidRecipientID), "{err:?}");
+        // send_begin checks a given sender endpoint before the fee rate
+        let err = send(&[proxy], false, 0, Some("not an endpoint"));
+        assert!(
+            matches!(err, Error::InvalidTransportEndpoint { .. }),
+            "{err:?}"
+        );
+        let mixed = Error::InvalidTransportEndpoints {
+            details: s!("proxy and out-of-band recipients cannot be mixed in the same transfer"),
+        };
+        // a mix in one asset fails before the fee rate check
+        assert_eq!(send(&[proxy, oob], false, 0, Some(endpoint)), mixed);
+        // a mix across assets fails before the asset check
+        let other: (&str, &[&str]) = ("rgb:unknown", &[]);
+        assert_eq!(send(&[proxy, other], false, 1, Some(endpoint)), mixed);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn mint_begin_checks_in_rgb_lib_order() {
+        use crate::api::evm::tests::block_on;
+
+        let endpoint = "rpc://127.0.0.1:3000/json-rpc";
+        // a wallet with a BFA asset that has `mint_rights` mint rights
+        let minter = |mint_rights| {
+            let mut wallet = crate::wallet::offline::export_contract_tests::exporting_wallet();
+            wallet.online_data = Some(OnlineData::for_test("http://127.0.0.1:1"));
+            let online = Online { id: 1 };
+            let asset = wallet
+                .issue_asset_bfa(
+                    s!("BFA"),
+                    s!("Bfa"),
+                    0,
+                    mint_rights,
+                    31337,
+                    s!("0x00000000000000000000000000000000000000b1"),
+                    None,
+                    false,
+                    None,
+                    false,
+                )
+                .unwrap();
+            (wallet, online, asset.asset_id)
+        };
+        let mint = |mint_rights, endpoints: &[&str]| {
+            let (mut wallet, online, asset_id) = minter(mint_rights);
+            block_on(wallet.mint_begin(
+                online,
+                asset_id,
+                recipient(Assignment::Fungible(0), endpoints),
+                1000,
+                1,
+                1,
+                endpoint.to_string(),
+            ))
+            .unwrap_err()
+        };
+        assert_eq!(
+            mint(2, &[]),
+            Error::InvalidTransportEndpoints {
+                details: s!("no valid transport endpoints")
+            }
+        );
+        assert_eq!(mint(2, &[endpoint]), Error::InvalidAmountZero);
+        assert_eq!(mint(1, &[]), Error::LastMintRight);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn issue_bfa_checks_address_before_name() {
+        let (wallet, _) = order_wallet(&[]);
+        // the name and the precision are both invalid
+        let issue = |address: &str| {
+            wallet
+                .issue_asset_bfa(
+                    s!("BFA"),
+                    s!(""),
+                    19,
+                    1,
+                    31337,
+                    address.to_string(),
+                    None,
+                    false,
+                    None,
+                    false,
+                )
+                .unwrap_err()
+        };
+        for address in ["0x12", "0x000000000000000000000000000000000000000g"] {
+            assert_eq!(
+                issue(address),
+                Error::InvalidEvmContractAddress {
+                    details: s!("address must be 20 hex-encoded bytes")
+                }
+            );
+        }
+        let err = issue("0x00000000000000000000000000000000000000b1");
+        assert!(matches!(err, Error::InvalidName { .. }), "{err:?}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -17484,10 +22832,9 @@ mod bfa_tests {
         ];
         let mut wallet = crate::wallet::offline::test_wallet::make_test_wallet();
         wallet.wallet_data.supported_schemas = vec![AssetSchema::Nia, AssetSchema::Bfa];
+        let url = fake_esplora(|_: &str| ("200 OK", GENESIS_HASH.to_vec()));
         let result = block_on(wallet.go_online(OnlineOptions {
-            indexer_config: IndexerConfig::Esplora {
-                url: s!("http://127.0.0.1:1"),
-            },
+            indexer_config: IndexerConfig::Esplora { url },
             skip_consistency_check: false,
             failed_witness_receive_grace_secs: 604_800,
             proxy_auth_keys: HashMap::new(),
@@ -17558,12 +22905,13 @@ mod bfa_tests {
                 }
             )])
         );
-        assert!(options("").unwrap().evm_chains.is_empty());
+        let e = options("").unwrap_err().to_string();
+        assert!(e.contains("missing field `evm_chains`"), "{e}");
         assert!(options(&format!(r#","evm_chains":{{"mainnet":{chain}}}"#)).is_err());
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod save_new_asset_tests {
     use super::*;
     use crate::block_on;
@@ -17574,29 +22922,198 @@ mod save_new_asset_tests {
     fn save_new_asset_refuses_bad_input() {
         let url = "http://127.0.0.1:1";
         let mut wallet = make_test_wallet();
-        let online = Online {
-            id: 1,
-            indexer_url: url.to_string(),
-        };
+        let online = Online { id: 1 };
         let txid = "00".repeat(32);
-        let save = |w: &Wallet, bytes: &[u8], txid: &str| {
-            block_on(w.save_new_asset(online.clone(), bytes, txid))
+        let save = |w: &Wallet, txid: &str| {
+            let consignment = RgbTransfer::load(
+                &include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/inspection/send.rgbc"
+                ))[..],
+            )
+            .unwrap();
+            block_on(w.save_new_asset(online.clone(), consignment, txid.to_string()))
         };
 
-        assert!(matches!(
-            save(&wallet, &[0u8; 4], &txid),
-            Err(Error::Offline)
-        ));
+        assert!(matches!(save(&wallet, &txid), Err(Error::Offline)));
         wallet.online_data = Some(OnlineData::for_test(url));
-        assert!(matches!(
-            save(&wallet, &[0u8; 4], "zz"),
-            Err(Error::InvalidTxid)
-        ));
-        assert!(matches!(
-            save(&wallet, &[0u8; 4], &txid),
-            Err(Error::InvalidConsignment)
-        ));
+        assert!(matches!(save(&wallet, "zz"), Err(Error::InvalidTxid)));
         assert!(wallet.rgb_contract_ids().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rust_only_calls_check_online_and_txid() {
+        let mut wallet = make_test_wallet();
+        let online = Online { id: 1 };
+        let txid = "00".repeat(32);
+        let res = block_on(wallet.get_tx_height(online.clone(), txid.clone()));
+        assert!(matches!(res, Err(Error::Offline)));
+        let res = block_on(wallet.update_witnesses(online.clone(), 0, vec![]));
+        assert!(matches!(res, Err(Error::Offline)));
+        let res = block_on(wallet.send_end_db_update_only(online.clone(), s!("")));
+        assert!(matches!(res, Err(Error::Offline)));
+        let accept = |w: &mut Wallet, bytes: &[u8], txid: &str| {
+            block_on(w.accept_transfer_consignment(online.clone(), bytes, txid.to_string(), 0, 0))
+        };
+        let res = accept(&mut wallet, b"anyConsignment", &txid);
+        assert!(matches!(res, Err(Error::Offline)));
+        wallet.online_data = Some(OnlineData::for_test("http://127.0.0.1:1"));
+        let res = accept(&mut wallet, b"anyConsignment", "invalidTxid");
+        assert!(matches!(res, Err(Error::InvalidTxid)));
+        let res = accept(&mut wallet, b"not a consignment", &txid);
+        assert!(matches!(res, Err(Error::InvalidConsignment)));
+        let fixture = |name: &str| {
+            std::fs::read(format!(
+                "{}/tests/fixtures/inspection/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+        };
+        let res = accept(&mut wallet, &fixture("mint.rgbc"), &txid);
+        assert!(matches!(
+            res,
+            Err(Error::UnsupportedSchema {
+                asset_schema: AssetSchema::Bfa
+            })
+        ));
+        let mut tampered = RgbTransfer::load(&fixture("send.rgbc")[..]).unwrap();
+        let witness_id = tampered.bundles.iter().next().unwrap().witness_id();
+        assert!(
+            tampered.modify_bundle(witness_id, crate::no_wallet::inspection::tests::bump_nonce)
+        );
+        let mut bytes = vec![];
+        tampered.save(&mut bytes).unwrap();
+        let res = accept(&mut wallet, &bytes, &witness_id.to_string());
+        assert!(matches!(res, Err(Error::InvalidConsignment)), "{res:?}");
+        assert!(wallet.rgb_contract_ids().unwrap().is_empty());
+        let res = block_on(wallet.get_tx_height(online, s!("invalidTxid")));
+        assert!(matches!(res, Err(Error::InvalidTxid)));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod witness_resolution_tests {
+    use super::send_end_tests::setup_at;
+    use super::*;
+    use crate::block_on;
+    use crate::no_wallet::validation::tests::{
+        Chain, REGTEST, esplora, hits, send, with_proof, witnesses,
+    };
+
+    fn config() -> ValidationConfig {
+        ValidationConfig {
+            chain_net: ChainNet::BitcoinRegtest,
+            ..Default::default()
+        }
+    }
+
+    fn validate(w: &Wallet, c: &RgbTransfer, own: RgbTxid) -> Result<(), Error> {
+        block_on(w._validate_consignment(c, own, &config())).map(|_| ())
+    }
+
+    fn check_received(w: &Wallet, c: &RgbTransfer, own: RgbTxid) -> Result<bool, Error> {
+        let schema: AssetSchema = c.schema_id().try_into().unwrap();
+        let pending = c
+            .clone()
+            .validate_deterministic(&schema.schema_rules(), &config())
+            .unwrap();
+        block_on(w._check_received_consignment(pending, c, own, &HashMap::new(), schema, false))
+            .map(|r| r.is_some())
+    }
+
+    #[test]
+    fn validation_skips_the_own_witness() {
+        let (terminal, history) = witnesses();
+        let (indexer, h) = esplora(
+            vec![(terminal, Chain::Fails), (history, Chain::Mined(100))],
+            vec![],
+            REGTEST,
+        );
+        let (w, _) = setup_at(indexer.url());
+        let r1 = validate(&w, &send(), terminal);
+        let r2 = check_received(&w, &send(), terminal);
+        assert_eq!(hits(&h, terminal), 0);
+        assert_eq!(r1, Ok(()));
+        assert_eq!(r2, Ok(true));
+    }
+
+    #[test]
+    fn validation_failed_lookup_does_not_stop_the_others() {
+        let ids: Vec<RgbTxid> = send()
+            .bundled_witnesses()
+            .map(|bw| bw.witness_id())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        let (first, second) = (ids[0], ids[1]);
+        let (indexer, h) = esplora(
+            vec![(first, Chain::Fails), (second, Chain::Mined(100))],
+            vec![],
+            REGTEST,
+        );
+        let (w, online) = setup_at(indexer.url());
+        // no witness of the consignment is offchain
+        let zeros = "00".repeat(32);
+        let res = block_on(w.save_new_asset(online, send(), zeros));
+        assert!(hits(&h, second) > 0);
+        assert!(
+            matches!(&res, Err(Error::Network { details })
+                if details.contains(&first.to_string()) && details.contains("status: 400")),
+            "{res:?}"
+        );
+    }
+
+    #[test]
+    fn validation_reports_a_failed_header_lookup() {
+        let (terminal, history) = witnesses();
+        let (bytes, _) = with_proof(7, history);
+        let c = RgbTransfer::load(&bytes[..]).unwrap();
+        let (indexer, h) = esplora(
+            vec![(terminal, Chain::Mined(110)), (history, Chain::Mined(100))],
+            vec![(7, None)],
+            REGTEST,
+        );
+        let (w, _) = setup_at(indexer.url());
+        let r1 = validate(&w, &c, terminal);
+        let r2 = check_received(&w, &c, terminal).map(|_| ());
+        assert_eq!(hits(&h, history), 0);
+        for res in [r1, r2] {
+            assert!(
+                matches!(&res, Err(Error::Network { details })
+                    if details.contains("TXID: None") && details.contains("status: 400")),
+                "{res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validation_height_zero_is_invalid_data() {
+        let (terminal, history) = witnesses();
+        let (indexer, _) = esplora(
+            vec![(terminal, Chain::Mined(110)), (history, Chain::Mined(0))],
+            vec![],
+            REGTEST,
+        );
+        let (w, _) = setup_at(indexer.url());
+        assert_eq!(
+            validate(&w, &send(), terminal),
+            Err(Error::Network {
+                details: WitnessResolverError::InvalidResolverData.to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn update_witnesses_height_zero_is_invalid_data() {
+        let (_, history) = witnesses();
+        let (indexer, _) = esplora(vec![(history, Chain::Mined(0))], vec![], REGTEST);
+        let (w, online) = setup_at(indexer.url());
+        w.rgb_runtime()
+            .unwrap()
+            .upsert_witness(history, WitnessOrd::Tentative)
+            .unwrap();
+        let res = block_on(w.update_witnesses(online, 0, vec![])).unwrap();
+        assert_eq!(res.succeeded, 0);
+        assert_eq!(res.failed.keys().collect::<Vec<_>>(), vec![&history]);
     }
 }
 
@@ -17659,6 +23176,78 @@ mod recipient_checks_tests {
     }
 
     #[test]
+    fn parse_recipient_checks_schema_first() {
+        use Assignment::*;
+        let now_ts = now().unix_timestamp();
+        let mut wallet = make_test_wallet();
+        let mut r = valid_recipient(&mut wallet, s!("rpc://127.0.0.1:1/json-rpc"), now_ts);
+        for (schema, assignment, expected) in [
+            (
+                AssetSchema::Uda,
+                Fungible(0),
+                Some(Error::InvalidAssignment),
+            ),
+            (
+                AssetSchema::Uda,
+                Fungible(1),
+                Some(Error::InvalidAssignment),
+            ),
+            (
+                AssetSchema::Uda,
+                InflationRight(1),
+                Some(Error::InvalidAssignment),
+            ),
+            (AssetSchema::Uda, LinkRight, Some(Error::InvalidAssignment)),
+            (AssetSchema::Uda, MintRight, Some(Error::InvalidAssignment)),
+            (AssetSchema::Uda, NonFungible, None),
+            (
+                AssetSchema::Cfa,
+                Fungible(0),
+                Some(Error::InvalidAmountZero),
+            ),
+            (AssetSchema::Cfa, Fungible(1), None),
+            (
+                AssetSchema::Cfa,
+                NonFungible,
+                Some(Error::InvalidAssignment),
+            ),
+            (
+                AssetSchema::Cfa,
+                InflationRight(1),
+                Some(Error::InvalidAssignment),
+            ),
+            (
+                AssetSchema::Cfa,
+                InflationRight(0),
+                Some(Error::InvalidAssignment),
+            ),
+            (
+                AssetSchema::Ifa,
+                InflationRight(0),
+                Some(Error::InvalidAmountZero),
+            ),
+            (
+                AssetSchema::Nia,
+                NonFungible,
+                Some(Error::InvalidAssignment),
+            ),
+        ] {
+            r.assignment = assignment;
+            let result = wallet._parse_recipient(
+                &r,
+                schema,
+                wallet.bitcoin_network().into(),
+                &crate::encryption::gen_ed25519(),
+                now_ts,
+                &mut vec![],
+                &mut 1,
+                false,
+            );
+            assert_eq!(result.err(), expected, "{schema:?} {:?}", r.assignment);
+        }
+    }
+
+    #[test]
     fn parse_recipient_checks_in_order() {
         let now_ts = now().unix_timestamp();
         let mut wallet = make_test_wallet();
@@ -17702,13 +23291,100 @@ mod recipient_checks_tests {
             matches!(result, Err(Error::InvalidRecipientNetwork)),
             "{result:?}"
         );
+        let result = with(&|r| r.transport_endpoints.push(s!("rpc://127.0.0.1:2/json-rpc")));
+        assert!(
+            matches!(result, Err(Error::InvalidTransportEndpoints { ref details })
+                if details == "library supports at max 1 transport endpoints"),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn received_matches_requested_follows_the_policy() {
+        use ReceiveAmountPolicy::*;
+        let check = received_matches_requested;
+
+        // Each row is the received amount and the result for Whatever, Exact and AtLeast.
+        for (amount, whatever, exact, at_least) in [
+            (65, true, false, false),
+            (66, true, true, true),
+            (67, true, false, true),
+        ] {
+            for assignment in [
+                Assignment::Fungible as fn(u64) -> Assignment,
+                Assignment::InflationRight,
+            ] {
+                let (requested, received) = (assignment(66), assignment(amount));
+                assert_eq!(check(&requested, Whatever, &received), whatever);
+                assert_eq!(check(&requested, Exact, &received), exact);
+                assert_eq!(check(&requested, AtLeast, &received), at_least);
+            }
+        }
+
+        for policy in [Whatever, Exact, AtLeast] {
+            // No requested amount accepts any amount.
+            let any_amount = Assignment::Fungible(0);
+            assert!(check(&any_amount, policy, &Assignment::Fungible(1)));
+
+            // Another type does not match, whatever the amount.
+            for (requested, received) in [
+                (Assignment::Fungible(66), Assignment::InflationRight(66)),
+                (Assignment::Fungible(66), Assignment::NonFungible),
+                (Assignment::InflationRight(5), Assignment::Fungible(5)),
+                (Assignment::NonFungible, Assignment::Fungible(1)),
+            ] {
+                assert!(!check(&requested, policy, &received), "{policy:?}");
+            }
+        }
+
+        // The same type with no amount matches.
+        let nft = Assignment::NonFungible;
+        assert!(check(&nft, Whatever, &nft));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod fee_estimation_tests {
+    use super::*;
+    use crate::block_on;
+
+    fn estimate(status: usize, body: &str, blocks: u16) -> Result<f64, Error> {
+        let mut server = mockito::Server::new();
+        let _m = server
+            .mock("GET", "/fee-estimates")
+            .with_status(status)
+            .with_body(body)
+            .create();
+        let indexer = crate::utils::esplora_indexer(&server.url()).unwrap();
+        block_on(indexer.fee_estimation(blocks))
+    }
+
+    #[test]
+    fn fee_estimation_cases() {
+        let close = |res: Result<f64, Error>, expected: f64| {
+            assert!((res.unwrap() - expected).abs() < 1e-9);
+        };
+        let no_keys = Error::Internal {
+            details: s!("esplora map doesn't contain the expected keys"),
+        };
+        assert_eq!(estimate(200, "{}", 6), Err(Error::CannotEstimateFees));
+        close(estimate(200, r#"{"6":7.5}"#, 6), 7.5);
+        close(estimate(200, r#"{"1":10,"10":2}"#, 6), 50.0 / 9.0);
+        close(estimate(200, r#"{"1":10,"10":2}"#, 2), 82.0 / 9.0);
+        close(estimate(200, r#"{"1":10,"10":2}"#, 9), 26.0 / 9.0);
+        close(estimate(200, r#"{"1":2,"10":10}"#, 6), 58.0 / 9.0);
+        assert_eq!(estimate(200, r#"{"1":10,"3":5}"#, 6), Err(no_keys.clone()));
+        assert_eq!(estimate(200, r#"{"3":5,"10":2}"#, 1), Err(no_keys));
+        let err = estimate(500, "", 6).unwrap_err();
+        assert!(matches!(err, Error::Indexer { .. }), "{err:?}");
     }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod sync_options_tests {
+    use super::abort_tests::scan_route;
     use super::*;
-    use crate::wallet::offline::test_wallet::make_test_wallet;
+    use crate::wallet::offline::test_wallet::{make_test_wallet, sign_tx};
 
     // Make the wallet know an unconfirmed TX that spends `prev` and pays `spk`.
     fn pay(wallet: &mut Wallet, spk: ScriptBuf, prev: OutPoint) -> Txid {
@@ -17725,6 +23401,7 @@ mod sync_options_tests {
             }],
         };
         let txid = tx.compute_txid();
+        let tx = sign_tx(wallet, tx);
         wallet.bdk_wallet.apply_unconfirmed_txs([(tx, 1)]);
         txid
     }
@@ -17802,16 +23479,92 @@ mod sync_options_tests {
             .unwrap();
         assert!(wallet.database.get_txo(&outpoint).unwrap().is_some());
     }
+
+    #[test]
+    fn save_transfers_syncs_an_unknown_input() {
+        let mut wallet = make_test_wallet();
+        let _ = wallet
+            .bdk_wallet
+            .reveal_addresses_to(KeychainKind::External, 0)
+            .count();
+        let _ = wallet
+            .bdk_wallet
+            .reveal_addresses_to(KeychainKind::Internal, 0)
+            .count();
+        let a = spend_colored_and_vanilla(&mut wallet);
+        let unknown = BdkOutPoint::new(a, 0);
+        // save a send that moves an allocation of the unknown TXO to its BTC change, return the
+        // TXOs it colors
+        let save = |wallet: &mut Wallet| {
+            let moved = (Assignment::Fungible(1), ChangeDestination::BtcChange);
+            let extra = HashMap::from([(s!("asset"), HashMap::from([(unknown, vec![moved])]))]);
+            let seen = wallet.database.iter_colorings().unwrap().len();
+            block_on(wallet._save_transfers(
+                s!("t"),
+                &BTreeMap::new(),
+                extra,
+                Some(BtcChange {
+                    vout: 1,
+                    amount: 1000,
+                }),
+                TransferStatus::Initiated,
+                1,
+                None,
+                now().unix_timestamp(),
+                None,
+                None,
+                None,
+                &HashMap::new(),
+                &[],
+            ))
+            .map(|_| {
+                let colorings = wallet.database.iter_colorings().unwrap();
+                colorings[seen..]
+                    .iter()
+                    .map(|c| c.txo_idx)
+                    .collect::<Vec<_>>()
+            })
+        };
+        wallet.online_data = Some(OnlineData::for_test("http://127.0.0.1:1"));
+
+        // the sync error propagates, and the sync runs before any row is written
+        let res = save(&mut wallet);
+        assert!(matches!(res, Err(Error::Indexer { .. })), "{res:?}");
+        assert!(wallet.database.get_txo(&unknown.into()).unwrap().is_none());
+        assert!(wallet.database.iter_batch_transfers().unwrap().is_empty());
+
+        // the sync registers the TXO
+        wallet.online_data = Some(OnlineData::for_test(&fake_esplora(scan_route)));
+        let colored = save(&mut wallet).unwrap();
+        let idx = wallet
+            .database
+            .get_txo(&unknown.into())
+            .unwrap()
+            .unwrap()
+            .idx;
+        let change = Outpoint {
+            txid: s!("t"),
+            vout: 1,
+        };
+        let change = wallet.database.get_txo(&change).unwrap().unwrap().idx;
+        assert_ne!(change, idx);
+        assert_eq!(colored, vec![idx, change]);
+
+        // a known TXO needs no sync
+        let syncs = crate::utils::INDEXER_SYNCS.get();
+        assert_eq!(save(&mut wallet), Ok(vec![idx, change]));
+        assert_eq!(crate::utils::INDEXER_SYNCS.get(), syncs);
+    }
 }
 
 /// Abort `call` at `point`, after its work. Check that the call restores all the state.
-#[cfg(test)]
+#[cfg(all(test, target_arch = "wasm32"))]
 pub(crate) async fn assert_aborted_restores<T>(
     wallet: &mut Wallet,
     point: &'static str,
     call: &impl AsyncFn(&mut Wallet) -> Result<T, Error>,
 ) {
-    let before = crate::wallet::offline::test_wallet::state(wallet);
+    let before = crate::wallet::offline::test_wallet::state_but_bdk(wallet);
     let controller = std::rc::Rc::new(crate::AbortController::new());
     crate::utils::ABORT_AT.with_borrow_mut(|a| *a = Some((point, controller.clone())));
     let res = wallet
@@ -17819,12 +23572,15 @@ pub(crate) async fn assert_aborted_restores<T>(
         .await;
     crate::utils::ABORT_AT.with_borrow_mut(|a| *a = None);
     assert_eq!(res.err(), Some(Error::Aborted));
-    assert_eq!(crate::wallet::offline::test_wallet::state(wallet), before);
+    assert_eq!(
+        crate::wallet::offline::test_wallet::state_but_bdk(wallet),
+        before
+    );
 }
 
 /// Abort `call` as [`assert_aborted_restores`] does, then run it again without a signal and
 /// return its result.
-#[cfg(test)]
+#[cfg(all(test, target_arch = "wasm32"))]
 pub(crate) async fn assert_abort_restores<T>(
     wallet: &mut Wallet,
     point: &'static str,
@@ -17837,7 +23593,7 @@ pub(crate) async fn assert_abort_restores<T>(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod abort_tests {
     use super::go_online_tests::options;
-    use super::send_end_tests::{dummy_psbt, seed_vanilla, setup_at};
+    use super::send_end_tests::{dummy_psbt, fund_vanilla, setup_at};
     use super::*;
     use crate::AbortController;
     use crate::wallet::offline::test_wallet::{make_test_wallet, state};
@@ -17865,7 +23621,7 @@ mod abort_tests {
         (url, count)
     }
 
-    fn scan_route(path: &str) -> (&'static str, Vec<u8>) {
+    pub(super) fn scan_route(path: &str) -> (&'static str, Vec<u8>) {
         match path {
             "/blocks" => ("200 OK", REGTEST_GENESIS_INFO.to_vec()),
             p if p.starts_with("/scripthash/") => ("200 OK", b"[]".to_vec()),
@@ -17879,6 +23635,37 @@ mod abort_tests {
     };
 
     #[test]
+    fn abort_during_the_consignment_prefetch() {
+        let consignment =
+            RgbTransfer::load(&include_bytes!("../../tests/fixtures/inspection/send.rgbc")[..])
+                .unwrap();
+        let schema: AssetSchema = consignment.schema_id().try_into().unwrap();
+        let pending = consignment
+            .clone()
+            .validate_deterministic(
+                &schema.schema_rules(),
+                &ValidationConfig {
+                    chain_net: consignment.genesis.chain_net,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (wallet, _) = setup_at("http://127.0.0.1:1");
+        let res = block_on(crate::abort::scope(
+            Some(fired_signal()),
+            wallet._check_received_consignment(
+                pending,
+                &consignment,
+                consignment.bundles[0].witness_id(),
+                &HashMap::new(),
+                schema,
+                false,
+            ),
+        ));
+        assert_eq!(res.err(), Some(Error::Aborted));
+    }
+
+    #[test]
     fn aborted_signal_stops_every_call_before_any_request() {
         let (url, count) = counted(|_, _| ("200 OK", GENESIS_HASH.to_vec()));
         let (mut w, online) = setup_at(&url);
@@ -17886,6 +23673,21 @@ mod abort_tests {
         let res = block_on(w.with_abort(Some(fired_signal()), async |w| {
             w.sync(online.clone(), FULL_SCAN).await
         }));
+        assert_eq!(res.err(), Some(Error::Aborted));
+        assert_eq!(count.load(SeqCst), 0);
+        assert_eq!(state(&w), before);
+
+        // update_witnesses stops before it looks up its candidate
+        let witness = RgbTxid::from_str(&"07".repeat(32)).unwrap();
+        w.rgb_runtime()
+            .unwrap()
+            .upsert_witness(witness, WitnessOrd::Tentative)
+            .unwrap();
+        let before = state(&w);
+        let res = block_on(crate::abort::scope(
+            Some(fired_signal()),
+            w.update_witnesses(online.clone(), 0, vec![]),
+        ));
         assert_eq!(res.err(), Some(Error::Aborted));
         assert_eq!(count.load(SeqCst), 0);
         assert_eq!(state(&w), before);
@@ -17909,43 +23711,6 @@ mod abort_tests {
         assert_eq!(res, Err(Error::Aborted));
         assert_eq!(state(&w), before);
         assert_eq!(block_on(w.sync(online, FULL_SCAN)), Ok(()));
-    }
-
-    #[test]
-    fn abort_restores_refresh_before_any_write() {
-        let c = Arc::new(AbortController::new());
-        let fire = c.clone();
-        let (url, _) = counted(move |path, n| {
-            if path.ends_with("/status") {
-                if n == 0 {
-                    fire.abort();
-                }
-                ("200 OK", br#"{"confirmed":true,"block_height":1}"#.to_vec())
-            } else if path == "/blocks/tip/height" {
-                ("200 OK", b"1".to_vec())
-            } else {
-                ("404 Not Found", vec![])
-            }
-        });
-        let (mut w, online) = setup_at(&url);
-        let txid = "11".repeat(32);
-        seed_vanilla(
-            &w,
-            &txid,
-            WalletTransactionType::SendBtc,
-            TransferStatus::WaitingConfirmations,
-            vec![],
-        );
-        let status = |w: &Wallet| w.database.iter_wallet_transactions().unwrap()[0].status;
-        let before = state(&w);
-        let res = block_on(w.with_abort(Some(c.signal()), async |w| {
-            w.refresh(online.clone(), None, vec![], true).await
-        }));
-        assert_eq!(res.err(), Some(Error::Aborted));
-        assert_eq!(status(&w), TransferStatus::WaitingConfirmations);
-        assert_eq!(state(&w), before);
-        block_on(w.refresh(online, None, vec![], true)).unwrap();
-        assert_eq!(status(&w), TransferStatus::Settled);
     }
 
     #[test]
@@ -18065,11 +23830,17 @@ mod abort_tests {
             batch: false,
             signature: s!("sig"),
         };
+        let seen = std::cell::RefCell::new(vec![]);
         cut!(async |p: &ProxyClient| {
-            p.post_consignment(&data, b"consignment", "0", "0")
-                .await
-                .map(|_| ())
+            let mut maybe_received = false;
+            let res = p
+                .post_consignment(&data, b"consignment", "0", "0", &mut maybe_received)
+                .await;
+            seen.borrow_mut().push(maybe_received);
+            res.map(|_| ())
         });
+        // cut in flight: the proxy may have it; refused before the send: it has nothing
+        assert_eq!(*seen.borrow(), vec![true, false]);
     }
 
     #[test]
@@ -18112,5 +23883,65 @@ mod abort_tests {
         ));
         assert_eq!(res.err(), Some(Error::Aborted));
         assert_eq!(count.load(SeqCst), 0);
+    }
+
+    // The signal fires while the end step broadcasts: the call returns the result of that step.
+    #[test]
+    fn one_shot_calls_keep_their_end_after_abort() {
+        let addr = make_test_wallet().get_address().unwrap();
+        for rejected in [false, true] {
+            for create in [false, true] {
+                let c = Arc::new(AbortController::new());
+                let fire = c.clone();
+                let (url, _) = counted(move |path, _| match path {
+                    "/tx" => {
+                        fire.abort();
+                        if rejected {
+                            ("400 Bad Request", b"min relay fee not met".to_vec())
+                        } else {
+                            ("200 OK", vec![])
+                        }
+                    }
+                    p if p.ends_with("/status") => ("200 OK", br#"{"confirmed":false}"#.to_vec()),
+                    "/blocks/tip/height" => ("200 OK", b"1".to_vec()),
+                    _ => ("404 Not Found", vec![]),
+                });
+                let (mut w, online) = setup_at(&url);
+                fund_vanilla(&mut w, 100_000);
+                let res = block_on(w.with_abort(Some(c.signal()), async |w| {
+                    if create {
+                        w.create_utxos(online, false, false, Some(1), Some(1000), 1, true)
+                            .await
+                            .map(|_| None)
+                    } else {
+                        w.send_btc(online, addr.clone(), 1000, 1, true)
+                            .await
+                            .map(Some)
+                    }
+                }));
+                assert!(c.signal().aborted());
+                let rows = w.database.iter_wallet_transactions().unwrap();
+                if rejected {
+                    assert!(matches!(res, Err(Error::MinFeeNotMet { .. })), "{res:?}");
+                    assert!(rows.is_empty());
+                    continue;
+                }
+                let sent = res.unwrap();
+                assert_eq!(rows.len(), 1);
+                let txid = &rows[0].txid;
+                if let Some(sent) = sent {
+                    assert_eq!(&sent, txid);
+                }
+                if create {
+                    assert!(
+                        w.database
+                            .iter_txos()
+                            .unwrap()
+                            .iter()
+                            .any(|t| &t.txid == txid)
+                    );
+                }
+            }
+        }
     }
 }

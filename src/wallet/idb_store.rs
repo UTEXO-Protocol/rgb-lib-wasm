@@ -4,11 +4,12 @@ use bdk_wallet::ChangeSet;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use rgbstd::persistence::Stock;
 
 use crate::{
+    Error,
     database::{memory_db::InMemoryDb, rgb_store::MemRgbStore},
     utils::MemStock,
 };
@@ -19,7 +20,7 @@ const STORE_NAME: &str = "snapshots";
 
 /// A serializable snapshot of wallet state for IndexedDB persistence.
 #[derive(Serialize, Deserialize)]
-pub struct WalletSnapshot {
+pub(crate) struct WalletSnapshot {
     /// Random id of the wallet object that wrote this snapshot.
     pub writer: u64,
     /// Monotonic wallet-local snapshot sequence used to reject stale writes.
@@ -29,17 +30,19 @@ pub struct WalletSnapshot {
     /// The BDK wallet changeset.
     pub bdk_changeset: Option<ChangeSet>,
     /// Artifacts of RGB operations, and the consignments of ended ones, keyed by TXID.
-    pub(crate) transfer_artifacts: HashMap<String, super::online::TransferArtifacts>,
-    /// Received consignment bytes keyed by recipient_id.
+    pub(crate) transfer_artifacts: HashMap<String, crate::wallet::TransferArtifacts>,
+    /// Received consignment bytes keyed by receive dir of the transfer.
     #[serde(default)]
     pub received_consignments: HashMap<String, Vec<u8>>,
-    /// Proxy data of each received consignment keyed by recipient_id.
+    /// Proxy data of each received consignment keyed by receive dir of the transfer.
     pub(crate) received_consignment_meta: HashMap<String, super::ReceivedConsignmentMeta>,
-    /// Signed TXs released by the sender proxy keyed by recipient_id.
+    /// History TXs that must reach the safe height, keyed by receive dir of the transfer.
+    pub(crate) received_unsafe_txids: HashMap<String, BTreeSet<String>>,
+    /// Signed TXs released by the sender proxy keyed by receive dir of the transfer.
     pub received_signed_txs: HashMap<String, Vec<u8>>,
-    /// Received mints keyed by recipient_id.
+    /// Received mints keyed by receive dir of the transfer.
     pub(crate) received_mints: HashMap<String, super::ReceivedMint>,
-    /// Mint locks a received consignment waits for, keyed by recipient_id.
+    /// Mint locks a received consignment waits for, keyed by receive dir of the transfer.
     pub(crate) pending_mint_locks: HashMap<String, super::PendingMintLocks>,
     /// Media bytes keyed by hex digest.
     pub(crate) media: HashMap<String, Vec<u8>>,
@@ -78,7 +81,7 @@ async fn open_db() -> Result<idb::Database, String> {
 ///
 /// `loaded` is the writer and sequence of the snapshot this wallet loaded from IndexedDB.
 /// Fail when nothing is written: the stored snapshot is not from this wallet, or it is not older.
-pub async fn save_snapshot(
+pub(crate) async fn save_snapshot(
     key: &str,
     snapshot: &WalletSnapshot,
     loaded: Option<(u64, u64)>,
@@ -217,8 +220,7 @@ pub(crate) fn deserialize_stock(store_b64: &str) -> Result<MemStock, String> {
     Ok(Stock::with(MemRgbStore::from_bytes(&bytes)?))
 }
 
-/// Load a wallet snapshot from IndexedDB for the given key.
-pub async fn load_snapshot(key: &str) -> Result<Option<WalletSnapshot>, String> {
+async fn load_value(key: &str) -> Result<Option<JsValue>, String> {
     let db = open_db().await?;
     let tx = db
         .transaction(&[STORE_NAME], idb::TransactionMode::ReadOnly)
@@ -228,23 +230,59 @@ pub async fn load_snapshot(key: &str) -> Result<Option<WalletSnapshot>, String> 
         .map_err(|e| format!("IndexedDB store error: {e:?}"))?;
 
     let js_key = JsValue::from_str(key);
-    let result = store
+    store
         .get(js_key)
         .map_err(|e| format!("IndexedDB get error: {e:?}"))?
         .await
-        .map_err(|e| format!("IndexedDB get error: {e:?}"))?;
+        .map_err(|e| format!("IndexedDB get error: {e:?}"))
+}
 
-    match result {
+#[derive(Deserialize)]
+struct ManifestVersion {
+    version: u8,
+}
+
+#[derive(Deserialize)]
+struct SnapshotVersion {
+    manifest: ManifestVersion,
+}
+
+/// Decode a snapshot. Check the manifest version first, as rgb-lib does.
+pub(crate) fn decode_snapshot(json: &str) -> Result<WalletSnapshot, Error> {
+    let decode_err = |e: serde_json::Error| Error::Database {
+        details: format!("Deserialize error: {e}"),
+    };
+    let version = serde_json::from_str::<SnapshotVersion>(json)
+        .map_err(decode_err)?
+        .manifest
+        .version;
+    if version != super::offline::WALLET_MANIFEST_VERSION {
+        return Err(Error::UnsupportedWalletManifestVersion {
+            version: version.to_string(),
+        });
+    }
+    serde_json::from_str(json).map_err(decode_err)
+}
+
+/// Load a wallet snapshot from IndexedDB for the given key.
+pub(crate) async fn load_snapshot(key: &str) -> Result<Option<WalletSnapshot>, Error> {
+    match load_value(key)
+        .await
+        .map_err(|details| Error::Database { details })?
+    {
         Some(js_val) => {
-            let json_str = js_val
-                .as_string()
-                .ok_or_else(|| "IndexedDB value is not a string".to_string())?;
-            let snapshot: WalletSnapshot =
-                serde_json::from_str(&json_str).map_err(|e| format!("Deserialize error: {e}"))?;
-            Ok(Some(snapshot))
+            let json_str = js_val.as_string().ok_or_else(|| Error::Database {
+                details: "IndexedDB value is not a string".to_string(),
+            })?;
+            Ok(Some(decode_snapshot(&json_str)?))
         }
         None => Ok(None),
     }
+}
+
+/// Return true when the key holds a value. It does not decode the value.
+pub(crate) async fn snapshot_exists(key: &str) -> Result<bool, String> {
+    Ok(load_value(key).await?.is_some())
 }
 
 #[cfg(test)]
@@ -255,6 +293,19 @@ mod tests {
     use rgbstd::containers::ConsignmentExt;
     use rgbstd::contract::IssuerWrapper;
     use schemata::NonInflatableAsset;
+
+    #[test]
+    fn decode_snapshot_checks_version_first() {
+        assert!(matches!(
+            decode_snapshot(r#"{"manifest":{"version":2}}"#),
+            Err(Error::UnsupportedWalletManifestVersion { ref version }) if version == "2"
+        ));
+        assert!(matches!(
+            decode_snapshot(r#"{"manifest":{"version":1}}"#),
+            Err(Error::Database { .. })
+        ));
+        assert!(matches!(decode_snapshot("x"), Err(Error::Database { .. })));
+    }
 
     #[test]
     fn stock_serialize_round_trip_empty() {
@@ -325,9 +376,10 @@ mod tests {
         // Serialize → JSON round-trip (simulates IndexedDB save/load)
         let s = serialize_stock(&stock).expect("serialize stock with contract");
 
-        let mut transfer_artifact = crate::wallet::online::TransferArtifacts::default();
+        let mut transfer_artifact = crate::wallet::TransferArtifacts::default();
         transfer_artifact
             .consignment_bytes
+            .get_mut()
             .insert("asset-id".to_owned(), vec![1, 2, 3, 4]);
         transfer_artifact.signed_tx = Some(vec![9]);
         transfer_artifact.fascia = Some(vec![7, 8]);
@@ -349,8 +401,11 @@ mod tests {
                     sender_pubkey: "pk".to_owned(),
                     consignment_hash: "hash".to_owned(),
                     batch: true,
-                    unsafe_txids: BTreeSet::from(["txid".to_owned()]),
                 },
+            )]),
+            received_unsafe_txids: HashMap::from([(
+                "rid".to_owned(),
+                BTreeSet::from(["txid".to_owned()]),
             )]),
             received_signed_txs: HashMap::from([("rid".to_owned(), vec![6])]),
             received_mints: HashMap::from([(
@@ -380,7 +435,7 @@ mod tests {
             .get("funding-txid")
             .expect("restore pending transfer artifact");
         assert_eq!(
-            restored_artifact.consignment_bytes.get("asset-id"),
+            restored_artifact.consignment_bytes.borrow().get("asset-id"),
             Some(&vec![1, 2, 3, 4])
         );
         assert_eq!(restored_artifact.signed_tx, Some(vec![9]));
@@ -393,6 +448,10 @@ mod tests {
         assert_eq!(
             restored_snapshot.received_consignment_meta,
             snapshot.received_consignment_meta
+        );
+        assert_eq!(
+            restored_snapshot.received_unsafe_txids,
+            snapshot.received_unsafe_txids
         );
         assert_eq!(
             restored_snapshot.received_signed_txs,

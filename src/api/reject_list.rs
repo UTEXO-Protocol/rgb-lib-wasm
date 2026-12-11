@@ -56,6 +56,7 @@ impl RejectListClient {
         let signal = web_sys::AbortSignal::any(&js_sys::Array::of2(&timeout, &guard.0.signal()));
         let resp = gloo_net::http::Request::get(&self.base_url)
             .redirect(web_sys::RequestRedirect::Error)
+            .cache(web_sys::RequestCache::NoStore)
             .abort_signal(Some(&signal))
             .send()
             .await
@@ -75,8 +76,7 @@ impl RejectListClient {
         let mut resp = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(CLIENT_TIMEOUT)
-            .build()
-            .map_err(Self::req_err)?
+            .build()?
             .get(&self.base_url)
             .send()
             .await

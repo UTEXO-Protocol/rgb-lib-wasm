@@ -44,7 +44,9 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --target wasm32-unknown-unknown
+      - run: cargo check --no-default-features --target wasm32-unknown-unknown
+      - run: RUSTFLAGS="-D warnings" cargo check --all-targets
+      - run: RUSTFLAGS="-D warnings" cargo check --all-targets --target wasm32-unknown-unknown
 
   doc:
     name: Documentation
@@ -65,6 +67,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --lib
+      - run: cargo test --lib --features camel_case js_shape_
+      - run: cargo test --test rgb_lib_paths
+      - run: cargo test --test docs
+      - run: cargo test --no-default-features --lib
+      - run: cargo test --no-default-features --test rgb_lib_paths
 
   wasm-tests:
     name: WASM tests (Firefox)
@@ -77,12 +84,31 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install wasm-pack
         run: cargo install wasm-pack@0.14.0
+      - name: Check the TypeScript types
+        working-directory: bindings/wasm
+        run: |
+          wasm-pack build --dev --target web --out-dir pkg
+          D=pkg/rgb_lib_wasm_bindings.d.ts
+          API=$(awk '/^export interface InitOutput/,/^}/ {next} {print}' "$D" | grep -vE '^\s*(/\*\*|\*)')
+          SIGS=$(printf '%s\n' "$API" | grep -E '^(export function |    (static )?[a-zA-Z_][a-zA-Z0-9_]*\(|    constructor\()')
+          fail=0
+          if printf '%s\n' "$API" | grep -nwE 'any'; then echo "::error::any in the generated types"; fail=1; fi
+          if printf '%s\n' "$SIGS" | grep -nE '[(,] *[a-z][a-z0-9]*(_[a-z0-9]+)+\??:'; then echo "::error::snake_case parameter"; fail=1; fi
+          if printf '%s\n' "$SIGS" | grep -nE '[(,] *(network|bitcoinNetwork|witnessVersion|encryption)\??: string\b'; then echo "::error::enum parameter typed string"; fail=1; fi
+          for check in 'WalletDataInput|maxAllocationsPerUtxo: number | bigint;' 'WalletData|maxAllocationsPerUtxo: number;' \
+              'SinglesigKeysInput|vanillaKeychain: number | bigint | null;' 'SinglesigKeys|vanillaKeychain: number | null;'; do
+            name=${check%%|*}; field=${check#*|}
+            if ! awk -v h="export interface $name {" '$0 == h {p=1} p {print} p && /^}/ {exit}' "$D" | grep -qxF "    $field"; then
+              echo "::error::$name lacks $field"; fail=1
+            fi
+          done
+          exit $fail
       - name: Run key tests
         run: wasm-pack test --headless --firefox --release -- --test keys_wasm
       - name: Run proof of work tests
         env:
           WASM_BINDGEN_TEST_TIMEOUT: 300
-        run: wasm-pack test --headless --firefox --release -- --test pow_wasm
+        run: 'wasm-pack test --headless --firefox --release --lib -- encryption::pow_tests::'
       - name: Run overflow check tests
         run: wasm-pack test --headless --firefox --release -- --test overflow_checks_wasm
       - name: Run indexer registry tests
@@ -230,13 +256,19 @@ jobs:
         if: matrix.group == 'send'
         env:
           WASM_BINDGEN_TEST_TIMEOUT: 600
-        run: wasm-pack test --headless --firefox --release --test receive_wasm
+        run: 'wasm-pack test --headless --firefox --release --lib -- test_receive::'
 
       - name: Run persistence tests
         if: matrix.group == 'wallet'
         env:
           WASM_BINDGEN_TEST_TIMEOUT: 1800
         run: wasm-pack test --headless --firefox --release --test persistence_wasm
+
+      - name: Run persistence store tests
+        if: matrix.group == 'wallet'
+        env:
+          WASM_BINDGEN_TEST_TIMEOUT: 1800
+        run: 'wasm-pack test --headless --firefox --release --lib -- test_persistence::'
 
       - name: Run send tests
         if: matrix.group == 'send'
@@ -258,6 +290,12 @@ jobs:
           WASM_BINDGEN_TEST_TIMEOUT: 1800
         run: 'wasm-pack test --headless --firefox --release --lib -- test_burn::'
 
+      - name: Run UDA and CFA tests
+        if: matrix.group == 'lib'
+        env:
+          WASM_BINDGEN_TEST_TIMEOUT: 1800
+        run: 'wasm-pack test --headless --firefox --release --lib -- test_uda_cfa::'
+
       - name: Run BFA mint tests
         if: matrix.group == 'mint'
         env:
@@ -269,6 +307,11 @@ jobs:
         env:
           WASM_BINDGEN_TEST_TIMEOUT: 1800
         run: 'wasm-pack test --headless --firefox --release --lib -- test_send::'
+      - name: Run invoice reuse tests
+        if: matrix.group == 'receive-check'
+        env:
+          WASM_BINDGEN_TEST_TIMEOUT: 1800
+        run: 'wasm-pack test --headless --firefox --release --lib -- test_invoice_reuse::'
       - name: Run import tests
         if: matrix.group == 'lib'
         env:
@@ -284,6 +327,12 @@ jobs:
         env:
           WASM_BINDGEN_TEST_TIMEOUT: 1800
         run: 'wasm-pack test --headless --firefox --release --lib -- test_vanilla::'
+
+      - name: Run address reuse tests
+        if: matrix.group == 'lib'
+        env:
+          WASM_BINDGEN_TEST_TIMEOUT: 1800
+        run: 'wasm-pack test --headless --firefox --release --lib -- test_address_reuse::'
 
       - name: Stop regtest services
         if: always()
