@@ -18,8 +18,8 @@ use crate::wallet::{
     WalletData,
 };
 use crate::{
-    AssetSchema, Assignment, BitcoinNetwork, Error, Fascia, FileContent, OS_ASSET, RgbTransfer,
-    TS_BURN, TransferKind, TransferStatus, TypeOfTransition,
+    AssetSchema, Assignment, AssignmentsCollection, BitcoinNetwork, Error, Fascia, FileContent,
+    OS_ASSET, RgbTransfer, TS_BURN, TransferKind, TransferStatus, TypeOfTransition,
     no_wallet::{ValidationOptions, validate_consignment},
 };
 use amplify::confinement::{Confined, U32};
@@ -1268,6 +1268,154 @@ async fn ifa_send_retry_keeps_only_final_artifacts() {
     let spent = info["assignments_spent"].as_object().unwrap();
     assert!(!spent.is_empty());
     assert!(!spent.contains_key(&rejected_outpoint));
+}
+
+#[wasm_bindgen_test]
+async fn ifa_reject_list_insufficient_assignments_near_maximum() {
+    let (mut b, b_online) =
+        funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]), 3).await;
+    for (assignment, inflation, name) in [
+        (
+            Assignment::Fungible as fn(u64) -> Assignment,
+            false,
+            "near-max-fungible",
+        ),
+        (Assignment::InflationRight, true, "near-max-inflation"),
+    ] {
+        let url = format!("{REGTEST_HELPER_URL}/reject-list/test/{name}");
+        serve_reject_list(&url, "");
+        let (mut a, a_online) =
+            funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]), 5).await;
+        let amounts = vec![10, u64::MAX - 11];
+        let (fungible, inflation_amounts) = if inflation {
+            (vec![1], amounts)
+        } else {
+            (amounts, vec![1])
+        };
+        let asset_id = a
+            .issue_asset_ifa(
+                s("IFA"),
+                s("Inflatable"),
+                0,
+                fungible,
+                inflation_amounts,
+                Some(url.clone()),
+                false,
+                None,
+                false,
+            )
+            .unwrap()
+            .asset_id;
+        let rejected = opouts_holding(&mut a, &asset_id, &assignment(10))
+            .await
+            .concat();
+        assert_eq!(rejected.len(), 1);
+        serve_reject_list(&url, &rejected[0].to_string());
+        let rid = invoice(&mut b, &b_online, Assignment::Any, &[PROXY_URL]).await;
+        let map = |amount: u64| {
+            HashMap::from([(
+                asset_id.clone(),
+                vec![Recipient {
+                    assignment: assignment(amount),
+                    ..recipient(&rid, 0, None, PROXY_URL)
+                }],
+            )])
+        };
+        let available = AssignmentsCollection {
+            fungible: if inflation { 1 } else { u64::MAX - 11 },
+            inflation: if inflation { u64::MAX - 11 } else { 1 },
+            ..Default::default()
+        };
+        let send = async |w: &mut Wallet, amount: u64| {
+            w.send(
+                a_online.clone(),
+                map(amount),
+                false,
+                1,
+                1,
+                default_send_expiration(),
+                Some(transport_endpoint(PROXY_URL)),
+            )
+            .await
+            .map(|_| ())
+        };
+        // Adding the rejected 10 to u64::MAX - 5 overflows.
+        let begin = begin_map(&mut a, &a_online, map(u64::MAX - 5), false)
+            .await
+            .map(|_| ());
+        let sent = send(&mut a, u64::MAX - 5).await;
+        for result in [begin, sent] {
+            assert!(
+                matches!(&result, Err(Error::InsufficientAssignments { asset_id: id, available: av })
+                    if *id == asset_id && *av == available),
+                "{result:?}"
+            );
+        }
+
+        // The other holdings cover this amount, so the retry succeeds.
+        a.send_begin(
+            a_online.clone(),
+            map(u64::MAX - 11),
+            false,
+            1,
+            1,
+            default_send_expiration(),
+            Some(transport_endpoint(PROXY_URL)),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        send(&mut a, u64::MAX - 11).await.unwrap();
+    }
+}
+
+#[wasm_bindgen_test]
+async fn ifa_reject_list_retry_skips_earlier_rejections() {
+    let url = format!("{REGTEST_HELPER_URL}/reject-list/test/earlier-rejections");
+    serve_reject_list(&url, "");
+    let (mut a, a_online) =
+        funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]), 6).await;
+    let (mut b, b_online) =
+        funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]), 1).await;
+    let asset_id = a
+        .issue_asset_ifa(
+            s("IFA"),
+            s("Inflatable"),
+            0,
+            vec![5, 6, 10, 20],
+            vec![1],
+            Some(url.clone()),
+            false,
+            None,
+            false,
+        )
+        .unwrap()
+        .asset_id;
+    let mut list = vec![];
+    for amount in [10, 20] {
+        let opouts = opouts_holding(&mut a, &asset_id, &Assignment::Fungible(amount))
+            .await
+            .concat();
+        assert_eq!(opouts.len(), 1);
+        list.push(opouts[0].to_string());
+    }
+    serve_reject_list(&url, &list.join("\n"));
+    let rid = invoice(&mut b, &b_online, Assignment::Any, &[PROXY_URL]).await;
+    let map = HashMap::from([(asset_id.clone(), vec![recipient(&rid, 12, None, PROXY_URL)])]);
+
+    // This retry rejects the 20. The 10 rejected earlier does not count.
+    let result = begin_map(&mut a, &a_online, map, false).await;
+    let available = AssignmentsCollection {
+        fungible: 11,
+        inflation: 1,
+        ..Default::default()
+    };
+    assert!(
+        matches!(&result, Err(Error::InsufficientAssignments { asset_id: id, available: av })
+            if *id == asset_id && *av == available),
+        "{result:?}"
+    );
 }
 
 #[wasm_bindgen_test]
