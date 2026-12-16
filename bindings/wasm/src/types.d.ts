@@ -593,6 +593,7 @@ export interface RgbOutputInfo {
     assignment: Assignment;
     isConcealed: boolean;
     recipientId: string | null;
+    /** Whether the output is the wallet's, or null without a wallet. An output on a spent outpoint is not the wallet's, also if this PSBT spends it. The wallet learns of spends from its own broadcasts and from outputs that a sync first records. A spend made elsewhere of a known outpoint still reports it as the wallet's. */
     isOurs: boolean | null;
     isTerminal: boolean | null;
 }

@@ -3681,6 +3681,10 @@ impl Wallet {
     /// in it, or that the bundle does not spend, is an error, as is an allocation of a contract the
     /// fascia has no bundle for on an output the PSBT spends, which would be lost.
     ///
+    /// An output on a spent outpoint is not the wallet's (`is_ours`), also if the PSBT spends it.
+    /// The wallet learns of spends from its own broadcasts and from outputs that a sync first
+    /// records. A spend made elsewhere of a known outpoint still reports it as the wallet's.
+    ///
     /// A fascia longer than `max_fascia_size` bytes gives [`Error::FileTooLarge`], and a fascia
     /// with more than `max_bundles` bundles gives [`Error::RgbInspection`].
     pub fn inspect_fascia(
@@ -3719,19 +3723,24 @@ impl Wallet {
             .iter()
             .map(|input| input.previous_output)
             .collect();
+        // A TXO that does not exist yet is still the wallet's.
         let is_revealed_seal_ours = |txid: TxPtr, vout: u32| -> bool {
-            if txid == TxPtr::WitnessTx {
-                psbt.unsigned_tx
+            match txid {
+                TxPtr::WitnessTx => psbt
+                    .unsigned_tx
                     .output
                     .get(vout as usize)
                     .map(|output| self.bdk_wallet.is_mine(output.script_pubkey.clone()))
-                    .unwrap_or(false)
-            } else {
-                let outpoint = Outpoint {
-                    txid: txid.to_string(),
-                    vout,
-                };
-                self.database.get_txo(&outpoint).unwrap_or(None).is_some()
+                    .unwrap_or(false),
+                TxPtr::Txid(txid) => {
+                    let outpoint = OutPoint::new(txid, vout);
+                    !prev_outputs.contains(&outpoint)
+                        && self
+                            .database
+                            .get_txo(&outpoint.into())
+                            .unwrap_or(None)
+                            .is_some_and(|txo| !txo.spent)
+                }
             }
         };
         let inspection = fascia_inspection(
@@ -3772,7 +3781,9 @@ impl Wallet {
                             .as_store()
                             .seal_of_secret(*seal)
                             .unwrap_or(None)
-                            .is_some(),
+                            .is_some_and(|seal| {
+                                is_revealed_seal_ours(seal.txid, seal.vout.into_u32())
+                            }),
                     })
                 };
                 let mut operation = bundle_info(
