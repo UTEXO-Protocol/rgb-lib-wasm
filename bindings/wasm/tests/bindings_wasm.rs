@@ -1246,6 +1246,16 @@ async fn inspect_psbt_js() {
     assert!(total.loose_eq(&JsValue::from(
         expected["total_input_sat"].as_u64().unwrap()
     )));
+    let fee = prop(&v, "feeSat");
+    assert!(fee.is_bigint());
+    assert!(fee.loose_eq(&JsValue::from(expected["fee_sat"].as_u64().unwrap())));
+    // outputs above inputs give no fee
+    let edge = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/inspection/psbt_edge.psbt"
+    ));
+    let e = w.inspect_psbt(edge.trim()).unwrap();
+    assert!(prop(&e, "feeSat").is_null());
     assert!(err(w.inspect_psbt("x").unwrap_err()).starts_with("Invalid PSBT"));
 }
 
