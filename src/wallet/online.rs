@@ -3726,8 +3726,16 @@ impl Wallet {
                 txid: ActiveValue::Set(psbt.unsigned_tx.compute_txid().to_string()),
                 r#type: ActiveValue::Set(r#type),
             })?;
-        self.database
-            .set_reserved_txos(tx_inputs(&psbt.unsigned_tx), Some(idx), None)?;
+        // An input that another operation reserved keeps that reservation.
+        let reserved: HashSet<Outpoint> = self
+            .database
+            .iter_reserved_txos()?
+            .into_iter()
+            .map(Outpoint::from)
+            .collect();
+        let mut inputs = tx_inputs(&psbt.unsigned_tx);
+        inputs.retain(|i| !reserved.contains(i));
+        self.database.set_reserved_txos(inputs, Some(idx), None)?;
         self.update_backup_info(false)?;
         Ok(())
     }
@@ -14105,6 +14113,23 @@ pub(crate) mod send_end_tests {
             .get_wallet_transaction_with_reserved_txos_by_txid(&txid);
         assert!(row.unwrap().unwrap().1.is_empty());
         assert!(wallet.get_reserved_vanilla_outpoints().unwrap().is_empty());
+    }
+
+    #[test]
+    fn vanilla_begin_keeps_the_reservations_of_others() {
+        let (wallet, _) = setup();
+        let (psbt, txid) = dummy_psbt();
+        let parsed = Psbt::from_str(&psbt).unwrap();
+        wallet
+            .database
+            .set_reserved_txos(tx_inputs(&parsed.unsigned_tx), None, Some(1))
+            .unwrap();
+        let before = wallet.database.iter_reserved_txos().unwrap();
+        let res = wallet._record_vanilla_begin(&parsed, WalletTransactionType::Drain);
+        assert_eq!(res, Ok(()));
+        let row = wallet.database.get_wallet_transaction_by_txid(&txid);
+        assert_eq!(row.unwrap().unwrap().r#type, WalletTransactionType::Drain);
+        assert_eq!(wallet.database.iter_reserved_txos().unwrap(), before);
     }
 
     #[test]
