@@ -23782,14 +23782,30 @@ mod sync_options_tests {
             txid: a.to_string(),
             vout: 0,
         };
+        // the first sync records this TXO unspent, then a transaction spends it
+        let _ = wallet
+            .bdk_wallet
+            .reveal_addresses_to(KeychainKind::External, 1)
+            .count();
+        let colored = spk(&wallet, KeychainKind::External, 1);
+        let foreign = OutPoint::new(Txid::from_str(&"33".repeat(32)).unwrap(), 0);
+        let known_txid = pay(&mut wallet, colored, foreign);
+        let known = Outpoint {
+            txid: known_txid.to_string(),
+            vout: 0,
+        };
         wallet
             .update_db_colored_txos_from_bdk(false, &HashMap::new())
             .unwrap();
         assert!(wallet.database.get_txo(&outpoint).unwrap().is_none());
+        assert!(!wallet.database.get_txo(&known).unwrap().unwrap().spent);
+        pay(&mut wallet, ScriptBuf::new(), OutPoint::new(known_txid, 0));
         wallet
             .update_db_colored_txos_from_bdk(true, &HashMap::new())
             .unwrap();
-        assert!(wallet.database.get_txo(&outpoint).unwrap().is_some());
+        assert!(wallet.database.get_txo(&outpoint).unwrap().unwrap().spent);
+        // a sync does not update the spent flag of a known TXO
+        assert!(!wallet.database.get_txo(&known).unwrap().unwrap().spent);
     }
 
     #[test]

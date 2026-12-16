@@ -326,7 +326,7 @@ async fn ifa_burn_with_and_without_reason_settles() {
         types,
         vec![TypeOfTransition::Transfer, TypeOfTransition::Burn]
     );
-    // the split output on a spent outpoint and the change are ours
+    // the burn spends the outpoint of the split output, so only the change is ours
     let split = inspection.operations[0]
         .transitions
         .iter()
@@ -342,7 +342,7 @@ async fn ifa_burn_with_and_without_reason_settles() {
         outputs,
         vec![
             (Assignment::Fungible(150), Some(true)),
-            (Assignment::Fungible(700), Some(true)),
+            (Assignment::Fungible(700), Some(false)),
         ]
     );
     let spent = psbt.unsigned_tx.input[0].previous_output;

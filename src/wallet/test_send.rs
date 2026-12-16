@@ -7,14 +7,16 @@ use super::offline::{
 use super::online::{
     MOCK_ACCEPT_MULTIPLE_ALLOCATIONS, MOCK_ACK_PENDING, MOCK_BROADCAST_FAIL,
     MOCK_SPAM_HIDDEN_SPENDS, MOCK_SPAM_RECIPIENT_ASSIGNMENTS, RECEIVED_CONSIGNMENT_VALIDATIONS,
-    UTXO_SIZE, tx_inputs,
+    SendBeginResult, UTXO_SIZE, tx_inputs,
 };
 use super::test_bfa::utils::*;
 use super::test_bfa::{funded_wallet, s, send, send_and_settle, settle_both, wallet_data};
 use super::test_receive::new_wallet;
-use crate::database::memory_db::{ActiveValue, DbBatchTransferActMod, DbTransferActMod};
+use crate::database::memory_db::{
+    ActiveValue, DbBatchTransferActMod, DbTransferActMod, DbTxoActMod,
+};
 use crate::no_wallet::inspection::tests::{
-    bump_nonce, commit_to_bundles, fascia_with_bumped_nonce, unbalanced_transfer,
+    bump_nonce, commit_to_bundles, fascia_with_bumped_nonce, recommitted, unbalanced_transfer,
 };
 use crate::no_wallet::{
     RgbTransitionInfo, SpvProofFill, ValidationOptions, ValidationWarning, WitnessValidationStatus,
@@ -31,9 +33,10 @@ use crate::wallet::{
     SinglesigKeys, Transfer, TransferScope, Unspent, Wallet, WalletData, WitnessData,
 };
 use crate::{
-    AbortController, AssetSchema, Assignment, Attachment, BitcoinNetwork, Bytes32, Encryption,
-    Error, MediaType, ReceiveAmountPolicy, RgbTransfer, SpvProof, TransferKind, TransferStatus,
-    TypeOfTransition, WitnessBundle, sha256_digest,
+    AbortController, AssetSchema, AssignVec, Assignment, Attachment, BitcoinNetwork, BuilderSeal,
+    Bytes32, Conceal, Encryption, Error, GraphSeal, KnownTransition, MediaType, NonEmptyVec,
+    OS_ASSET, Operation, ReceiveAmountPolicy, RgbTransfer, SpvProof, TransferKind, TransferStatus,
+    TransitionBundle, TypeOfTransition, TypedAssigns, WitnessBundle, sha256_digest,
 };
 use amplify::confinement::Confined;
 use bdk_wallet::bitcoin::absolute::LockTime;
@@ -3364,6 +3367,198 @@ async fn fail_omitted_contract() {
         matches!(&result, Err(Error::RgbInspection { details }) if details == &expected),
         "{result:?}"
     );
+}
+
+fn seal_on(outpoint: &Outpoint) -> GraphSeal {
+    GraphSeal::new_random(RgbTxid::from_str(&outpoint.txid).unwrap(), outpoint.vout)
+}
+
+/// Save the seal as a blind receive does.
+fn store_secret_seal(wallet: &Wallet, seal: GraphSeal) {
+    let mut runtime = wallet.rgb_runtime().unwrap();
+    runtime.store_secret_seal(seal).unwrap();
+}
+
+/// A started send and one outpoint of the sender in each state.
+struct IsOursSend {
+    begin: SendBeginResult,
+    /// Not spent, and the send does not spend it
+    unspent_outpoint: Outpoint,
+    input_outpoint: Outpoint,
+    /// Spent by an earlier send
+    spent_outpoint: Outpoint,
+}
+
+/// Send part of a NIA asset twice. The first send settles and spends the issuance UTXO.
+/// The second send only starts.
+async fn is_ours_send() -> (Wallet, IsOursSend) {
+    let (mut a, a_online) = nia_wallet(3).await;
+    let (mut b, b_online) = nia_wallet(2).await;
+    let asset_id = issue(&a, vec![AMOUNT]);
+    let spent_outpoint = a
+        .list_unspents(None, false, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|u| {
+            u.rgb_allocations
+                .iter()
+                .any(|al| al.asset_id.as_deref() == Some(asset_id.as_str()))
+        })
+        .unwrap()
+        .utxo
+        .outpoint;
+    send_and_settle(&mut a, &a_online, &mut b, &b_online, &asset_id, 100).await;
+    let unspents = a.list_unspents(None, false, true).await.unwrap();
+    assert!(!unspents.iter().any(|u| u.utxo.outpoint == spent_outpoint));
+    assert!(a.database.get_txo(&spent_outpoint).unwrap().unwrap().spent);
+
+    let recipient_id = invoice(&mut b, &b_online, Assignment::Any, &[PROXY_URL]).await;
+    let begin = a
+        .send_begin(
+            a_online.clone(),
+            HashMap::from([(
+                asset_id.clone(),
+                vec![recipient(&recipient_id, 100, None, PROXY_URL)],
+            )]),
+            false,
+            1,
+            1,
+            default_send_expiration(),
+            Some(transport_endpoint(PROXY_URL)),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let psbt_inputs: Vec<Outpoint> = Psbt::from_str(&begin.psbt)
+        .unwrap()
+        .unsigned_tx
+        .input
+        .iter()
+        .map(|i| Outpoint::from(i.previous_output))
+        .collect();
+    let unspent_outpoint = unspents
+        .iter()
+        .map(|u| &u.utxo)
+        .find(|u| u.colorable && u.exists && !psbt_inputs.contains(&u.outpoint))
+        .unwrap()
+        .outpoint
+        .clone();
+
+    let send = IsOursSend {
+        begin,
+        unspent_outpoint,
+        input_outpoint: psbt_inputs[0].clone(),
+        spent_outpoint,
+    };
+    (a, send)
+}
+
+/// Move the change of the send to `seal`, inspect, and return `is_ours` of that output.
+fn is_ours_with_change_seal(
+    wallet: &Wallet,
+    send: &IsOursSend,
+    seal: BuilderSeal<GraphSeal>,
+) -> Option<bool> {
+    let fascia = parse_fascia(&send.begin.details.fascia, u64::MAX).unwrap();
+    let bundle = fascia.bundles().values().next().unwrap().clone();
+    assert_eq!(bundle.known_transitions.len(), 1);
+
+    let mut transition = bundle.known_transitions[0].transition.clone();
+    let Some(TypedAssigns::Fungible(assigns)) = transition.assignments.get(&OS_ASSET) else {
+        panic!("a NIA transfer assigns fungible state");
+    };
+    let mut assigns: Vec<_> = assigns.iter().cloned().collect();
+    let change = assigns
+        .iter_mut()
+        .find(|a| matches!(a.seal, BuilderSeal::Revealed(_)))
+        .unwrap();
+    let change_amount = change.state.as_u64();
+    change.seal = seal;
+    let assigns = TypedAssigns::Fungible(AssignVec::with(
+        NonEmptyVec::try_from_iter(assigns).unwrap(),
+    ));
+    transition.assignments.insert(OS_ASSET, assigns).unwrap();
+
+    // the PSBT must commit to the changed transition
+    let opid = transition.id();
+    let input_map: BTreeMap<_, _> = bundle
+        .input_map
+        .keys()
+        .map(|opout| (*opout, opid))
+        .collect();
+    let bundle = TransitionBundle {
+        input_map: Confined::from_checked(input_map),
+        known_transitions: NonEmptyVec::with(KnownTransition::new(opid, transition)),
+    };
+    let (psbt, fascia) = recommitted(&send.begin.psbt, &send.begin.details.fascia, bundle);
+
+    let inspection = wallet
+        .inspect_fascia(
+            psbt,
+            &fascia,
+            Some(send.begin.details.entropy),
+            u64::MAX,
+            u32::MAX,
+        )
+        .unwrap();
+    let mut outputs = inspection.operations[0].transitions[0]
+        .outputs
+        .iter()
+        .filter(|o| o.assignment == Assignment::Fungible(change_amount));
+    let output = outputs.next().unwrap();
+    assert!(outputs.next().is_none());
+    output.is_ours
+}
+
+/// State allocated to a spent outpoint is lost, so that output is not the wallet's.
+#[wasm_bindgen_test]
+async fn is_ours_spent_outpoints() {
+    let _reset = ResetMocks;
+    let (a, send) = is_ours_send().await;
+    let is_ours_on = |outpoint: &Outpoint| {
+        is_ours_with_change_seal(&a, &send, BuilderSeal::Revealed(seal_on(outpoint)))
+    };
+
+    assert_eq!(is_ours_on(&send.unspent_outpoint), Some(true));
+
+    assert_eq!(is_ours_on(&send.input_outpoint), Some(false));
+
+    assert_eq!(is_ours_on(&send.spent_outpoint), Some(false));
+
+    // a TXO that does not exist yet is still the wallet's
+    let txo = a.database.get_txo(&send.unspent_outpoint).unwrap().unwrap();
+    a.database
+        .update_txo(DbTxoActMod {
+            idx: ActiveValue::Set(txo.idx),
+            exists: ActiveValue::Set(false),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(is_ours_on(&send.unspent_outpoint), Some(true));
+}
+
+/// As [`is_ours_spent_outpoints`]. A concealed seal is the wallet's only if the wallet saved it.
+#[wasm_bindgen_test]
+async fn is_ours_spent_outpoints_concealed() {
+    let _reset = ResetMocks;
+    let (a, send) = is_ours_send().await;
+    let is_ours_on = |outpoint: &Outpoint, store: bool| {
+        let seal = seal_on(outpoint);
+        if store {
+            store_secret_seal(&a, seal);
+        }
+        is_ours_with_change_seal(&a, &send, BuilderSeal::Concealed(seal.conceal()))
+    };
+
+    assert_eq!(is_ours_on(&send.unspent_outpoint, false), Some(false));
+
+    assert_eq!(is_ours_on(&send.unspent_outpoint, true), Some(true));
+
+    assert_eq!(is_ours_on(&send.input_outpoint, true), Some(false));
+
+    assert_eq!(is_ours_on(&send.spent_outpoint, true), Some(false));
 }
 
 /// The outpoints that a PSBT spends.
