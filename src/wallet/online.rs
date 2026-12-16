@@ -7781,6 +7781,15 @@ impl Wallet {
             return Ok(None);
         }
 
+        // a cancelled send is not broadcast: it completes only if its TX is on-chain
+        if self.is_send_cancelled(batch_transfer, false) {
+            debug!(
+                self.logger,
+                "Every recipient ACKed the cancelled send, not broadcasting it"
+            );
+            return self.complete_batch_if_tx_on_chain(batch_transfer).await;
+        }
+
         // every recipient has ACKed: broadcast the transaction if transfer hasn't expired
 
         // don't broadcast a transfer that has expired: past its expiration the recipient is
@@ -8876,6 +8885,16 @@ impl Wallet {
         clean_ack_signed(&ProxyClient::new(&sender_proxy)?, &transfer_ids, &sk).await
     }
 
+    /// Whether `send_end` cancelled this send: it revoked the signed TX after a post error.
+    fn is_send_cancelled(&self, batch_transfer: &DbBatchTransfer, incoming: bool) -> bool {
+        !incoming
+            && batch_transfer.txid.as_ref().is_some_and(|txid| {
+                self.transfer_artifacts
+                    .get(txid)
+                    .is_some_and(|a| a.send_cancelled)
+            })
+    }
+
     async fn _try_fail_batch_transfer_async(
         &mut self,
         batch_transfer: &DbBatchTransfer,
@@ -8968,8 +8987,13 @@ impl Wallet {
         }
         // an outgoing transfer every recipient ACKed has had its TX released: if it's still
         // waiting for the counterparty it can only be failed once one of the TX inputs has been
-        // spent by another confirmed transaction, which the refresh above detects
-        if !incoming && batch_transfer.status == TransferStatus::WaitingCounterparty {
+        // spent by another confirmed transaction, which the refresh above detects. A cancelled
+        // send is the exception: its TX was revoked before any recipient could get it
+        let send_cancelled = self.is_send_cancelled(batch_transfer, incoming);
+        if !incoming
+            && batch_transfer.status == TransferStatus::WaitingCounterparty
+            && !send_cancelled
+        {
             // read from the DB, as the refresh above may have just stored the ACKs
             let batch_transfer_data = batch_transfer.get_transfers(
                 &self.database.iter_asset_transfers()?,
@@ -8992,9 +9016,13 @@ impl Wallet {
         // sender proxy first
         if revoke_released && !incoming {
             match self.clean_sender_ack(batch_transfer, db_data).await? {
-                CleanAckOutcome::Revoked => {}
-                // the TX was already released to a recipient, who may still broadcast it: deny
-                CleanAckOutcome::Released => return Ok(TryFailBatchTransferOutcome::Denied),
+                // the TX was already released to a recipient, who may still broadcast it: deny.
+                // After every ACK, the proxy cannot tell a revoked TX from a released one. A
+                // cancelled send revoked its TX before any recipient could get it
+                CleanAckOutcome::Released if !send_cancelled => {
+                    return Ok(TryFailBatchTransferOutcome::Denied);
+                }
+                CleanAckOutcome::Revoked | CleanAckOutcome::Released => {}
                 // the proxy no longer knows the operation, so whether the TX was released cannot
                 // be known. Only an operation that completed send_end had a signed TX registered:
                 // it is failed only once its broadcast deadline has passed on the proxy's clock
@@ -12963,6 +12991,7 @@ pub(crate) mod send_end_tests {
         sign_own_inputs, sign_tx, state, state_but_bdk,
     };
     use crate::wallet::rust_only::{AssetColoringInfo, ColoringInfo};
+    use std::sync::OnceLock;
     use strict_encoding::StrictDumb;
 
     const INDEXER_URL: &str = "http://127.0.0.1:1";
@@ -17996,11 +18025,12 @@ pub(crate) mod send_end_tests {
         mocks.iter().skip(1).for_each(|m| m.assert());
     }
 
+    const RELEASED: &str =
+        r#"{"jsonrpc":"2.0","id":null,"error":{"code":-107,"message":"released"}}"#;
+
     #[test]
     fn send_end_revokes_after_any_post_error() {
         const EARLIER: &str = r#"{"jsonrpc":"2.0","id":null,"result":false}"#;
-        const RELEASED: &str =
-            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-107,"message":"released"}}"#;
         const UNKNOWN: &str =
             r#"{"jsonrpc":"2.0","id":null,"error":{"code":-104,"message":"unknown"}}"#;
         const NULL: &str = r#"{"jsonrpc":"2.0","id":null,"result":null}"#;
@@ -18360,16 +18390,29 @@ pub(crate) mod send_end_tests {
 
     // Begin a send of a new asset. Return the asset ID and the signed PSBT.
     fn begin_rgb_send(wallet: &mut Wallet, online: Online, dry_run: bool) -> (String, String) {
-        let asset_id = issue_ifa(wallet, vec![], false, None);
         let mut proxy = mockito::Server::new();
-        let _info = rpc_mock(&mut proxy, "server.info", INFO_BODY);
+        let (asset_id, signed, _) = begin_rgb_send_via(wallet, online, true, dry_run, &mut proxy);
+        (asset_id, signed)
+    }
+
+    // Begin a send of a new asset through `proxy`. Return the asset ID, the signed PSBT and the
+    // batch transfer index.
+    fn begin_rgb_send_via(
+        wallet: &mut Wallet,
+        online: Online,
+        donation: bool,
+        dry_run: bool,
+        proxy: &mut mockito::ServerGuard,
+    ) -> (String, String, Option<i32>) {
+        let asset_id = issue_ifa(wallet, vec![], false, None);
+        rpc_mock(proxy, "server.info", INFO_BODY);
         let endpoint = format!("rpc://{}", proxy.host_with_port());
         let script = new_script(wallet);
         let rid = recipient_id_from_script_buf(script, BitcoinNetwork::Regtest);
         let public_key = hex::encode(recipient_pubkey());
         let invoice_id = crate::encryption::invoice_id(&rid, &public_key);
-        let _check = rpc_mock(
-            &mut proxy,
+        rpc_mock(
+            proxy,
             "invoice.check",
             &format!(
                 r#"{{"jsonrpc":"2.0","id":null,"result":{{"{invoice_id}":{{"status":"available","pow_difficulty":"0"}}}}}}"#
@@ -18386,12 +18429,16 @@ pub(crate) mod send_end_tests {
             transport_endpoints: vec![endpoint.clone()],
             public_key: Some(public_key),
             encryption: Encryption::Required,
-            expiration_timestamp: Some(expiration),
+            expiration_timestamp: Some(if donation {
+                expiration
+            } else {
+                expiration + 2000
+            }),
         };
         let begin = block_on(wallet.send_begin(
             online,
             HashMap::from([(asset_id.clone(), vec![recipient])]),
-            true,
+            donation,
             1,
             1,
             expiration,
@@ -18400,7 +18447,202 @@ pub(crate) mod send_end_tests {
             dry_run,
         ))
         .unwrap();
-        (asset_id, wallet.sign_psbt(begin.psbt, None).unwrap())
+        let signed = wallet.sign_psbt(begin.psbt, None).unwrap();
+        (asset_id, signed, begin.batch_transfer_idx)
+    }
+
+    // A send cancelled when it was ended, after every recipient ACKed.
+    struct Cancelled {
+        wallet: Wallet,
+        online: Online,
+        _proxy: mockito::ServerGuard,
+        clean: mockito::Mock,
+        asset_id: String,
+        signed: String,
+        txid: String,
+        tx: BdkTransaction,
+        idx: i32,
+    }
+
+    // Begin a send to a proxy that stores each consignment, then errors. End it until it is
+    // cancelled. With `on_retry` the first revoke fails: the send is saved and the recipient ACKs.
+    fn cancelled_send(on_retry: bool) -> Cancelled {
+        let (mut wallet, online) = rgb_op_setup(2);
+        let mut proxy = mockito::Server::new();
+        let (asset_id, signed, idx) =
+            begin_rgb_send_via(&mut wallet, online.clone(), false, false, &mut proxy);
+        let idx = idx.unwrap();
+        let tx = Psbt::from_str(&signed).unwrap().extract_tx().unwrap();
+        let txid = tx.compute_txid().to_string();
+        rpc_mock(&mut proxy, "ack.prepare", TRUE_BODY);
+        // the first consignment.post request
+        let posted = Arc::new(OnceLock::new());
+        let store = posted.clone();
+        proxy
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex(s!("consignment.post")))
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |req| {
+                let _ = store.set(req.body().unwrap().clone());
+                INTERNAL_ERROR.into()
+            })
+            .create();
+        let revoke_reply = if on_retry { INTERNAL_ERROR } else { TRUE_BODY };
+        let mut clean = rpc_mock(&mut proxy, "ack.clean", revoke_reply);
+        if on_retry {
+            assert!(block_on(wallet.send_end(online.clone(), signed.clone())).is_ok());
+            assert_eq!(status(&wallet, idx), TransferStatus::WaitingCounterparty);
+            assert!(!wallet.transfer_artifacts[&txid].send_cancelled);
+            let row = batch_transfer_row(&wallet, idx);
+            let hash = stored_consignment_hash(&posted);
+            assert_eq!(row.consignment_hash.as_ref(), Some(&hash));
+            let tid = row.proxy_transfer_id.unwrap();
+            let digest = Wallet::ack_digest(&tid, true, &hash);
+            let sig = hex::encode(sign_ed25519(&ed25519_from_seed(&RECIPIENT_SEED), &digest));
+            let ack = format!(
+                r#"{{"jsonrpc":"2.0","id":null,"result":{{"acks":{{"{tid}":true}},"signatures":{{"{tid}":"{sig}"}}}}}}"#
+            );
+            rpc_mock(&mut proxy, "ack.get", &ack);
+            clean.remove();
+            clean = rpc_mock(&mut proxy, "ack.clean", TRUE_BODY);
+        }
+        assert_eq!(
+            send_end_err(&mut wallet, &online, &signed),
+            Error::NoValidTransportEndpoint
+        );
+        assert_eq!(
+            send_end_err(&mut wallet, &online, &signed),
+            Error::SendCancelled
+        );
+        assert!(wallet.transfer_artifacts[&txid].send_cancelled);
+        let expected = if on_retry {
+            TransferStatus::WaitingCounterparty
+        } else {
+            TransferStatus::Initiated
+        };
+        assert_eq!(status(&wallet, idx), expected);
+        stored_consignment_hash(&posted);
+        // every recipient has ACKed
+        clean.remove();
+        let clean = rpc_mock(&mut proxy, "ack.clean", RELEASED);
+        Cancelled {
+            wallet,
+            online,
+            _proxy: proxy,
+            clean,
+            asset_id,
+            signed,
+            txid,
+            tx,
+            idx,
+        }
+    }
+
+    // The hash of the consignment in the `posted` request, checked as the recipient checks it.
+    fn stored_consignment_hash(posted: &OnceLock<Vec<u8>>) -> String {
+        let body = posted.get().unwrap();
+        let text = String::from_utf8_lossy(body);
+        let field = |name: &str| {
+            let (_, value) = text.split_once(&format!(r#""{name}":""#)).unwrap();
+            value[..64].to_string()
+        };
+        let hash = field("consignment_hash");
+        let head: &[u8] = b"filename=\"consignment\"\r\n\r\n";
+        let start = body.windows(head.len()).position(|w| w == head).unwrap() + head.len();
+        let end = body.windows(4).rposition(|w| w == b"\r\n--").unwrap();
+        Wallet::decrypt_blob_with_shared_key(
+            body[start..end].to_vec(),
+            Encryption::Required,
+            &RECIPIENT_SEED,
+            &field("sender_pk"),
+            &hash,
+        )
+        .unwrap();
+        hash
+    }
+
+    fn assert_reserved(c: &Cancelled) {
+        let reserved = c.wallet.get_reserved_outpoints().unwrap();
+        let inputs = tx_inputs(&c.tx);
+        assert!(!reserved.is_empty());
+        assert!(reserved.iter().all(|o| inputs.contains(o)));
+    }
+
+    fn assert_released(c: &Cancelled) {
+        assert!(c.wallet.get_reserved_outpoints().unwrap().is_empty());
+        let balance = c.wallet.get_asset_balance(c.asset_id.clone()).unwrap();
+        assert!(balance.settled > 0);
+        assert_eq!(balance.spendable, balance.settled);
+    }
+
+    #[test]
+    fn send_post_error_revoked_fail_after_ack() {
+        let mut c = cancelled_send(false);
+        assert_reserved(&c);
+        let online = c.online.clone();
+        assert!(block_on(c.wallet.refresh(online.clone(), None, vec![], true)).is_ok());
+        assert_eq!(status(&c.wallet, c.idx), TransferStatus::Initiated);
+        assert_eq!(
+            block_on(
+                c.wallet
+                    .fail_transfers(online.clone(), Some(c.idx), false, true)
+            ),
+            Ok(true)
+        );
+        assert_eq!(status(&c.wallet, c.idx), TransferStatus::Failed);
+        c.clean.assert();
+        assert_eq!(
+            send_end_err(&mut c.wallet, &online, &c.signed),
+            Error::CannotEndTransfer {
+                txid: c.txid.clone()
+            }
+        );
+        assert_released(&c);
+    }
+
+    #[test]
+    fn send_post_error_revoked_on_retry_fail_after_ack() {
+        let mut c = cancelled_send(true);
+        assert_reserved(&c);
+        let online = c.online.clone();
+        BROADCAST_TXIDS.with_borrow_mut(Vec::clear);
+        assert!(block_on(c.wallet.refresh(online.clone(), None, vec![], true)).is_ok());
+        assert_eq!(batch_transfer_row(&c.wallet, c.idx).ack, Some(true));
+        assert_eq!(
+            status(&c.wallet, c.idx),
+            TransferStatus::WaitingCounterparty
+        );
+        assert!(BROADCAST_TXIDS.with_borrow(Vec::is_empty));
+        assert_eq!(
+            block_on(c.wallet.fail_transfers(online, Some(c.idx), false, true)),
+            Ok(true)
+        );
+        assert_eq!(status(&c.wallet, c.idx), TransferStatus::Failed);
+        c.clean.assert();
+        assert_released(&c);
+    }
+
+    #[test]
+    fn send_post_error_revoked_on_retry_completes_if_on_chain() {
+        for fail in [false, true] {
+            let mut c = cancelled_send(true);
+            let raw = bdk_wallet::bitcoin::consensus::serialize(&c.tx);
+            let url = fake_esplora(esplora_route(Some(raw)));
+            let online = use_esplora(&mut c.wallet, url);
+            if fail {
+                assert_eq!(
+                    block_on(c.wallet.fail_transfers(online, Some(c.idx), false, true)),
+                    Err(Error::CannotFailBatchTransfer)
+                );
+            } else {
+                assert!(block_on(c.wallet.refresh(online, None, vec![], true)).is_ok());
+            }
+            assert_eq!(
+                status(&c.wallet, c.idx),
+                TransferStatus::WaitingConfirmations
+            );
+            c.clean.expect(0).assert();
+        }
     }
 
     // The sender proxy serves an ACK with the signature map `signatures`. The TX is on-chain when
@@ -19611,22 +19853,37 @@ pub(crate) mod send_end_tests {
         idx
     }
 
-    // a batch that waits for some ACKs can be failed
+    // a batch that waits for some ACKs can be failed, unless its TX was released
     #[test]
     fn fail_transfers_fails_partially_acked_batch() {
         let expiration = Some(now().unix_timestamp() + 1000);
-        for (txid, ack_body, expected) in [
-            ("11".repeat(32), ACK_GET_EMPTY.to_string(), vec![None, None]),
+        for (txid, ack_body, clean_body, expected_res, expected) in [
+            (
+                "11".repeat(32),
+                ACK_GET_EMPTY.to_string(),
+                TRUE_BODY,
+                Ok(true),
+                vec![None, None],
+            ),
             (
                 "22".repeat(32),
                 ack_get_body(RECIPIENT_SEED, true),
+                TRUE_BODY,
+                Ok(true),
                 vec![Some(true), None],
+            ),
+            (
+                "33".repeat(32),
+                ACK_GET_EMPTY.to_string(),
+                RELEASED,
+                Err(Error::CannotFailBatchTransfer),
+                vec![None, None],
             ),
         ] {
             let (mut wallet, online) = setup_at(&fake_esplora(esplora_route(None)));
             let mut server = mockito::Server::new();
             let _ack = rpc_mock(&mut server, "ack.get", &ack_body);
-            let _clean = rpc_mock(&mut server, "ack.clean", TRUE_BODY);
+            let clean = rpc_mock(&mut server, "ack.clean", clean_body);
             let idx = seed_two_recipients(
                 &wallet,
                 &txid,
@@ -19637,8 +19894,14 @@ pub(crate) mod send_end_tests {
 
             let res = block_on(wallet.fail_transfers(online, Some(idx), false, true));
 
-            assert_eq!(res, Ok(true));
-            assert_eq!(status(&wallet, idx), TransferStatus::Failed);
+            let expected_status = if expected_res.is_ok() {
+                TransferStatus::Failed
+            } else {
+                TransferStatus::WaitingCounterparty
+            };
+            assert_eq!(res, expected_res);
+            assert_eq!(status(&wallet, idx), expected_status);
+            clean.assert();
             let acks: Vec<Option<bool>> = wallet
                 .database
                 .iter_transfers()
