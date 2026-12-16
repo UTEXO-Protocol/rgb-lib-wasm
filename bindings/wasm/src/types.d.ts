@@ -569,7 +569,7 @@ export interface PsbtInspection {
     outputs: PsbtOutputInfo[];
     totalInputSat: bigint;
     totalOutputSat: bigint;
-    feeSat: bigint;
+    feeSat: bigint | null;
     signatureCount: number;
     sizeVbytes: bigint;
 }
