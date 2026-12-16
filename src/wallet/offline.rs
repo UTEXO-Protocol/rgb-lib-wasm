@@ -3677,6 +3677,10 @@ impl Wallet {
     ///
     /// A fascia has to disclose every transition its bundles commit to.
     ///
+    /// The allocations the transitions spend come from the wallet: an input that is not allocated
+    /// in it, or that the bundle does not spend, is an error, as is an allocation of a contract the
+    /// fascia has no bundle for on an output the PSBT spends, which would be lost.
+    ///
     /// A fascia longer than `max_fascia_size` bytes gives [`Error::FileTooLarge`], and a fascia
     /// with more than `max_bundles` bundles gives [`Error::RgbInspection`].
     pub fn inspect_fascia(
@@ -3740,21 +3744,19 @@ impl Wallet {
                 // they carry, which the validation scripts read
                 let mut stock_inputs = HashMap::new();
                 let mut stock_states = HashMap::new();
-                if let Ok(ass_map) =
-                    runtime.contract_assignments_for(contract_id, prev_outputs.iter().copied())
-                {
-                    for (explicit_seal, opout_state_map) in ass_map {
-                        let outpoint = explicit_seal.to_outpoint();
-                        for (opout, state) in opout_state_map {
-                            let assignment = Assignment::from_opout_and_state(opout, &state);
-                            stock_inputs.insert(opout, (outpoint, assignment));
-                            let state = match state {
-                                AllocatedState::Void => RevealedState::Void,
-                                AllocatedState::Amount(value) => RevealedState::Fungible(value),
-                                AllocatedState::Data(data) => RevealedState::Structured(data),
-                            };
-                            stock_states.insert(opout, state);
-                        }
+                let ass_map =
+                    runtime.contract_assignments_for(contract_id, prev_outputs.iter().copied())?;
+                for (explicit_seal, opout_state_map) in ass_map {
+                    let outpoint = explicit_seal.to_outpoint();
+                    for (opout, state) in opout_state_map {
+                        let assignment = Assignment::from_opout_and_state(opout, &state);
+                        stock_inputs.insert(opout, (outpoint, assignment));
+                        let state = match state {
+                            AllocatedState::Void => RevealedState::Void,
+                            AllocatedState::Amount(value) => RevealedState::Fungible(value),
+                            AllocatedState::Data(data) => RevealedState::Structured(data),
+                        };
+                        stock_states.insert(opout, state);
                     }
                 }
 
@@ -3823,6 +3825,32 @@ impl Wallet {
                 Ok(operation)
             },
         )?;
+
+        // report an invalid PSBT commitment before checking for missing bundles
+        let missing_in_fascia: Vec<_> = runtime
+            .assignments_by_contract(prev_outputs.iter().copied())?
+            .into_iter()
+            .filter(|(contract_id, assignments)| {
+                !assignments.is_empty() && !fascia.bundles().contains_key(contract_id)
+            })
+            .map(|(contract_id, assignments)| {
+                let outpoints: BTreeSet<_> = assignments
+                    .keys()
+                    .map(|explicit_seal| explicit_seal.to_outpoint().to_string())
+                    .collect();
+                format!("{contract_id} on {outpoints:?}")
+            })
+            .collect();
+        if !missing_in_fascia.is_empty() {
+            return Err(Error::RgbInspection {
+                details: format!(
+                    "stock contains allocations of {} contract(s) the fascia has no bundle for, \
+                     which would be lost: {}",
+                    missing_in_fascia.len(),
+                    missing_in_fascia.join(", "),
+                ),
+            });
+        }
         info!(self.logger, "Fascia inspection completed");
         Ok(inspection)
     }

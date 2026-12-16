@@ -816,6 +816,17 @@ impl RgbRuntime {
             .map_err(Error::from)
     }
 
+    /// The assignments on the given outpoints of every contract assigning state there, in a
+    /// single store query.
+    pub(crate) fn assignments_by_contract(
+        &self,
+        outpoints: impl IntoIterator<Item = impl Into<OutPoint>>,
+    ) -> Result<BTreeMap<ContractId, ContractAssignments>, Error> {
+        self.stock
+            .assignments_by_contract(outpoints)
+            .map_err(Error::from)
+    }
+
     #[cfg_attr(not(feature = "esplora"), allow(dead_code))]
     pub(crate) fn contract_schema(&self, contract_id: ContractId) -> Result<Schema, Error> {
         self.stock

@@ -1573,6 +1573,45 @@ pub(crate) mod tests {
         })
     }
 
+    /// Recommit the PSBT to `bundles`. Return it with the updated fascia bytes.
+    pub(crate) fn commit_to_bundles(
+        psbt: &str,
+        fascia: &Fascia,
+        entropy: u64,
+        bundles: BTreeMap<ContractId, TransitionBundle>,
+    ) -> (String, Vec<u8>) {
+        let mut source = MultiSource::with_static_entropy(entropy);
+        source.messages = MediumOrdMap::from_checked(
+            bundles
+                .iter()
+                .map(|(contract_id, bundle)| {
+                    (
+                        ProtocolId::from(*contract_id),
+                        Message::from(bundle.bundle_id()),
+                    )
+                })
+                .collect(),
+        );
+        let tree = MerkleTree::try_commit(&source).unwrap();
+        let mut psbt = Psbt::from_str(psbt).unwrap();
+        let opret_output = psbt
+            .unsigned_tx
+            .output
+            .iter_mut()
+            .find(|o| o.script_pubkey.is_op_return())
+            .unwrap();
+        opret_output.script_pubkey = ScriptBuf::new_op_return(tree.commit_id().to_byte_array());
+        let mut seal_witness = fascia.seal_witness().clone();
+        seal_witness.tx = psbt.unsigned_tx.clone();
+        seal_witness.mpc_merkle_block = MerkleBlock::from(&tree);
+        let fascia = Fascia::new(seal_witness, Confined::from_checked(bundles));
+        let bytes = fascia
+            .to_strict_serialized::<FILE_MAX_LEN>()
+            .unwrap()
+            .release();
+        (psbt.to_string(), bytes)
+    }
+
     /// Commit the only contract of a fascia to the given bundle again. Return the PSBT with the new
     /// commitment and the fascia with the new witness transaction and MPC proof.
     pub(crate) fn recommitted(
@@ -1583,32 +1622,12 @@ pub(crate) mod tests {
         let parsed = parse_fascia(fascia, u64::MAX).unwrap();
         assert_eq!(parsed.bundles().len(), 1);
         let contract_id = *parsed.bundles().keys().next().unwrap();
-        let mut source = MultiSource::with_static_entropy(entropy(fascia));
-        source.messages = MediumOrdMap::from_checked(BTreeMap::from([(
-            ProtocolId::from(contract_id),
-            Message::from(bundle.bundle_id()),
-        )]));
-        let tree = MerkleTree::try_commit(&source).unwrap();
-        let mut psbt = Psbt::from_str(psbt).unwrap();
-        let opret_output = psbt
-            .unsigned_tx
-            .output
-            .iter_mut()
-            .find(|o| o.script_pubkey.is_op_return())
-            .unwrap();
-        opret_output.script_pubkey = ScriptBuf::new_op_return(tree.commit_id().to_byte_array());
-        let mut seal_witness = parsed.seal_witness().clone();
-        seal_witness.tx = psbt.unsigned_tx.clone();
-        seal_witness.mpc_merkle_block = MerkleBlock::from(&tree);
-        let fascia = Fascia::new(
-            seal_witness,
-            Confined::from_checked(BTreeMap::from([(contract_id, bundle)])),
-        );
-        let bytes = fascia
-            .to_strict_serialized::<FILE_MAX_LEN>()
-            .unwrap()
-            .release();
-        (psbt.to_string(), bytes)
+        commit_to_bundles(
+            psbt,
+            &parsed,
+            entropy(fascia),
+            BTreeMap::from([(contract_id, bundle)]),
+        )
     }
 
     /// The only bundle of a fascia.

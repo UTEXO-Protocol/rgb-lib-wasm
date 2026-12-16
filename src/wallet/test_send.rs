@@ -14,11 +14,11 @@ use super::test_bfa::{funded_wallet, s, send, send_and_settle, settle_both, wall
 use super::test_receive::new_wallet;
 use crate::database::memory_db::{ActiveValue, DbBatchTransferActMod, DbTransferActMod};
 use crate::no_wallet::inspection::tests::{
-    bump_nonce, fascia_with_bumped_nonce, unbalanced_transfer,
+    bump_nonce, commit_to_bundles, fascia_with_bumped_nonce, unbalanced_transfer,
 };
 use crate::no_wallet::{
     RgbTransitionInfo, SpvProofFill, ValidationOptions, ValidationWarning, WitnessValidationStatus,
-    WitnessWithoutProof, fill_spv_proofs, inspect_fascia, validate_consignment,
+    WitnessWithoutProof, fill_spv_proofs, inspect_fascia, parse_fascia, validate_consignment,
 };
 use crate::utils::{ABORT_AT, BROADCAST_TXIDS, INDEXER_SYNCS, TRANSITION_BUILDERS_LOADED};
 use crate::wallet::idb_store::{load_snapshot, save_snapshot};
@@ -3284,6 +3284,85 @@ async fn inspect_fascia_with_and_without_wallet() {
     assert_error(
         a.inspect_fascia(psbt, &fascia, Some(entropy), u64::MAX, u32::MAX),
         "doesn't follow the NonInflatableAsset schema",
+    );
+}
+
+/// Inspection without a wallet accepts a fascia that omits a contract of a spent output. The
+/// wallet knows that contract and refuses the fascia.
+#[wasm_bindgen_test]
+async fn fail_omitted_contract() {
+    let (mut a, a_online) =
+        funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Cfa]), 1).await;
+    let (mut b, b_online) = nia_wallet(1).await;
+    let nia_id = issue(&a, vec![1000]);
+    let cfa_id = a
+        .issue_asset_cfa(s("Cfa"), None, 0, vec![1000], None)
+        .unwrap()
+        .asset_id;
+    let has = |al: &[RgbAllocation], id: &str| al.iter().any(|x| x.asset_id.as_deref() == Some(id));
+    let (cfa_outpoint, _) = allocations(&mut a)
+        .await
+        .into_iter()
+        .find(|(_, al)| has(al, &nia_id) && has(al, &cfa_id))
+        .unwrap();
+    let cfa_outpoint = OutPoint::from(cfa_outpoint);
+    let rid = invoice(&mut b, &b_online, Assignment::Any, &[PROXY_URL]).await;
+    let begin = a
+        .send_begin(
+            a_online.clone(),
+            HashMap::from([(nia_id.clone(), vec![recipient(&rid, 66, None, PROXY_URL)])]),
+            false,
+            1,
+            1,
+            default_send_expiration(),
+            Some(transport_endpoint(PROXY_URL)),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let entropy = begin.details.entropy;
+    a.inspect_fascia(
+        begin.psbt.clone(),
+        &begin.details.fascia,
+        Some(entropy),
+        u64::MAX,
+        u32::MAX,
+    )
+    .unwrap();
+    let fascia = parse_fascia(&begin.details.fascia, u64::MAX).unwrap();
+    assert_eq!(fascia.bundles().len(), 2);
+    let nia_cid = ContractId::from_str(&nia_id).unwrap();
+    let nia_bundle = fascia.bundles().get(&nia_cid).unwrap().clone();
+
+    let (psbt, omitting) = commit_to_bundles(
+        &begin.psbt,
+        &fascia,
+        entropy,
+        BTreeMap::from([(nia_cid, nia_bundle)]),
+    );
+
+    let inspection = inspect_fascia(
+        psbt.clone(),
+        &omitting,
+        Some(entropy),
+        u64::MAX,
+        u32::MAX,
+        BitcoinNetwork::Regtest,
+        None,
+    )
+    .unwrap();
+    assert_eq!(inspection.operations.len(), 1);
+    assert_eq!(inspection.operations[0].asset_id, nia_id);
+
+    let expected = format!(
+        "stock contains allocations of 1 contract(s) the fascia has no bundle for, \
+         which would be lost: {cfa_id} on {{\"{cfa_outpoint}\"}}"
+    );
+    let result = a.inspect_fascia(psbt, &omitting, Some(entropy), u64::MAX, u32::MAX);
+    assert!(
+        matches!(&result, Err(Error::RgbInspection { details }) if details == &expected),
+        "{result:?}"
     );
 }
 
