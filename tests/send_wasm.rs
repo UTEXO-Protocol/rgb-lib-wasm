@@ -1656,6 +1656,56 @@ async fn ack() {
     );
 }
 
+// the receive ignores a release of another TX and waits for its own
+#[wasm_bindgen_test]
+async fn recipient_ignores_a_release_of_another_tx() {
+    clear_rpc_hooks();
+    let (mut wallet, online) = sender().await;
+    let (mut rcv, rcv_online) = sender().await;
+    let (_, rid_a, signed_a, _) =
+        begin_send_to(&mut wallet, &online, &mut rcv, &rcv_online, None).await;
+    end(&mut wallet, &online, &signed_a).await.unwrap();
+    let (_, rid_b, signed_b, _) =
+        begin_send_to(&mut wallet, &online, &mut rcv, &rcv_online, None).await;
+    end(&mut wallet, &online, &signed_b).await.unwrap();
+
+    // the proxy answers every ACK with the first released TX
+    rpc_hook(
+        PROXY_URL,
+        "ack.post",
+        "const r = res.result; \
+         if (r && r.signed_tx) { \
+           const f = this.first; \
+           if (!f) this.first = { t: r.signed_tx, h: r.signed_tx_hash, p: r.sender_pk }; \
+           else if (r.signed_tx !== f.t) { r.signed_tx = f.t; r.signed_tx_hash = f.h; r.sender_pk = f.p; } \
+         } \
+         return res;",
+    );
+    let res = rcv
+        .refresh(rcv_online.clone(), None, vec![], false)
+        .await
+        .unwrap();
+    assert!(res.values().all(|r| r.failure.is_none()), "{res:?}");
+    let mut statuses = [&rid_a, &rid_b].map(|rid| transfer_of(&rcv, rid).status);
+    statuses.sort_unstable();
+    assert_eq!(
+        statuses,
+        [
+            TransferStatus::WaitingConfirmations,
+            TransferStatus::WaitingBroadcast
+        ]
+    );
+
+    clear_rpc_hooks();
+    refresh(&mut rcv, &rcv_online).await;
+    for rid in [&rid_a, &rid_b] {
+        assert_eq!(
+            transfer_of(&rcv, rid).status,
+            TransferStatus::WaitingConfirmations
+        );
+    }
+}
+
 // a send at fee rate 1 pays the minimum fee
 #[wasm_bindgen_test]
 async fn min_fee_rate() {
