@@ -232,6 +232,7 @@ impl super::Wallet {
             rgb_store: payload.rgb_store,
             manifest: payload.manifest,
             backup_versions: self.backup_versions.borrow().clone(),
+            backup_attempts: self.backup_attempts.borrow().clone(),
         };
         self.restore_from_snapshot(snapshot)
     }
@@ -297,10 +298,9 @@ use std::rc::Rc;
 use bdk_wallet::bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
 
 use super::backup_store::BackupStoreInfo;
-use super::backup_store::{
-    BACKUP_NAMESPACE, BackupTarget, KvStore, backup_key, check_new_version, decode_backup_blob,
-    encode_backup_blob, store_label,
-};
+use vss_client_lib::backup::{Backup, TargetState};
+
+use super::backup_store::{BackupTarget, CrateStore, KvStore, backup_key, store_label};
 use super::vss::{VssBackupConfig, VssStore};
 
 impl super::Wallet {
@@ -363,31 +363,50 @@ impl super::Wallet {
         let prev = self.database.get_backup_info()?;
         self.update_backup_info(true)?;
         // an upload that started runs to its end
-        let res = crate::abort::end(async {
-            let payload_json = self.serialize_backup_payload()?;
-            let blob =
-                encode_backup_blob(&payload_json, &self.keys.master_fingerprint, &target.key)?;
-            let expected = self.backup_versions.borrow().get(&target.id).copied();
-            let key = self.store_key();
-            let store = &target.store;
-            let mut res = store
-                .write(BACKUP_NAMESPACE, &key, blob.clone(), expected)
-                .await
-                .and_then(|v| check_new_version(v, expected));
-            if matches!(res, Err(Error::BackupStoreVersionConflict { .. })) && expected.is_some() {
-                // Create the key again only when the store lost it.
-                match store.read(BACKUP_NAMESPACE, &key).await {
-                    Ok(None) => {
-                        res = store
-                            .write(BACKUP_NAMESPACE, &key, blob, None)
-                            .await
-                            .and_then(|v| check_new_version(v, None));
-                    }
-                    Ok(Some(_)) => {}
-                    Err(e) => res = Err(e),
+        let res: Result<i64, Error> = crate::abort::end(async {
+            let payload = self.serialize_backup_payload()?;
+            // The snapshot keeps the old backup info until the write succeeds.
+            let new_info = self.database.get_backup_info()?;
+            self.database.replace_backup_info(prev.clone());
+            let store = CrateStore(&*target.store);
+            let backup = Backup {
+                store: &store,
+                key: self.store_key(),
+                fingerprint: &self.keys.master_fingerprint,
+                secret: &target.key,
+            };
+            let state = TargetState {
+                version: self.backup_versions.borrow().get(&target.id).copied(),
+                attempts: self
+                    .backup_attempts
+                    .borrow()
+                    .get(&target.id)
+                    .cloned()
+                    .unwrap_or_default(),
+            };
+            let upload = backup.prepare(&payload, state).await?;
+            let state = upload.state();
+            match state.version {
+                Some(v) => self
+                    .backup_versions
+                    .borrow_mut()
+                    .insert(target.id.clone(), v),
+                None => self.backup_versions.borrow_mut().remove(&target.id),
+            };
+            self.backup_attempts
+                .borrow_mut()
+                .insert(target.id.clone(), state.attempts.clone());
+            // Save the attempt before the write.
+            self.flush().await?;
+            // Commit refuses a write above the version limit before it sends it.
+            let version = upload.commit().await.map_err(|e| match e {
+                vss_client_lib::Error::InvalidRequest { details } => {
+                    Error::BackupStoreError { details }
                 }
-            }
-            res
+                e => e.into(),
+            })?;
+            self.database.replace_backup_info(new_info);
+            Ok(version)
         })
         .await;
         match &res {
@@ -395,6 +414,7 @@ impl super::Wallet {
                 self.backup_versions
                     .borrow_mut()
                     .insert(target.id.clone(), *version);
+                self.backup_attempts.borrow_mut().remove(&target.id);
                 *self.last_vss_backup_error.borrow_mut() = None;
             }
             Err(e) => {
@@ -425,17 +445,23 @@ impl super::Wallet {
         let target = self.backup_target()?;
         let _guard = target.lock.lock().await;
 
-        let key = self.store_key();
-        let stored = crate::abort::race(target.store.read(BACKUP_NAMESPACE, &key))
-            .await?
-            .ok_or(Error::BackupNotFound)?;
+        let store = CrateStore(&*target.store);
+        let backup = Backup {
+            store: &store,
+            key: self.store_key(),
+            fingerprint: &self.keys.master_fingerprint,
+            secret: &target.key,
+        };
+        let (payload, version) =
+            crate::abort::race(async { backup.download().await.map_err(Error::from) })
+                .await?
+                .ok_or(Error::BackupNotFound)?;
         crate::abort::end(async {
-            let payload_json =
-                decode_backup_blob(&stored.value, &self.keys.master_fingerprint, &target.key)?;
-            self.restore_payload(parse_payload(&payload_json)?)?;
+            self.restore_payload(parse_payload(&payload)?)?;
             self.backup_versions
                 .borrow_mut()
-                .insert(target.id.clone(), stored.version);
+                .insert(target.id.clone(), version);
+            self.backup_attempts.borrow_mut().remove(&target.id);
 
             // Persist restored state to IndexedDB so it survives page reloads
             self.flush().await?;
@@ -450,10 +476,15 @@ impl super::Wallet {
     pub async fn backup_store_info(&self) -> Result<BackupStoreInfo, Error> {
         let target = self.backup_target()?;
         let _guard = target.lock.lock().await;
-        let key = self.store_key();
-        let server_version = crate::abort::race(target.store.read(BACKUP_NAMESPACE, &key))
-            .await?
-            .map(|r| r.version);
+        let store = CrateStore(&*target.store);
+        let backup = Backup {
+            store: &store,
+            key: self.store_key(),
+            fingerprint: &self.keys.master_fingerprint,
+            secret: &target.key,
+        };
+        let server_version =
+            crate::abort::race(async { backup.version().await.map_err(Error::from) }).await?;
         let backup_required = self.backup_info()?;
 
         Ok(BackupStoreInfo {
@@ -1350,6 +1381,7 @@ mod tests {
                 }
                 let version = cur.unwrap_or(0) + 1;
                 data.insert(k, StoredValue { value, version });
+                crate::utils::fault_point("write_response")?;
                 Ok(version)
             })
         }
@@ -1428,7 +1460,15 @@ mod tests {
             (Signet, "signet", "regtest"),
         ] {
             let mut w = wallet_on(&keys, network, &store);
+            let id = w.backup_target().unwrap().id.clone();
+            for label in [id.as_str(), "other"] {
+                w.backup_attempts
+                    .borrow_mut()
+                    .insert(label.to_string(), vec![s!("ab")]);
+            }
             block_on(w.restore_from_store()).unwrap();
+            assert!(!w.backup_attempts.borrow().contains_key(&id), "{network}");
+            assert_eq!(w.backup_attempts.borrow()["other"], [s!("ab")]);
             assert!(!w.backup_info().unwrap(), "{network}");
             assert!(w.media.borrow().contains_key(own), "{network}");
             assert!(!w.media.borrow().contains_key(other), "{network}");
@@ -1554,5 +1594,117 @@ mod tests {
         assert!(block_on(w.backup_to_store()).is_err());
         assert_eq!(w.database.get_backup_info().unwrap(), done);
         assert!(!w.backup_info().unwrap());
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn backup_store_oversized_blob_is_invalid_backup() {
+        use crate::BitcoinNetwork::Regtest;
+        use crate::block_on;
+
+        let keys = crate::keys::generate_keys(Regtest, crate::WitnessVersion::Taproot);
+        let store = MemKvStore::default();
+        store.0.borrow_mut().insert(
+            (s!("backup"), backup_key(&keys.master_fingerprint, Regtest)),
+            StoredValue {
+                value: vec![1; vss_client_lib::MAX_BLOB_LEN + 1],
+                version: 1,
+            },
+        );
+        let mut w = wallet_on(&keys, Regtest, &store);
+        assert_eq!(
+            block_on(w.restore_from_store()).unwrap_err(),
+            Error::InvalidBackup
+        );
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn backup_store_upload_after_lost_response() {
+        use crate::BitcoinNetwork::Regtest;
+        use crate::block_on;
+
+        let keys = crate::keys::generate_keys(Regtest, crate::WitnessVersion::Taproot);
+        let store = MemKvStore::default();
+        let w = wallet_on(&keys, Regtest, &store);
+        let id = w.backup_target().unwrap().id.clone();
+        assert_eq!(block_on(w.backup_to_store()).unwrap(), 1);
+        w.update_backup_info(false).unwrap();
+        let pre = w.database.get_backup_info().unwrap();
+        crate::utils::FAULT.with(|f| f.set(Some("write_response")));
+
+        let err = block_on(w.backup_to_store()).unwrap_err();
+
+        assert!(matches!(err, Error::Internal { .. }), "{err:?}");
+        let stored = store.0.borrow().values().next().unwrap().clone();
+        assert_eq!(stored.version, 2);
+        assert_eq!(
+            w.backup_attempts.borrow()[&id],
+            [vss_client_lib::backup::blob_id(&stored.value).unwrap()]
+        );
+        assert_eq!(w.backup_versions.borrow()[&id], 1);
+        assert_eq!(w.database.get_backup_info().unwrap(), pre);
+        assert!(w.backup_info().unwrap());
+
+        assert_eq!(block_on(w.backup_to_store()).unwrap(), 3);
+        assert!(!w.backup_attempts.borrow().contains_key(&id));
+        assert!(!w.backup_info().unwrap());
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn backup_store_failed_flush_sends_nothing() {
+        use crate::BitcoinNetwork::Regtest;
+        use crate::block_on;
+        use crate::utils::FAULT;
+
+        let keys = crate::keys::generate_keys(Regtest, crate::WitnessVersion::Taproot);
+        let store = MemKvStore::default();
+        let w = wallet_on(&keys, Regtest, &store);
+        assert_eq!(block_on(w.backup_to_store()).unwrap(), 1);
+        let stored = store.0.borrow().clone();
+        w.update_backup_info(false).unwrap();
+        let pre = w.database.get_backup_info().unwrap();
+        FAULT.with(|f| f.set(Some("flush")));
+
+        assert!(block_on(w.backup_to_store()).is_err());
+
+        FAULT.with(|f| f.set(None));
+        assert_eq!(*store.0.borrow(), stored);
+        assert_eq!(w.database.get_backup_info().unwrap(), pre);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn backup_store_info_refuses_version_above_limit() {
+        use crate::BitcoinNetwork::Regtest;
+        use crate::block_on;
+
+        let keys = crate::keys::generate_keys(Regtest, crate::WitnessVersion::Taproot);
+        let store = MemKvStore::default();
+        let mut w = wallet_on(&keys, Regtest, &store);
+        assert_eq!(block_on(w.backup_to_store()).unwrap(), 1);
+        let slot = store.0.borrow().keys().next().unwrap().clone();
+        let max = vss_client_lib::MAX_VERSION;
+        store.0.borrow_mut().get_mut(&slot).unwrap().version = max;
+        let info = block_on(w.backup_store_info()).unwrap();
+        assert_eq!(info.server_version, Some(max));
+        let id = w.backup_store.as_ref().unwrap().id.clone();
+        w.backup_versions.borrow_mut().insert(id, max);
+        assert_eq!(
+            block_on(w.backup_to_store()).unwrap_err(),
+            Error::BackupStoreError {
+                details: s!("backup store version overflow")
+            }
+        );
+        store.0.borrow_mut().get_mut(&slot).unwrap().version = max + 1;
+        assert!(matches!(
+            block_on(w.backup_store_info()),
+            Err(Error::BackupStoreError { .. })
+        ));
+        assert!(matches!(
+            block_on(w.restore_from_store()),
+            Err(Error::BackupStoreError { .. })
+        ));
     }
 }

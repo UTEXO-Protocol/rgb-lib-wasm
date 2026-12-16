@@ -1289,6 +1289,51 @@ impl From<rgbstd::contract::BuilderError> for Error {
     }
 }
 
+impl From<vss_client_lib::Error> for Error {
+    fn from(e: vss_client_lib::Error) -> Self {
+        use vss_client_lib::Error as E;
+        match e {
+            E::Conflict { details } => Error::BackupStoreVersionConflict { details },
+            E::Auth { details } => Error::VssAuth { details },
+            // A decoded `NoSuchKey` reply to a write or a remove.
+            E::InvalidResponse {
+                status: 404,
+                details,
+            } if details == "Unknown error code 4" => Error::BackupNotFound,
+            // Today's text: the crate drops the word "backup" before "store".
+            E::InvalidResponse { details, .. } | E::TooLarge { details } => {
+                Error::BackupStoreError {
+                    details: if details.starts_with("store ") {
+                        format!("backup {details}")
+                    } else {
+                        details
+                    },
+                }
+            }
+            E::Store(e) => match e.downcast::<Error>() {
+                Ok(e) => *e,
+                Err(e) => Error::BackupStoreError {
+                    details: e.to_string(),
+                },
+            },
+            E::InvalidBlob => Error::InvalidBackup,
+            E::UnsupportedVersion { version } => Error::UnsupportedBackupVersion {
+                version: version.to_string(),
+            },
+            E::FingerprintMismatch => Error::FingerprintMismatch,
+            e @ E::Rng { .. } => Error::Internal {
+                details: e.to_string(),
+            },
+            e @ (E::InvalidRequest { .. }
+            | E::Server { .. }
+            | E::Network { .. }
+            | E::Decryption) => Error::BackupStoreError {
+                details: e.to_string(),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

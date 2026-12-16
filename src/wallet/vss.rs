@@ -1,409 +1,15 @@
-//! VSS (Versioned Storage Service) cloud backup module.
-//!
-//! Implements a WASM-compatible VSS client using fetch + prost,
-//! since upstream vss-client-ng depends on bitreq/tokio::net which
-//! cannot compile to wasm32-unknown-unknown.
+//! VSS (Versioned Storage Service) cloud backup module. The protocol is in `vss-client-lib`.
 
 #![allow(missing_docs)]
 
-use std::fmt::Write as _;
-use std::io::Write;
+use std::time::Duration;
 
-use bdk_wallet::bitcoin::hashes::{Hash as _, sha256::Hash as Sha256};
-use bdk_wallet::bitcoin::secp256k1::{Message, Secp256k1, SecretKey, SignOnly};
-use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce, aead::Aead};
-use hkdf::Hkdf;
-use prost::Message as ProstMessage; // trait (for .decode() etc.)
-use serde::{Deserialize, Serialize};
-use sha2::Sha256 as HkdfSha256;
+use bdk_wallet::bitcoin::secp256k1::SecretKey;
+use vss_client_lib::{FetchTransport, KvStore as _, Timeouts};
 
-use super::backup_store::{
-    KvStore, MAX_BACKUP_LEN, MAX_KEY_LEN, MAX_LIST_KEYS, MAX_LIST_PAGES, StoreFuture, StoredValue,
-};
+use super::backup_store::{KvStore, StoreFuture, StoredValue};
 use crate::Error;
-use crate::encryption::chunk_nonce;
-
-// --- Protobuf types (matching vss-server proto) ---
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub(crate) struct GetObjectRequest {
-    #[prost(string, tag = "1")]
-    pub store_id: String,
-    #[prost(string, tag = "2")]
-    pub key: String,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub(crate) struct GetObjectResponse {
-    #[prost(message, optional, tag = "2")]
-    pub value: Option<KeyValue>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub(crate) struct PutObjectRequest {
-    #[prost(string, tag = "1")]
-    pub store_id: String,
-    #[prost(int64, optional, tag = "2")]
-    pub global_version: Option<i64>,
-    #[prost(message, repeated, tag = "3")]
-    pub transaction_items: Vec<KeyValue>,
-    #[prost(message, repeated, tag = "4")]
-    pub delete_items: Vec<KeyValue>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub(crate) struct PutObjectResponse {}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub(crate) struct KeyValue {
-    #[prost(string, tag = "1")]
-    pub key: String,
-    #[prost(int64, tag = "2")]
-    pub version: i64,
-    #[prost(bytes = "vec", tag = "3")]
-    pub value: Vec<u8>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub(crate) struct DeleteObjectRequest {
-    #[prost(string, tag = "1")]
-    pub store_id: String,
-    #[prost(message, optional, tag = "2")]
-    pub key_value: Option<KeyValue>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub(crate) struct DeleteObjectResponse {}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub(crate) struct ListKeyVersionsRequest {
-    #[prost(string, tag = "1")]
-    pub store_id: String,
-    #[prost(string, optional, tag = "2")]
-    pub key_prefix: Option<String>,
-    #[prost(int32, optional, tag = "3")]
-    pub page_size: Option<i32>,
-    #[prost(string, optional, tag = "4")]
-    pub page_token: Option<String>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub(crate) struct ListKeyVersionsResponse {
-    #[prost(message, repeated, tag = "1")]
-    pub key_versions: Vec<KeyValue>,
-    #[prost(string, optional, tag = "2")]
-    pub next_page_token: Option<String>,
-    #[prost(int64, optional, tag = "3")]
-    pub global_version: Option<i64>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub(crate) struct ErrorResponse {
-    #[prost(enumeration = "ErrorCode", tag = "1")]
-    pub error_code: i32,
-    #[prost(string, tag = "2")]
-    pub message: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
-#[repr(i32)]
-pub(crate) enum ErrorCode {
-    Unknown = 0,
-    ConflictException = 1,
-    InvalidRequestException = 2,
-    InternalServerException = 3,
-    NoSuchKeyException = 4,
-    AuthException = 5,
-}
-
-// --- VSS Error handling ---
-
-#[derive(Debug)]
-pub(crate) enum VssError {
-    NoSuchKey,
-    InvalidRequest(String),
-    Conflict(String),
-    Auth(String),
-    InternalServer(String),
-    Internal(String),
-}
-
-impl VssError {
-    pub(crate) fn from_http(status: u16, body: &[u8]) -> Self {
-        match ErrorResponse::decode(body) {
-            Ok(err_resp) => match ErrorCode::from_i32(err_resp.error_code) {
-                Some(ErrorCode::NoSuchKeyException) => Self::NoSuchKey,
-                Some(ErrorCode::ConflictException) => Self::Conflict(err_resp.message),
-                Some(ErrorCode::AuthException) => Self::Auth(err_resp.message),
-                Some(ErrorCode::InvalidRequestException) => Self::InvalidRequest(err_resp.message),
-                Some(ErrorCode::InternalServerException) => Self::InternalServer(err_resp.message),
-                _ => Self::Internal(format!(
-                    "Unknown error code {}: {}",
-                    err_resp.error_code, err_resp.message
-                )),
-            },
-            Err(e) => Self::Internal(format!("HTTP {status}, decode error: {e}")),
-        }
-    }
-}
-
-impl From<VssError> for Error {
-    fn from(e: VssError) -> Self {
-        match e {
-            VssError::NoSuchKey => Error::BackupNotFound,
-            VssError::Conflict(msg) => Error::BackupStoreVersionConflict { details: msg },
-            VssError::Auth(msg) => Error::VssAuth { details: msg },
-            VssError::InvalidRequest(msg) => Error::BackupStoreError {
-                details: format!("Invalid request: {msg}"),
-            },
-            VssError::InternalServer(msg) => Error::BackupStoreError {
-                details: format!("Server error: {msg}"),
-            },
-            VssError::Internal(msg) => Error::BackupStoreError { details: msg },
-        }
-    }
-}
-
-// --- SigsAuth (matches vss-client-ng sigs_auth.rs) ---
-
-const SIGNING_CONSTANT: &[u8] = b"VSS Signature Authorizer Signing Salt Constant..................";
-
-fn build_auth_token(secret_key: &SecretKey, secp_ctx: &Secp256k1<SignOnly>) -> String {
-    let pubkey = secret_key.public_key(secp_ctx);
-    let now = (js_sys::Date::now() / 1000.0) as u64;
-
-    // buffer: 64 (constant) + 33 (pubkey) + 20 (max timestamp digits)
-    let mut buffer = [0u8; 64 + 33 + 20];
-    let mut stream = &mut buffer[..];
-    stream.write_all(SIGNING_CONSTANT).unwrap();
-    stream.write_all(&pubkey.serialize()).unwrap();
-    write!(stream, "{now}").unwrap();
-    let bytes_remaining = stream.len();
-    let bytes_to_sign = &buffer[..buffer.len() - bytes_remaining];
-
-    let hash = Sha256::hash(bytes_to_sign);
-    let sig = secp_ctx.sign_ecdsa(&Message::from_digest(hash.to_byte_array()), secret_key);
-
-    let mut out = String::with_capacity((33 + 64 + 20) * 2);
-    write!(&mut out, "{pubkey:x}").unwrap();
-    for c in sig.serialize_compact() {
-        write!(&mut out, "{c:02x}").unwrap();
-    }
-    write!(&mut out, "{now}").unwrap();
-    out
-}
-
-// --- WASM VSS HTTP Client ---
-
-const APPLICATION_OCTET_STREAM: &str = "application/octet-stream";
-
-/// Maximum size, in bytes, of a VSS response body.
-const MAX_VSS_BODY: u64 = MAX_BACKUP_LEN as u64 + 4096;
-
-pub(crate) struct WasmVssClient {
-    base_url: String,
-    signing_key: SecretKey,
-    secp_ctx: Secp256k1<SignOnly>,
-}
-
-impl WasmVssClient {
-    pub(crate) fn new(base_url: String, signing_key: SecretKey) -> Self {
-        Self {
-            base_url,
-            signing_key,
-            secp_ctx: Secp256k1::signing_only(),
-        }
-    }
-
-    async fn post_request<T: ProstMessage + Default>(
-        &self,
-        request: &impl ProstMessage,
-        endpoint: &str,
-    ) -> Result<T, VssError> {
-        let url = format!("{}/{endpoint}", self.base_url);
-        let body = request.encode_to_vec();
-        let auth_token = build_auth_token(&self.signing_key, &self.secp_ctx);
-
-        let http_err = |e: gloo_net::Error| VssError::Internal(format!("HTTP error: {e}"));
-        // VSS uses the indexer timeout.
-        let signal =
-            web_sys::AbortSignal::timeout_with_u32(u32::from(crate::utils::INDEXER_TIMEOUT) * 1000);
-        let resp = gloo_net::http::Request::post(&url)
-            .header("content-type", APPLICATION_OCTET_STREAM)
-            .header("Authorization", &auth_token)
-            .abort_signal(Some(&signal))
-            .body(js_sys::Uint8Array::from(&body[..]))
-            .map_err(http_err)?
-            .send()
-            .await
-            .map_err(http_err)?;
-
-        let status = resp.status();
-        let resp_bytes = crate::utils::read_body_limited(resp.body(), MAX_VSS_BODY)
-            .await
-            .map_err(|e| VssError::Internal(format!("Read body error: {e}")))?;
-        if resp_bytes.len() as u64 > MAX_VSS_BODY {
-            return Err(VssError::Internal("response too large".to_string()));
-        }
-
-        if status == 200 {
-            T::decode(resp_bytes.as_ref())
-                .map_err(|e| VssError::Internal(format!("Decode response: {e}")))
-        } else {
-            Err(VssError::from_http(status, &resp_bytes))
-        }
-    }
-
-    pub(crate) async fn get_object(
-        &self,
-        request: &GetObjectRequest,
-    ) -> Result<GetObjectResponse, VssError> {
-        self.post_request(request, "getObject").await
-    }
-
-    pub(crate) async fn put_object(
-        &self,
-        request: &PutObjectRequest,
-    ) -> Result<PutObjectResponse, VssError> {
-        self.post_request(request, "putObjects").await
-    }
-
-    /// Delete a single key at its current `version`. VSS honors deletes only
-    /// against the object's current version, so callers must read it first
-    /// (a blind delete is rejected with a version conflict).
-    pub(crate) async fn remove_object(
-        &self,
-        store_id: &str,
-        key: &str,
-        version: i64,
-    ) -> Result<PutObjectResponse, VssError> {
-        let request = PutObjectRequest {
-            store_id: store_id.to_string(),
-            global_version: None,
-            transaction_items: vec![],
-            delete_items: vec![KeyValue {
-                key: key.to_string(),
-                version,
-                value: vec![],
-            }],
-        };
-        self.put_object(&request).await
-    }
-
-    pub(crate) async fn delete_object(
-        &self,
-        request: &DeleteObjectRequest,
-    ) -> Result<DeleteObjectResponse, VssError> {
-        self.post_request(request, "deleteObject").await
-    }
-
-    pub(crate) async fn list_key_versions(
-        &self,
-        request: &ListKeyVersionsRequest,
-    ) -> Result<ListKeyVersionsResponse, VssError> {
-        self.post_request(request, "listKeyVersions").await
-    }
-}
-
-// --- Encryption (matches upstream vss.rs) ---
-
-/// 239 bytes plaintext + 16-byte AEAD tag = 255 bytes per encrypted chunk
-const BACKUP_BUFFER_LEN_ENCRYPT: usize = 239;
-pub(crate) const BACKUP_BUFFER_LEN_DECRYPT: usize = BACKUP_BUFFER_LEN_ENCRYPT + 16;
-const BACKUP_KEY_LENGTH: usize = 32;
-/// 19-byte nonce prefix for chunked XChaCha20Poly1305.
-pub(crate) const BACKUP_NONCE_LENGTH: usize = 19;
-pub(crate) const BACKUP_SALT_LENGTH: usize = 32;
-
-const HKDF_INFO: &[u8] = b"rgb-lib-vss-backup-encryption-v1";
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub(crate) struct VssEncryptionMetadata {
-    pub salt: String,
-    pub nonce: String,
-    pub version: u8,
-}
-
-impl VssEncryptionMetadata {
-    fn nonce_bytes(&self) -> Result<[u8; BACKUP_NONCE_LENGTH], Error> {
-        let bytes = hex::decode(&self.nonce).map_err(|e| Error::Internal {
-            details: format!("Invalid nonce hex: {e}"),
-        })?;
-        bytes.try_into().map_err(|_| Error::InvalidBackup)
-    }
-}
-
-fn derive_encryption_key(
-    signing_key: &SecretKey,
-    metadata: &VssEncryptionMetadata,
-) -> Result<Key, Error> {
-    let salt_bytes = hex::decode(&metadata.salt).map_err(|e| Error::Internal {
-        details: format!("Invalid salt hex: {e}"),
-    })?;
-    let hk = Hkdf::<HkdfSha256>::new(Some(&salt_bytes), &signing_key.secret_bytes());
-    let mut key_bytes = [0u8; BACKUP_KEY_LENGTH];
-    hk.expand(HKDF_INFO, &mut key_bytes)
-        .map_err(|e| Error::Internal {
-            details: format!("HKDF expansion failed: {e}"),
-        })?;
-    Ok(key_bytes.into())
-}
-
-pub(crate) fn encrypt_data(
-    data: &[u8],
-    signing_key: &SecretKey,
-    metadata: &VssEncryptionMetadata,
-) -> Result<Vec<u8>, Error> {
-    let key = derive_encryption_key(signing_key, metadata)?;
-    let aead = XChaCha20Poly1305::new(&key);
-    let nonce = metadata.nonce_bytes()?;
-
-    let (chunks, last) = data.as_chunks::<BACKUP_BUFFER_LEN_ENCRYPT>();
-    let mut encrypted = Vec::new();
-    for (position, (chunk, is_last)) in chunks
-        .iter()
-        .map(|c| (c.as_slice(), false))
-        .chain([(last, true)])
-        .enumerate()
-    {
-        let chunk_nonce = XNonce::from(chunk_nonce(&nonce, position as u32, is_last));
-        encrypted.extend(
-            aead.encrypt(&chunk_nonce, chunk)
-                .map_err(|e| Error::Internal {
-                    details: format!("Encryption error: {e}"),
-                })?,
-        );
-    }
-    Ok(encrypted)
-}
-
-pub(crate) fn decrypt_data(
-    encrypted: &[u8],
-    signing_key: &SecretKey,
-    metadata: &VssEncryptionMetadata,
-) -> Result<Vec<u8>, Error> {
-    let key = derive_encryption_key(signing_key, metadata)?;
-    let aead = XChaCha20Poly1305::new(&key);
-    let nonce = metadata.nonce_bytes()?;
-
-    let (chunks, last) = encrypted.as_chunks::<BACKUP_BUFFER_LEN_DECRYPT>();
-    let last = (!last.is_empty()).then_some((last, true));
-    let mut decrypted = Vec::new();
-    for (position, (chunk, is_last)) in chunks
-        .iter()
-        .map(|c| (c.as_slice(), false))
-        .chain(last)
-        .enumerate()
-    {
-        let chunk_nonce = XNonce::from(chunk_nonce(&nonce, position as u32, is_last));
-        decrypted.extend(aead.decrypt(&chunk_nonce, chunk).map_err(|_| {
-            Error::BackupStoreError {
-                details: "Decryption failed: wrong signing key or corrupted data".to_string(),
-            }
-        })?);
-    }
-    Ok(decrypted)
-}
+use crate::utils::INDEXER_TIMEOUT;
 
 /// Configuration for VSS backup.
 #[derive(Clone)]
@@ -425,39 +31,46 @@ impl VssBackupConfig {
 
 /// The VSS adapter of [`KvStore`]. It stores `namespace/key` in one VSS store.
 pub struct VssStore {
-    client: WasmVssClient,
-    store_id: String,
-    page_size: Option<i32>,
+    inner: vss_client_lib::VssStore<FetchTransport>,
 }
 
 impl VssStore {
     pub fn new(config: &VssBackupConfig) -> Self {
-        Self {
-            client: WasmVssClient::new(config.server_url.clone(), config.signing_key),
-            store_id: config.store_id.clone(),
-            page_size: None,
-        }
+        let inner = vss_client_lib::VssStore::new(
+            config.server_url.clone(),
+            config.store_id.clone(),
+            config.signing_key,
+            FetchTransport,
+        )
+        .with_timeouts(Timeouts::fixed(Duration::from_secs(INDEXER_TIMEOUT.into())));
+        Self { inner }
     }
 
     /// Set the page size of `list` calls.
     #[cfg(all(test, target_arch = "wasm32"))]
-    pub(crate) fn with_list_page_size(mut self, size: i32) -> Self {
-        self.page_size = Some(size);
-        self
+    pub(crate) fn with_list_page_size(self, size: u16) -> Self {
+        let size = std::num::NonZeroU16::new(size).expect("page size is not zero");
+        Self {
+            inner: self.inner.with_list_page_size(size),
+        }
     }
 }
 
-fn vss_store_err(details: &str) -> Error {
+fn store_err(details: &str) -> Error {
     Error::BackupStoreError {
         details: details.to_string(),
     }
 }
 
-fn vss_key(ns: &str, key: &str) -> Result<String, Error> {
-    if ns.is_empty() || ns.contains('/') || key.is_empty() || ns.len() + key.len() > MAX_KEY_LEN {
-        return Err(vss_store_err("invalid namespace or key"));
+fn check_key(ns: &str, key: &str) -> Result<(), Error> {
+    if ns.is_empty()
+        || ns.contains('/')
+        || key.is_empty()
+        || ns.len() + 1 + key.len() > vss_client_lib::MAX_KEY_LEN
+    {
+        return Err(store_err("invalid namespace or key"));
     }
-    Ok(format!("{ns}/{key}"))
+    Ok(())
 }
 
 impl KvStore for VssStore {
@@ -467,25 +80,8 @@ impl KvStore for VssStore {
         key: &'a str,
     ) -> StoreFuture<'a, Option<StoredValue>> {
         Box::pin(async move {
-            let key = vss_key(namespace, key)?;
-            let request = GetObjectRequest {
-                store_id: self.store_id.clone(),
-                key: key.clone(),
-            };
-            let kv = match self.client.get_object(&request).await {
-                Ok(GetObjectResponse { value: Some(kv) }) => kv,
-                Ok(GetObjectResponse { value: None }) | Err(VssError::NoSuchKey) => {
-                    return Ok(None);
-                }
-                Err(e) => return Err(e.into()),
-            };
-            if kv.key != key || kv.version < 1 || kv.value.len() > MAX_BACKUP_LEN {
-                return Err(vss_store_err("VSS returned an invalid object"));
-            }
-            Ok(Some(StoredValue {
-                value: kv.value,
-                version: kv.version,
-            }))
+            check_key(namespace, key)?;
+            Ok(self.inner.read(namespace, key).await?)
         })
     }
 
@@ -497,27 +93,17 @@ impl KvStore for VssStore {
         expected_version: Option<i64>,
     ) -> StoreFuture<'a, i64> {
         Box::pin(async move {
-            let key = vss_key(namespace, key)?;
+            check_key(namespace, key)?;
             if expected_version.is_some_and(|v| v < 1) {
-                return Err(vss_store_err("invalid expected version"));
+                return Err(store_err("invalid expected version"));
             }
-            let request = PutObjectRequest {
-                store_id: self.store_id.clone(),
-                global_version: None,
-                transaction_items: vec![KeyValue {
-                    key,
-                    version: expected_version.unwrap_or(0),
-                    value,
-                }],
-                delete_items: vec![],
-            };
-            self.client.put_object(&request).await?;
-            match expected_version {
-                None => Ok(1),
-                Some(v) => v
-                    .checked_add(1)
-                    .ok_or_else(|| vss_store_err("backup store version overflow")),
+            if expected_version.is_some_and(|v| v >= vss_client_lib::MAX_VERSION) {
+                return Err(store_err("backup store version overflow"));
             }
+            Ok(self
+                .inner
+                .write(namespace, key, value, expected_version)
+                .await?)
         })
     }
 
@@ -528,191 +114,156 @@ impl KvStore for VssStore {
         version: Option<i64>,
     ) -> StoreFuture<'a, ()> {
         Box::pin(async move {
-            let key = vss_key(namespace, key)?;
-            match version {
-                Some(v) => {
-                    self.client.remove_object(&self.store_id, &key, v).await?;
-                }
-                None => {
-                    let request = DeleteObjectRequest {
-                        store_id: self.store_id.clone(),
-                        key_value: Some(KeyValue {
-                            key,
-                            version: -1,
-                            value: vec![],
-                        }),
-                    };
-                    self.client.delete_object(&request).await?;
-                }
-            }
-            Ok(())
+            check_key(namespace, key)?;
+            Ok(self.inner.remove(namespace, key, version).await?)
         })
     }
 
     fn list<'a>(&'a self, namespace: &'a str) -> StoreFuture<'a, Vec<String>> {
         Box::pin(async move {
-            let prefix = vss_key(namespace, "x")?;
-            let prefix = &prefix[..prefix.len() - 1];
-            let mut keys = vec![];
-            let mut count = 0usize;
-            let mut page_token = None;
-            for _ in 0..MAX_LIST_PAGES {
-                let request = ListKeyVersionsRequest {
-                    store_id: self.store_id.clone(),
-                    key_prefix: Some(prefix.to_string()),
-                    page_size: self.page_size,
-                    page_token,
-                };
-                let resp = self.client.list_key_versions(&request).await?;
-                count += resp.key_versions.len();
-                if count > MAX_LIST_KEYS {
-                    return Err(vss_store_err("backup store list has too many keys"));
-                }
-                keys.extend(
-                    resp.key_versions
-                        .into_iter()
-                        .filter_map(|kv| kv.key.strip_prefix(prefix).map(str::to_string)),
-                );
-                match resp.next_page_token {
-                    Some(token) if !token.is_empty() => page_token = Some(token),
-                    _ => return Ok(keys),
-                }
-            }
-            Err(vss_store_err("backup store list has too many pages"))
+            check_key(namespace, "x")?;
+            Ok(self.inner.list(namespace).await?)
         })
     }
 }
-#[cfg(test)]
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use bdk_wallet::bitcoin::secp256k1::rand::rngs::OsRng;
-
-    const VSS_BACKUP_VERSION: u8 = 1;
-
-    impl VssEncryptionMetadata {
-        fn new() -> Result<Self, Error> {
-            let mut salt = [0u8; BACKUP_SALT_LENGTH];
-            let mut nonce = [0u8; BACKUP_NONCE_LENGTH];
-            getrandom::getrandom(&mut salt).map_err(|e| Error::Internal {
-                details: format!("RNG unavailable: {e}"),
-            })?;
-            getrandom::getrandom(&mut nonce).map_err(|e| Error::Internal {
-                details: format!("RNG unavailable: {e}"),
-            })?;
-            Ok(Self {
-                salt: hex::encode(salt),
-                nonce: hex::encode(nonce),
-                version: VSS_BACKUP_VERSION,
-            })
-        }
-    }
-    fn test_signing_key() -> SecretKey {
-        let secp = Secp256k1::new();
-        let (sk, _) = secp.generate_keypair(&mut OsRng);
-        sk
-    }
+    use crate::block_on;
+    use vss_client_lib::Error as E;
 
     #[test]
-    fn encrypt_decrypt_lengths() {
-        let key = test_signing_key();
-        let metadata = VssEncryptionMetadata::new().unwrap();
-        for (name, data) in [
-            ("short", b"Hello, VSS backup!".to_vec()),
-            ("large", (0..1000).map(|i| (i % 256) as u8).collect()),
+    fn crate_errors_keep_codes_and_texts() {
+        let d = |s: &str| s.to_string();
+        let auth = Error::VssAuth { details: d("no") };
+        for (e, want) in [
             (
-                "buffer boundary",
-                (0..BACKUP_BUFFER_LEN_ENCRYPT)
-                    .map(|i| (i % 256) as u8)
-                    .collect(),
+                E::Conflict { details: d("c") },
+                Error::BackupStoreVersionConflict { details: d("c") },
             ),
-            ("empty", vec![]),
+            (
+                E::Auth { details: d("a") },
+                Error::VssAuth { details: d("a") },
+            ),
+            (
+                E::InvalidRequest { details: d("r") },
+                store_err("Invalid request: r"),
+            ),
+            (E::Server { details: d("s") }, store_err("Server error: s")),
+            (
+                E::InvalidResponse {
+                    status: 401,
+                    details: d("HTTP 401, decode error: x"),
+                },
+                store_err("HTTP 401, decode error: x"),
+            ),
+            (
+                E::InvalidResponse {
+                    status: 200,
+                    details: d("store returned no new version: versioned writes are required"),
+                },
+                store_err("backup store returned no new version: versioned writes are required"),
+            ),
+            (
+                E::Network {
+                    details: d("HTTP error: x"),
+                },
+                store_err("HTTP error: x"),
+            ),
+            (
+                E::TooLarge {
+                    details: d("store list has too many keys"),
+                },
+                store_err("backup store list has too many keys"),
+            ),
+            (
+                E::TooLarge {
+                    details: d("backup is larger than 268435456 bytes"),
+                },
+                store_err("backup is larger than 268435456 bytes"),
+            ),
+            (
+                E::InvalidResponse {
+                    status: 404,
+                    details: d("Unknown error code 4"),
+                },
+                Error::BackupNotFound,
+            ),
+            (
+                E::InvalidResponse {
+                    status: 404,
+                    details: d("Unknown error code 4: x"),
+                },
+                store_err("Unknown error code 4: x"),
+            ),
+            (
+                E::InvalidRequest {
+                    details: d("store version overflow"),
+                },
+                store_err("Invalid request: store version overflow"),
+            ),
+            (
+                E::InvalidResponse {
+                    status: 200,
+                    details: d("store version overflow"),
+                },
+                store_err("backup store version overflow"),
+            ),
+            (E::Store(Box::new(auth.clone())), auth),
+            (
+                E::Store(Box::new(std::io::Error::other("io"))),
+                store_err("io"),
+            ),
+            (E::InvalidBlob, Error::InvalidBackup),
+            (
+                E::UnsupportedVersion { version: 2 },
+                Error::UnsupportedBackupVersion { version: d("2") },
+            ),
+            (E::FingerprintMismatch, Error::FingerprintMismatch),
+            (
+                E::Decryption,
+                store_err("Decryption failed: wrong signing key or corrupted data"),
+            ),
+            (
+                E::Rng { details: d("x") },
+                Error::Internal {
+                    details: d("RNG unavailable: x"),
+                },
+            ),
         ] {
-            let encrypted = encrypt_data(&data, &key, &metadata).unwrap();
-            if !data.is_empty() {
-                assert_ne!(encrypted, data, "{name}");
-            }
-            let decrypted = decrypt_data(&encrypted, &key, &metadata).unwrap();
-            assert_eq!(decrypted, data, "{name}");
+            assert_eq!(Error::from(e), want);
         }
     }
 
     #[test]
-    fn encrypt_decrypt_multi_buffer() {
-        let data: Vec<u8> = (0..(BACKUP_BUFFER_LEN_ENCRYPT * 3 + 50))
-            .map(|i| (i % 256) as u8)
-            .collect();
-        let key = test_signing_key();
-        let metadata = VssEncryptionMetadata::new().unwrap();
-        let mut encrypted = encrypt_data(&data, &key, &metadata).unwrap();
-        let decrypted = decrypt_data(&encrypted, &key, &metadata).unwrap();
-        assert_eq!(decrypted, data);
-
-        // Each chunk has its own nonce, so swapped chunks fail.
-        let (first, rest) = encrypted.split_at_mut(BACKUP_BUFFER_LEN_DECRYPT);
-        first.swap_with_slice(&mut rest[..BACKUP_BUFFER_LEN_DECRYPT]);
-        assert!(decrypt_data(&encrypted, &key, &metadata).is_err());
-    }
-
-    #[test]
-    fn wrong_key_fails() {
-        let data = b"Secret data".to_vec();
-        let key1 = test_signing_key();
-        let key2 = test_signing_key();
-        let metadata = VssEncryptionMetadata::new().unwrap();
-        let encrypted = encrypt_data(&data, &key1, &metadata).unwrap();
-        let result = decrypt_data(&encrypted, &key2, &metadata);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn corrupted_data_fails() {
-        let data = b"Test data".to_vec();
-        let key = test_signing_key();
-        let metadata = VssEncryptionMetadata::new().unwrap();
-        let mut encrypted = encrypt_data(&data, &key, &metadata).unwrap();
-        if !encrypted.is_empty() {
-            let mid = encrypted.len() / 2;
-            encrypted[mid] ^= 0xFF;
-        }
-        assert!(decrypt_data(&encrypted, &key, &metadata).is_err());
-    }
-
-    #[test]
-    fn wrong_nonce_length_fails() {
-        let key = test_signing_key();
-        for nonce in ["00".to_string(), "00".repeat(BACKUP_NONCE_LENGTH + 1)] {
-            let metadata = VssEncryptionMetadata {
-                nonce,
-                ..VssEncryptionMetadata::new().unwrap()
-            };
-            assert!(matches!(
-                decrypt_data(&[], &key, &metadata),
-                Err(Error::InvalidBackup)
-            ));
-            assert!(matches!(
-                encrypt_data(&[], &key, &metadata),
-                Err(Error::InvalidBackup)
-            ));
-        }
-    }
-
-    #[test]
-    fn different_salts_produce_different_keys() {
-        let key = test_signing_key();
-        let m1 = VssEncryptionMetadata::new().unwrap();
-        let m2 = VssEncryptionMetadata::new().unwrap();
-        let k1 = derive_encryption_key(&key, &m1).unwrap();
-        let k2 = derive_encryption_key(&key, &m2).unwrap();
-        assert_ne!(k1, k2);
-    }
-
-    #[test]
-    fn metadata_serialization_roundtrip() {
-        let metadata = VssEncryptionMetadata::new().unwrap();
-        let json = serde_json::to_string(&metadata).unwrap();
-        let parsed: VssEncryptionMetadata = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.version, VSS_BACKUP_VERSION);
-        assert_eq!(parsed.nonce.len(), BACKUP_NONCE_LENGTH * 2);
-        assert_eq!(parsed.salt.len(), BACKUP_SALT_LENGTH * 2);
+    fn vss_store_keeps_input_texts() {
+        let store = VssStore::new(&VssBackupConfig::new(
+            "http://127.0.0.1:9/".to_string(),
+            "s".to_string(),
+            SecretKey::from_slice(&[1; 32]).unwrap(),
+        ));
+        let bad_key = store_err("invalid namespace or key");
+        assert_eq!(
+            block_on(store.write("", "k", vec![], None)).unwrap_err(),
+            bad_key
+        );
+        assert_eq!(
+            block_on(store.write("backup", "k", vec![], Some(0))).unwrap_err(),
+            store_err("invalid expected version")
+        );
+        assert_eq!(block_on(store.list("a/b")).unwrap_err(), bad_key);
+        assert_eq!(
+            block_on(store.write("backup", "k", vec![], Some(vss_client_lib::MAX_VERSION)))
+                .unwrap_err(),
+            store_err("backup store version overflow")
+        );
+        // The crate counts the slash between the namespace and the key.
+        let limit = vss_client_lib::MAX_KEY_LEN;
+        assert!(check_key("backup", &"k".repeat(limit - 1 - 6)).is_ok());
+        assert_eq!(
+            check_key("backup", &"k".repeat(limit - 6)).unwrap_err(),
+            bad_key
+        );
     }
 }

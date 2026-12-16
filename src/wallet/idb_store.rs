@@ -52,6 +52,8 @@ pub(crate) struct WalletSnapshot {
     pub(crate) manifest: super::WalletManifest,
     /// Version that the wallet last wrote or restored, per store label.
     pub(crate) backup_versions: HashMap<String, i64>,
+    /// Unsettled upload attempt ids, per store label.
+    pub(crate) backup_attempts: HashMap<String, Vec<String>>,
 }
 
 #[wasm_bindgen]
@@ -424,6 +426,10 @@ mod tests {
             rgb_store: s,
             manifest: super::super::WalletManifest::new(&w.wallet_data, &w.keys),
             backup_versions: HashMap::from([(store_label("vss", &["x", "y", "z"]), 7)]),
+            backup_attempts: HashMap::from([(
+                store_label("vss", &["x", "y", "z"]),
+                vec!["ab".repeat(32)],
+            )]),
         };
 
         // JSON round-trip (what IndexedDB does)
@@ -458,6 +464,7 @@ mod tests {
             snapshot.received_signed_txs
         );
         assert_eq!(restored_snapshot.backup_versions, snapshot.backup_versions);
+        assert_eq!(restored_snapshot.backup_attempts, snapshot.backup_attempts);
         assert_eq!(restored_snapshot.received_mints, snapshot.received_mints);
         assert_eq!(
             restored_snapshot.pending_mint_locks,

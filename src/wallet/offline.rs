@@ -1720,6 +1720,7 @@ pub struct Wallet {
     pub(crate) rgb_stock: std::rc::Rc<std::cell::RefCell<Option<crate::utils::MemStock>>>,
     pub(crate) backup_store: Option<std::rc::Rc<super::backup_store::BackupTarget>>,
     pub(crate) backup_versions: std::cell::RefCell<HashMap<String, i64>>,
+    pub(crate) backup_attempts: std::cell::RefCell<HashMap<String, Vec<String>>>,
     pub(crate) last_vss_backup_error: std::cell::RefCell<Option<Error>>,
 }
 
@@ -1912,6 +1913,7 @@ impl Wallet {
             },
             backup_store: None,
             backup_versions: std::cell::RefCell::new(HashMap::new()),
+            backup_attempts: std::cell::RefCell::new(HashMap::new()),
             last_vss_backup_error: std::cell::RefCell::new(None),
         })
     }
@@ -5883,6 +5885,7 @@ impl Wallet {
             rgb_store,
             manifest: WalletManifest::new(&self.wallet_data, &self.keys),
             backup_versions: self.backup_versions.borrow().clone(),
+            backup_attempts: self.backup_attempts.borrow().clone(),
         })
     }
 
@@ -5949,6 +5952,7 @@ impl Wallet {
 
         *self.rgb_stock.borrow_mut() = Some(stock);
         *self.backup_versions.borrow_mut() = snapshot.backup_versions;
+        *self.backup_attempts.borrow_mut() = snapshot.backup_attempts;
 
         Ok(())
     }
@@ -6539,6 +6543,7 @@ pub(crate) mod test_wallet {
             rgb_stock: std::rc::Rc::new(std::cell::RefCell::new(None)),
             backup_store: None,
             backup_versions: std::cell::RefCell::new(HashMap::new()),
+            backup_attempts: std::cell::RefCell::new(HashMap::new()),
             last_vss_backup_error: std::cell::RefCell::new(None),
         }
     }
