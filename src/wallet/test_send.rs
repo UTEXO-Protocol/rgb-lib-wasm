@@ -641,6 +641,24 @@ async fn send_enters_the_stock_at_broadcast() {
     assert!(a.get_send_consignment(&asset_id, &txid).is_none());
     let inputs = tx_inputs(&Psbt::from_str(&signed).unwrap().unsigned_tx);
     assert_eq!(a.get_reserved_outpoints().unwrap(), inputs);
+    // a drain spends the inputs of the pending send, which keep the send's reservation
+    let drain = a
+        .drain_to_begin(a_on.clone(), r.get_address().unwrap(), 1, false)
+        .await
+        .unwrap();
+    let drain = Psbt::from_str(&drain).unwrap().unsigned_tx;
+    let drain_inputs = tx_inputs(&drain);
+    assert!(inputs.iter().all(|i| drain_inputs.contains(i)));
+    assert_eq!(
+        a.get_reserved_vanilla_outpoints().unwrap().len(),
+        drain_inputs.len() - inputs.len()
+    );
+    assert_eq!(a.get_reserved_outpoints().unwrap(), inputs);
+    a.abort_pending_vanilla_tx(drain.compute_txid().to_string())
+        .await
+        .unwrap();
+    assert_eq!(a.get_reserved_outpoints().unwrap(), inputs);
+    assert!(a.get_reserved_vanilla_outpoints().unwrap().is_empty());
     // a colored send has no abort
     assert_eq!(
         a.abort_pending_vanilla_tx(txid.clone()).await,
