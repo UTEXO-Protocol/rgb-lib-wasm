@@ -246,6 +246,12 @@ jobs:
           WASM_BINDGEN_TEST_TIMEOUT: 300
         run: wasm-pack test --headless --firefox --release bindings/wasm --test bindings_wasm
 
+      - name: Run binding VSS error tests
+        if: matrix.group == 'wallet'
+        env:
+          WASM_BINDGEN_TEST_TIMEOUT: 300
+        run: wasm-pack test --headless --firefox --release bindings/wasm --test vss_errors_wasm
+
       - name: Run integration tests
         if: matrix.group == 'wallet'
         env:
