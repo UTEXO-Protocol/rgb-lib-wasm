@@ -633,7 +633,7 @@ Network and witness version arguments take the exact names: `'Mainnet'`, `'Testn
 | `deleteTransfers(batchIdx?, noAssetOnly)` | no | Delete failed transfers |
 | `signPsbt(psbt, signOptions?)` | no | Sign a PSBT. `signOptions` (`SignOptions`) takes `trustWitnessUtxo`, `assumeHeight`, `allowAllSighashes`, `tryFinalize`, `signWithTapInternalKey`, `allowGrinding`; an omitted field takes the BDK default |
 | `finalizePsbt(psbt)` | no | Finalize a signed PSBT |
-| `inspectPsbt(psbt)` | no | Inspect a PSBT: inputs, outputs, totals, fee, signature count and size, with the wallet's own ones marked. In JS, the amounts, totals, fee and size are BigInt |
+| `inspectPsbt(psbt)` | no | Inspect a PSBT: inputs, outputs, totals, fee, signature count and size, with the wallet's own ones marked. In JS, the amounts, totals, fee and size are BigInt; the fee is null when the outputs exceed the inputs |
 | `inspectFascia(psbt, fascia, entropy?, maxFasciaSize, maxBundles)` | no | Check that a PSBT commits to the fascia this wallet built and inspect the operation, with spent allocations and the wallet's outputs. Checks the transitions against the schema rules of their assets. `entropy` is a BigInt, a safe-integer Number or null. Refuses a fascia larger than `maxFasciaSize` bytes (`bigint \| number`) or with more than `maxBundles` bundles |
 | `backup(password)` | no | Create encrypted backup (returns bytes) |
 | `backupInfo()` | no | Check if backup is needed |
