@@ -9594,6 +9594,8 @@ impl Wallet {
             self.check_schema_support(&schema)?;
 
             let mut original_assignments_needed = AssignmentsCollection::default();
+            // Fungible and inflation amounts share the IFA max supply, so their total must fit in u64.
+            let mut total_recipient_amount = 0u64;
             for recipient in recipients.clone() {
                 // the recipients post their ACK to (and get the signed TX from) the sender proxy
                 if !recipient.transport_endpoints.is_empty() && sender_transport_endpoint.is_none()
@@ -9628,6 +9630,13 @@ impl Wallet {
                     return Err(Error::InvalidRecipientData {
                         details: s!("the link right can only be sent to a single recipient"),
                     });
+                }
+                if let Some(amount) = recipient.assignment.amount() {
+                    total_recipient_amount = total_recipient_amount
+                        .checked_add(amount)
+                        .ok_or_else(|| Error::InvalidRecipientData {
+                            details: s!("total recipient amount exceeds u64::MAX"),
+                        })?;
                 }
                 recipient
                     .assignment
