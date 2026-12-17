@@ -215,6 +215,27 @@ async fn send_btc_begin_reservation_interactions() {
         .find(|t| t.txid == txid)
         .unwrap();
     assert!(matches!(tx.transaction_type, TransactionType::SendBtc));
+
+    // a dry-run begin saves nothing, so its end refuses the PSBT
+    let backup_before = w.database.get_backup_info().unwrap();
+    let dry = w
+        .send_btc_begin(online.clone(), rcv_address(), AMOUNT, 1, true, true)
+        .await
+        .unwrap();
+    let dry_txid = txid_of(&dry);
+    assert!(no_row(&w, &dry_txid));
+    assert!(reserved(&w).is_empty());
+    assert!(pending(&w).is_empty());
+    assert_eq!(w.database.get_backup_info().unwrap(), backup_before);
+    let res = send_end(&mut w, &online, dry).await;
+    assert_eq!(
+        res,
+        Err(Error::UnknownTransfer {
+            txid: dry_txid.clone()
+        })
+    );
+    assert!(no_row(&w, &dry_txid));
+    assert!(reserved(&w).is_empty());
 }
 
 #[wasm_bindgen_test]
