@@ -15504,7 +15504,7 @@ pub(crate) mod send_end_tests {
     ) -> String {
         wallet
             .issue_asset_ifa(
-                s!("IFA"),
+                Some(s!("IFA")),
                 s!("Name"),
                 0,
                 vec![100],
@@ -15728,7 +15728,7 @@ pub(crate) mod send_end_tests {
         let (mut wallet, online) = rgb_op_setup(2);
         let asset = wallet
             .issue_asset_ifa(
-                s!("IFA"),
+                Some(s!("IFA")),
                 s!("Name"),
                 0,
                 vec![100],
@@ -15894,7 +15894,7 @@ pub(crate) mod send_end_tests {
             .unwrap();
         let asset = wallet
             .issue_asset_bfa(
-                s!("BFA"),
+                Some(s!("BFA")),
                 s!("Name"),
                 0,
                 2,
@@ -19883,7 +19883,7 @@ pub(crate) mod send_end_tests {
             |w: &Wallet, amount| w.issue_asset_nia(s!("NIA"), s!("Nia"), 0, vec![amount]);
         let issue_ifa = |w: &Wallet, amount, inflation: Vec<u64>| {
             w.issue_asset_ifa(
-                s!("IFA"),
+                Some(s!("IFA")),
                 s!("Ifa"),
                 0,
                 vec![amount],
@@ -22404,7 +22404,7 @@ mod bfa_tests {
         let issue_ifa = |linked_from: &str, skip: bool| {
             wallet
                 .issue_asset_ifa(
-                    s!("IFA"),
+                    Some(s!("IFA")),
                     s!("Name"),
                     0,
                     vec![10],
@@ -22419,7 +22419,7 @@ mod bfa_tests {
         let issue_bfa = |linked_from: &str, skip: bool| {
             wallet
                 .issue_asset_bfa(
-                    s!("BFA"),
+                    Some(s!("BFA")),
                     s!("Name"),
                     0,
                     1,
@@ -22622,7 +22622,7 @@ mod bfa_tests {
 
         let mut wallet = make_test_wallet();
         wallet.wallet_data.supported_schemas = vec![AssetSchema::Nia, AssetSchema::Bfa];
-        let issue = |ticker: String| {
+        let issue = |ticker: Option<String>| {
             wallet.issue_asset_bfa(
                 ticker,
                 s!("Name"),
@@ -22637,17 +22637,41 @@ mod bfa_tests {
             )
         };
         assert!(matches!(
-            issue(s!("")),
+            issue(Some(s!(""))),
             Err(Error::InvalidTicker { details: m }) if m == "ticker must contain at least one character."
         ));
         assert!(matches!(
-            issue("₿TC".repeat(3)),
-            Err(Error::InvalidTicker { details: m }) if m == "ticker has 9 characters, while at most 8 are allowed."
+            issue(Some("₿TC".repeat(5) + "₿t")),
+            Err(Error::InvalidTicker { details: m }) if m == "ticker has 17 characters, while at most 16 are allowed."
         ));
-        // a valid unicode ticker passes the check: the wallet has no UTXO, so the issuance fails later
-        assert!(!matches!(
-            issue(s!("₿TC")),
-            Err(Error::InvalidTicker { .. })
+    }
+
+    #[test]
+    fn issue_asset_ifa_takes_unicode_ticker() {
+        use crate::wallet::offline::test_wallet::make_test_wallet;
+
+        let mut wallet = make_test_wallet();
+        wallet.wallet_data.supported_schemas = vec![AssetSchema::Nia, AssetSchema::Ifa];
+        let issue = |ticker: Option<String>| {
+            wallet.issue_asset_ifa(
+                ticker,
+                s!("Name"),
+                0,
+                vec![1],
+                vec![],
+                None,
+                false,
+                None,
+                false,
+            )
+        };
+        assert!(matches!(
+            issue(Some(s!(""))),
+            Err(Error::InvalidTicker { details: m }) if m == "ticker must contain at least one character."
+        ));
+        assert!(matches!(
+            issue(Some("₿TC".repeat(5) + "₿t")),
+            Err(Error::InvalidTicker { details: m }) if m == "ticker has 17 characters, while at most 16 are allowed."
         ));
     }
 
@@ -23488,7 +23512,7 @@ mod bfa_tests {
             let online = Online { id: 1 };
             let asset = wallet
                 .issue_asset_bfa(
-                    s!("BFA"),
+                    Some(s!("BFA")),
                     s!("Bfa"),
                     0,
                     mint_rights,
@@ -23533,7 +23557,7 @@ mod bfa_tests {
         let issue = |address: &str| {
             wallet
                 .issue_asset_bfa(
-                    s!("BFA"),
+                    Some(s!("BFA")),
                     s!(""),
                     19,
                     1,

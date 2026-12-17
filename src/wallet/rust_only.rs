@@ -417,11 +417,10 @@ impl Wallet {
             }
             AssetSchema::Ifa => {
                 let contract = runtime.contract_wrapper::<InflatableFungibleAsset>(contract_id)?;
-                let spec = contract.spec();
-                let ticker = spec.ticker().to_string();
-                let name = spec.name().to_string();
-                let details = spec.details().map(|d| d.to_string());
-                let precision = spec.precision.into();
+                let ticker = contract.ticker().map(|t| t.to_string());
+                let name = contract.name().to_string();
+                let details = contract.details().map(|d| d.to_string());
+                let precision = contract.precision().into();
                 let media_idx = self.terms_media_idx(contract.contract_terms().media)?;
                 let initial_supply = contract.total_issued_supply().into();
                 let max_supply = contract.max_supply().into();
@@ -439,7 +438,7 @@ impl Wallet {
                 LocalAssetData {
                     name,
                     precision,
-                    ticker: Some(ticker),
+                    ticker,
                     details,
                     media_idx,
                     initial_supply,
@@ -458,7 +457,7 @@ impl Wallet {
                 LocalAssetData {
                     name: contract.name().to_string(),
                     precision: contract.precision().into(),
-                    ticker: Some(contract.ticker().to_string()),
+                    ticker: contract.ticker().map(|t| t.to_string()),
                     details: contract.details().map(|d| d.to_string()),
                     media_idx,
                     initial_supply: 0,

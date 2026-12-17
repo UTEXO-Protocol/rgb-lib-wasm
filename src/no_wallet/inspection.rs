@@ -805,21 +805,20 @@ fn genesis_info(
     };
 
     let (name, ticker, details, precision) = match asset_schema {
-        AssetSchema::Nia | AssetSchema::Uda | AssetSchema::Ifa => {
+        AssetSchema::Nia | AssetSchema::Uda => {
             let spec: AssetSpec =
                 global(contract_id, genesis, GS_NOMINAL)?.ok_or(missing(GS_NOMINAL))?;
             let ticker = spec.ticker.to_string();
             (spec.name, Some(ticker), spec.details, spec.precision)
         }
-        AssetSchema::Bfa | AssetSchema::Cfa => {
-            // only BFA has a ticker
-            let ticker: Option<String> = if matches!(asset_schema, AssetSchema::Bfa) {
-                let t: UnicodeTicker =
-                    global(contract_id, genesis, GS_TICKER)?.ok_or(missing(GS_TICKER))?;
-                Some(t.to_string())
-            } else {
+        AssetSchema::Ifa | AssetSchema::Bfa | AssetSchema::Cfa => {
+            // CFA has no ticker
+            let ticker: Option<UnicodeTicker> = if matches!(asset_schema, AssetSchema::Cfa) {
                 None
+            } else {
+                global(contract_id, genesis, GS_TICKER)?
             };
+            let ticker = ticker.map(|t| t.to_string());
             let name: Name = global(contract_id, genesis, GS_NAME)?.ok_or(missing(GS_NAME))?;
             let details: Option<Details> = global(contract_id, genesis, GS_DETAILS)?;
             let precision: Precision =
@@ -1381,8 +1380,9 @@ where
 
 #[cfg(test)]
 pub(crate) mod tests {
-    //! Expected values come from rgb-lib inspect_consignment at 6236d7e9 and inspect_fascia at
-    //! 4d87b372. The checked_schema fields come from rgb-lib 5af0661f.
+    //! Expected values for IFA, BFA, mint, link, burn and inflate come from rgb-lib d8ec1b3b.
+    //! The other consignments use 6236d7e9, and inspect_fascia uses 4d87b372.
+    //! The checked_schema fields come from rgb-lib 5af0661f.
 
     use super::*;
     use bdk_wallet::bitcoin::absolute::LockTime;
@@ -1739,6 +1739,16 @@ pub(crate) mod tests {
             fixture!("issuance_ifa_linked.all.json"),
         );
         matches_rgb_lib(bfa, BundleFilter::All, fixture!("issuance_bfa.all.json"));
+        matches_rgb_lib(
+            fixture!("issuance_ifa_no_ticker.rgbc"),
+            BundleFilter::All,
+            fixture!("issuance_ifa_no_ticker.all.json"),
+        );
+        matches_rgb_lib(
+            fixture!("issuance_bfa_no_ticker.rgbc"),
+            BundleFilter::All,
+            fixture!("issuance_bfa_no_ticker.all.json"),
+        );
         let uda = fixture!("issuance_uda.rgbc");
         matches_rgb_lib(uda, BundleFilter::All, fixture!("issuance_uda.all.json"));
         let cfa = fixture!("issuance_cfa.rgbc");

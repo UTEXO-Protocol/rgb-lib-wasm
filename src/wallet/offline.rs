@@ -102,9 +102,9 @@ pub(crate) const SCHEMA_ID_UDA: &str =
 pub(crate) const SCHEMA_ID_CFA: &str =
     "rgb:sch:JgqK5hJX9YBT4osCV7VcW_iLTcA5csUCnLzvaKTTrNY#mars-house-friend";
 pub(crate) const SCHEMA_ID_IFA: &str =
-    "rgb:sch:A2n9kPNWtXUqwQJyXfY8yGHKyEPZgvrNYYYPGhXawOk#graph-salute-retro";
+    "rgb:sch:pzjhMFcEPBzr5KymL8lclUhGUyRiPdKY65~LVaqlPCA#charlie-europe-cliff";
 pub(crate) const SCHEMA_ID_BFA: &str =
-    "rgb:sch:3I0xZVEQnQxYVk7vDnh5uNtQyUfsmThw6dX9n_Gvb5o#mama-swing-album";
+    "rgb:sch:8bXZ1WTxWbsiG6iaHXJppEOlTPV46BWbtyc4mHCOBIk#british-organic-hippie";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct LocalAssetData {
@@ -631,8 +631,8 @@ impl AssetNIA {
 pub struct AssetIFA {
     /// ID of the asset
     pub asset_id: String,
-    /// Ticker of the asset
-    pub ticker: String,
+    /// Ticker of the asset, if any
+    pub ticker: Option<String>,
     /// Name of the asset
     pub name: String,
     /// Details of the asset
@@ -697,7 +697,7 @@ impl AssetIFA {
             .unwrap();
         Ok(AssetIFA {
             asset_id: asset.id.clone(),
-            ticker: asset.ticker.clone().unwrap(),
+            ticker: asset.ticker.clone(),
             name: asset.name.clone(),
             details: asset.details.clone(),
             precision: asset.precision,
@@ -719,8 +719,8 @@ impl AssetIFA {
 pub struct AssetBFA {
     /// ID of the asset
     pub asset_id: String,
-    /// Ticker of the asset
-    pub ticker: String,
+    /// Ticker of the asset, if any
+    pub ticker: Option<String>,
     /// Name of the asset
     pub name: String,
     /// Details of the asset
@@ -780,7 +780,7 @@ impl AssetBFA {
             .map_or(0, |s| s.parse::<u64>().unwrap());
         Ok(AssetBFA {
             asset_id: asset.id.clone(),
-            ticker: asset.ticker.clone().unwrap(),
+            ticker: asset.ticker.clone(),
             name: asset.name.clone(),
             details: asset.details.clone(),
             precision: asset.precision,
@@ -3040,6 +3040,8 @@ impl Wallet {
     /// Issue a new RGB IFA asset with the provided `ticker`, `name`, `precision`, `amounts`,
     /// and `inflation_amounts`, then return it.
     ///
+    /// The `ticker` is optional. It has 1 to 16 Unicode characters.
+    ///
     /// At least 1 amount needs to be provided and the sum of all amounts cannot exceed the maximum
     /// `u64` value.
     ///
@@ -3061,7 +3063,7 @@ impl Wallet {
     #[allow(clippy::too_many_arguments)]
     pub fn issue_asset_ifa(
         &self,
-        ticker: String,
+        ticker: Option<String>,
         name: String,
         precision: u8,
         amounts: Vec<u64>,
@@ -3089,7 +3091,7 @@ impl Wallet {
     #[allow(clippy::too_many_arguments)]
     fn _issue_asset_ifa(
         &self,
-        ticker: String,
+        ticker: Option<String>,
         name: String,
         precision: u8,
         amounts: Vec<u64>,
@@ -3101,7 +3103,7 @@ impl Wallet {
     ) -> Result<AssetIFA, Error> {
         info!(
             self.logger,
-            "Issuing IFA asset with ticker '{}' name '{}' precision '{}' amounts '{:?}' inflation amounts {:?}...",
+            "Issuing IFA asset with ticker '{:?}' name '{}' precision '{}' amounts '{:?}' inflation amounts {:?}...",
             ticker,
             name,
             precision,
@@ -3137,13 +3139,11 @@ impl Wallet {
         let created_at = now().unix_timestamp();
         let text = RicardianContract::default();
         let terms = self.new_asset_terms(text, None);
-        let details = None;
-        let spec = AssetSpec {
-            ticker: self._check_ticker(ticker.clone())?,
-            name: self._check_name(name.clone())?,
-            details,
-            precision: self._check_precision(precision)?,
-        };
+        let details: Option<Details> = None;
+        let ifa_ticker = ticker
+            .clone()
+            .map(|t| self._check_unicode_ticker(t))
+            .transpose()?;
 
         let mut runtime = self.rgb_runtime()?;
         let mut builder = ContractBuilder::with(
@@ -3151,14 +3151,26 @@ impl Wallet {
             InflatableFungibleAsset::schema_rules(),
             self.chain_net(),
         )
-        .add_global_state("spec", spec.clone())
-        .expect("invalid spec")
+        .add_global_state("name", self._check_name(name.clone())?)
+        .expect("invalid name")
+        .add_global_state("precision", self._check_precision(precision)?)
+        .expect("invalid precision")
         .add_global_state("terms", terms)
         .expect("invalid terms")
         .add_global_state(RGB_GLOBAL_ISSUED_SUPPLY, Amount::from(settled))
         .expect("invalid issuedSupply")
         .add_global_state("maxSupply", Amount::from(max_supply))
         .expect("invalid maxSupply");
+        if let Some(ifa_ticker) = ifa_ticker {
+            builder = builder
+                .add_global_state("ticker", ifa_ticker)
+                .expect("invalid ticker");
+        }
+        if let Some(details) = &details {
+            builder = builder
+                .add_global_state("details", details.clone())
+                .expect("invalid details");
+        }
         if let Some(reject_list_url) = &reject_list_url {
             builder = builder
                 .add_global_state(
@@ -3231,8 +3243,8 @@ impl Wallet {
         let asset_data = LocalAssetData {
             name,
             precision,
-            ticker: Some(ticker),
-            details: spec.details().map(|d| d.to_string()),
+            ticker,
+            details: details.map(|d| d.to_string()),
             media_idx: None,
             initial_supply: settled,
             max_supply: Some(max_supply),
@@ -3309,6 +3321,8 @@ impl Wallet {
     /// Issue a new RGB BFA asset with the provided `ticker`, `name`, `precision` and
     /// `mint_rights`, then return it.
     ///
+    /// The `ticker` is optional. It has 1 to 16 Unicode characters.
+    ///
     /// The asset is bridged from the bridge contract at `contract_address` on the EVM chain with
     /// the given `chain_id`. The optional `reject_list_address` is a reject list contract on the
     /// same chain.
@@ -3327,7 +3341,7 @@ impl Wallet {
     #[allow(clippy::too_many_arguments)]
     pub fn issue_asset_bfa(
         &self,
-        ticker: String,
+        ticker: Option<String>,
         name: String,
         precision: u8,
         mint_rights: u8,
@@ -3357,7 +3371,7 @@ impl Wallet {
     #[allow(clippy::too_many_arguments)]
     fn _issue_asset_bfa(
         &self,
-        ticker: String,
+        ticker: Option<String>,
         name: String,
         precision: u8,
         mint_rights: u8,
@@ -3370,7 +3384,7 @@ impl Wallet {
     ) -> Result<AssetBFA, Error> {
         info!(
             self.logger,
-            "Issuing BFA asset with ticker '{}' name '{}' precision '{}' mint rights '{}'...",
+            "Issuing BFA asset with ticker '{:?}' name '{}' precision '{}' mint rights '{}'...",
             ticker,
             name,
             precision,
@@ -3402,7 +3416,10 @@ impl Wallet {
         let created_at = now().unix_timestamp();
         let text = RicardianContract::default();
         let terms = self.new_asset_terms(text, None);
-        let bfa_ticker = self._check_unicode_ticker(ticker.clone())?;
+        let bfa_ticker = ticker
+            .clone()
+            .map(|t| self._check_unicode_ticker(t))
+            .transpose()?;
         let bridge_location = BridgeLocation::Evm(EvmContract {
             chain_id,
             address: self._check_contract_address(contract_address)?,
@@ -3415,8 +3432,6 @@ impl Wallet {
             BridgedFungibleAsset::schema_rules(),
             self.chain_net(),
         )
-        .add_global_state("ticker", bfa_ticker)
-        .expect("invalid ticker")
         .add_global_state("name", bfa_name)
         .expect("invalid name")
         .add_global_state("precision", bfa_precision)
@@ -3425,6 +3440,11 @@ impl Wallet {
         .expect("invalid terms")
         .add_global_state(RGB_GLOBAL_BRIDGE_LOCATION, bridge_location.clone())
         .expect("invalid bridgeLocation");
+        if let Some(bfa_ticker) = bfa_ticker {
+            builder = builder
+                .add_global_state("ticker", bfa_ticker)
+                .expect("invalid ticker");
+        }
         let reject_list = reject_list_address
             .map(|address| {
                 Ok::<_, Error>(RejectListLocation::Evm(EvmContract {
@@ -3477,7 +3497,7 @@ impl Wallet {
         let asset_data = LocalAssetData {
             name,
             precision,
-            ticker: Some(ticker),
+            ticker,
             details: None,
             media_idx: None,
             initial_supply: 0,
@@ -7853,7 +7873,7 @@ mod receive_expiration_tests {
             .asset_id;
         let ifa = wallet
             .issue_asset_ifa(
-                s!("IFA"),
+                Some(s!("IFA")),
                 s!("Ifa"),
                 0,
                 vec![100],
@@ -7867,7 +7887,7 @@ mod receive_expiration_tests {
             .asset_id;
         let bfa = wallet
             .issue_asset_bfa(
-                s!("BFA"),
+                Some(s!("BFA")),
                 s!("Bfa"),
                 0,
                 1,
@@ -8358,7 +8378,7 @@ pub(crate) mod export_contract_tests {
         let wallet = six_txo_wallet();
         let ifa = wallet
             .issue_asset_ifa(
-                s!("IFA"),
+                Some(s!("IFA")),
                 s!("Ifa"),
                 0,
                 amounts.clone(),
@@ -8391,7 +8411,7 @@ pub(crate) mod export_contract_tests {
         let wallet = exporting_wallet();
         let ifa = wallet
             .issue_asset_ifa(
-                s!("IFA"),
+                Some(s!("IFA")),
                 s!("Ifa"),
                 0,
                 vec![],
@@ -8487,10 +8507,11 @@ pub(crate) mod export_contract_tests {
         let nia = wallet
             .issue_asset_nia(s!("NIA"), s!("Nia"), 0, vec![100])
             .unwrap();
+        let t16 = "₿tc".repeat(5) + "₿";
         set_media(&mut wallet, b"ifa media");
         let ifa = wallet
             .issue_asset_ifa(
-                s!("IFA"),
+                Some(t16.clone()),
                 s!("Ifa"),
                 0,
                 vec![100],
@@ -8504,7 +8525,7 @@ pub(crate) mod export_contract_tests {
         set_media(&mut wallet, b"bfa media");
         let bfa = wallet
             .issue_asset_bfa(
-                s!("BFA"),
+                Some(t16.clone()),
                 s!("Bfa"),
                 0,
                 1,
@@ -8529,6 +8550,36 @@ pub(crate) mod export_contract_tests {
         assert_eq!(exported.media, vec![b"bfa media".to_vec()]);
         let exported = assert_exported(&wallet, &no_media.asset_id, AssetSchema::Nia);
         assert!(exported.media.is_empty());
+
+        let receiver = exporting_wallet();
+        for (asset_id, ticker) in [(ifa.asset_id, ifa.ticker), (bfa.asset_id, bfa.ticker)] {
+            assert_eq!(ticker.as_ref(), Some(&t16));
+            let exported = wallet.export_contract(asset_id.clone()).unwrap();
+            receiver
+                .import_contract(&exported.contract, exported.media)
+                .unwrap();
+            assert_eq!(
+                receiver.get_asset_metadata(asset_id).unwrap().ticker,
+                ticker
+            );
+        }
+    }
+
+    #[cfg(feature = "esplora")]
+    #[test]
+    fn import_rgb_lib_contracts_without_ticker() {
+        let wallet = exporting_wallet();
+        for contract in [
+            &include_bytes!("../../tests/fixtures/inspection/issuance_ifa_no_ticker.rgbc")[..],
+            &include_bytes!("../../tests/fixtures/inspection/issuance_bfa_no_ticker.rgbc")[..],
+        ] {
+            wallet.import_contract(contract, vec![]).unwrap();
+            let asset_id = Contract::load(contract).unwrap().contract_id().to_string();
+            let metadata = wallet.get_asset_metadata(asset_id).unwrap();
+            assert_eq!(metadata.ticker, None);
+            assert_eq!(metadata.name, "asset name");
+            assert_eq!(metadata.precision, 7);
+        }
     }
 
     #[cfg(feature = "esplora")]
