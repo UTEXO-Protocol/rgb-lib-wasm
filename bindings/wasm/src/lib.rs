@@ -421,7 +421,9 @@ pub fn restore_keys(
 /// Restore an encrypted backup into `dataDir`. Open the wallet with `Wallet.load`.
 #[wasm_bindgen(js_name = "restoreBackup")]
 pub async fn restore_backup(
-    #[wasm_bindgen(js_name = "backupBytes")] backup_bytes: Vec<u8>,
+    #[wasm_bindgen(js_name = "backupBytes", unchecked_param_type = "Uint8Array")] backup_bytes: Vec<
+        u8,
+    >,
     password: String,
     #[wasm_bindgen(js_name = "dataDir")] data_dir: String,
 ) -> Result<(), JsValue> {
@@ -740,7 +742,7 @@ impl WasmWallet {
     #[wasm_bindgen(js_name = "importContract")]
     pub fn import_contract(
         &self,
-        contract: &[u8],
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array")] contract: &[u8],
         media: Vec<js_sys::Uint8Array>,
     ) -> Result<(), JsValue> {
         let media = media.iter().map(|m| m.to_vec()).collect();
@@ -899,7 +901,7 @@ impl WasmWallet {
     pub fn inspect_fascia(
         &self,
         psbt: &str,
-        fascia: &[u8],
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array")] fascia: &[u8],
         #[wasm_bindgen(unchecked_param_type = "bigint | number | null")] entropy: JsValue,
         #[wasm_bindgen(js_name = "maxFasciaSize", unchecked_param_type = "bigint | number")]
         max_fascia_size: JsValue,
@@ -1491,7 +1493,7 @@ impl WasmWallet {
     pub async fn provide_out_of_band_consignment(
         &self,
         #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
-        consignment: Vec<u8>,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array")] consignment: Vec<u8>,
         media: Vec<js_sys::Uint8Array>,
         signal: Option<JsAbortSignal>,
     ) -> Result<JsValue, JsValue> {
@@ -2031,7 +2033,8 @@ impl WasmWallet {
         &self,
         #[wasm_bindgen(js_name = "serverUrl")] server_url: &str,
         #[wasm_bindgen(js_name = "storeId")] store_id: &str,
-        #[wasm_bindgen(js_name = "signingKey")] signing_key: &[u8],
+        #[wasm_bindgen(js_name = "signingKey", unchecked_param_type = "Uint8Array")]
+        signing_key: &[u8],
     ) -> Result<(), JsValue> {
         let signing_key = parse_key(signing_key)?;
         let config = rgb_lib_wasm::wallet::vss::VssBackupConfig::new(
@@ -2057,7 +2060,8 @@ impl WasmWallet {
         &self,
         store: JsBackupStore,
         #[wasm_bindgen(js_name = "storeId")] store_id: &str,
-        #[wasm_bindgen(js_name = "encryptionKey")] encryption_key: &[u8],
+        #[wasm_bindgen(js_name = "encryptionKey", unchecked_param_type = "Uint8Array")]
+        encryption_key: &[u8],
     ) -> Result<(), JsValue> {
         let key = parse_key(encryption_key)?;
         let store =
@@ -2263,7 +2267,8 @@ pub async fn check_indexer_url(
 /// Returns { withoutProof: [{ txid, details }], rewritten, consignment: Uint8Array | null }.
 #[wasm_bindgen(js_name = "fillSpvProofs", unchecked_return_type = "SpvProofFill")]
 pub async fn fill_spv_proofs(
-    #[wasm_bindgen(js_name = "consignmentBytes")] consignment_bytes: &[u8],
+    #[wasm_bindgen(js_name = "consignmentBytes", unchecked_param_type = "Uint8Array")]
+    consignment_bytes: &[u8],
     #[wasm_bindgen(js_name = "indexerConfig", unchecked_param_type = "IndexerConfig")]
     indexer_config: JsValue,
     signal: Option<JsAbortSignal>,
@@ -2289,7 +2294,8 @@ pub async fn fill_spv_proofs(
     unchecked_return_type = "ConsignmentValidation"
 )]
 pub async fn validate_consignment(
-    #[wasm_bindgen(js_name = "consignmentBytes")] consignment_bytes: &[u8],
+    #[wasm_bindgen(js_name = "consignmentBytes", unchecked_param_type = "Uint8Array")]
+    consignment_bytes: &[u8],
     #[wasm_bindgen(js_name = "indexerConfig", unchecked_param_type = "IndexerConfig")]
     indexer_config: JsValue,
     #[wasm_bindgen(
@@ -2340,7 +2346,8 @@ pub async fn validate_consignment(
     unchecked_return_type = "ConsignmentInspection"
 )]
 pub fn inspect_consignment(
-    #[wasm_bindgen(js_name = "consignmentBytes")] consignment_bytes: &[u8],
+    #[wasm_bindgen(js_name = "consignmentBytes", unchecked_param_type = "Uint8Array")]
+    consignment_bytes: &[u8],
     #[wasm_bindgen(js_name = "bundleFilter", unchecked_param_type = "BundleFilter")] bundle_filter: JsValue,
 ) -> Result<JsValue, JsValue> {
     let bundle_filter: rgb_lib_wasm::no_wallet::BundleFilter =
@@ -2361,7 +2368,7 @@ pub fn inspect_consignment(
 #[wasm_bindgen(js_name = "inspectFascia", unchecked_return_type = "RgbInspection")]
 pub fn inspect_fascia(
     psbt: &str,
-    fascia: &[u8],
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] fascia: &[u8],
     #[wasm_bindgen(unchecked_param_type = "bigint | number | null")] entropy: JsValue,
     #[wasm_bindgen(js_name = "maxFasciaSize", unchecked_param_type = "bigint | number")]
     max_fascia_size: JsValue,
