@@ -4610,6 +4610,43 @@ impl Wallet {
                 let to_reject =
                     rejected_opouts(&ops_dag, reject_opouts, allow_opouts, &asset_input_opouts)?;
                 if !to_reject.is_empty() {
+                    // Grow the need only if the other holdings cover the original need.
+                    let input_unspents = self.get_input_unspents(&unspents)?;
+                    let outpoints = input_unspents
+                        .iter()
+                        .filter(|u| {
+                            u.rgb_allocations.iter().any(|a| {
+                                a.asset_id.as_ref() == Some(asset_id) && a.status.settled()
+                            })
+                        })
+                        .map(|u| u.utxo.outpoint());
+                    let mut available = AssignmentsCollection::default();
+                    // A witness TX seal resolves at each witness of its bundle.
+                    // Count each opout once.
+                    let mut seen = HashSet::new();
+                    for (_, states) in runtime.contract_assignments_for(contract_id, outpoints)? {
+                        for (opout, state) in states {
+                            if !rejected.contains(&opout)
+                                && !to_reject.contains(&opout)
+                                && seen.insert(opout)
+                            {
+                                match state {
+                                    // BFA holdings can exceed u64::MAX.
+                                    AllocatedState::Amount(amt) if opout.ty == OS_ASSET => {
+                                        available.fungible =
+                                            available.fungible.saturating_add(amt.as_u64());
+                                    }
+                                    _ => available.add_opout_state(&opout, &state),
+                                }
+                            }
+                        }
+                    }
+                    if !available.enough(&transfer_info.original_assignments_needed) {
+                        return Err(Error::InsufficientAssignments {
+                            asset_id: asset_id.clone(),
+                            available,
+                        });
+                    }
                     warn!(
                         self.logger,
                         "Found {} rejected input opout(s), retrying transfer",
