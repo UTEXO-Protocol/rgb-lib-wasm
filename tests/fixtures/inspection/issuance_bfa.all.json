@@ -1,12 +1,12 @@
 {
-  "consignment_id": "rgb:csg:6QovJ4ph-Y7PVu2x-Y9NmOxJ-LHdUe0_-Hoo4gta-dx7r42M#strong-savage-metro",
+  "consignment_id": "rgb:csg:LRHtHPX~-QV90qtM-aorjF3B-2I25obz-2x8Syak-mCgWqiU#virus-aroma-ballad",
   "version": 1,
   "is_transfer": false,
-  "asset_id": "rgb:UZssdm5T-OMTf7W6-6M6Ro1V-z2GYTAB-18xfcg1-uKe8F74",
+  "asset_id": "rgb:Rv_9V9Gr-vXoasJV-uIUBYqz-FaF2zfJ-nmz_l~p-HmWUWG0",
   "asset_schema": "Bfa",
   "genesis": {
     "chain_net": "bcrt",
-    "timestamp": 1795085543,
+    "timestamp": 1797521623,
     "issuer": "ssi:anonymous",
     "name": "asset name",
     "ticker": "TICKER",
@@ -30,9 +30,9 @@
     "media": [],
     "outputs": [
       {
-        "txid": "b40c2f0319b763ec833f05e7671aba24ccfc3c752f5f9d452ea9c6c24a463254",
-        "vout": 0,
-        "blinding": 4930083712928007910,
+        "txid": "ad93991071ffbcab1534aecef758c08e3e8c7d6d31bc58cabafe5aaee6d4dbba",
+        "vout": 2,
+        "blinding": 15281216812406353209,
         "assignment": "MintRight",
         "is_concealed": false,
         "recipient_id": null,

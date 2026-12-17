@@ -1,12 +1,12 @@
 {
-  "consignment_id": "rgb:csg:rKKM5RX3-qAtvvTu-_ijOZkH-Wrwan9J-cAy6pSF-~fdknus#trade-buffalo-egypt",
+  "consignment_id": "rgb:csg:zMQ95loz-0xvC0R2-aUnD8~B-IEtTuQH-C_UrFoq-fZXV774#exit-life-journal",
   "version": 1,
   "is_transfer": false,
-  "asset_id": "rgb:rlvdieKc-NIYPnIO-pMpRREY-uyb4epa-PUhevm_-51xcdhc",
+  "asset_id": "rgb:jCdg~hug-t8AXvDU-d5yNNfT-gBVggT7-Q9sw_wa-0uWO28Q",
   "asset_schema": "Ifa",
   "genesis": {
     "chain_net": "bcrt",
-    "timestamp": 1795085543,
+    "timestamp": 1797521622,
     "issuer": "ssi:anonymous",
     "name": "asset name",
     "ticker": "TICKER",
@@ -22,9 +22,9 @@
     "media": [],
     "outputs": [
       {
-        "txid": "867f89890411bd0c8deb51ab48b08dab274ad612dca1fbd0a0a960e291ad8a89",
-        "vout": 0,
-        "blinding": 13073819409112210449,
+        "txid": "7cbbefa3520d29803114db39d1545b6dba72314bd9fa6886d574672c315a7ed4",
+        "vout": 2,
+        "blinding": 17119981117772229477,
         "assignment": {
           "Fungible": 666
         },
@@ -34,9 +34,9 @@
         "is_terminal": false
       },
       {
-        "txid": "867f89890411bd0c8deb51ab48b08dab274ad612dca1fbd0a0a960e291ad8a89",
+        "txid": "7cbbefa3520d29803114db39d1545b6dba72314bd9fa6886d574672c315a7ed4",
         "vout": 3,
-        "blinding": 1296648861951437402,
+        "blinding": 11910306228026347450,
         "assignment": {
           "InflationRight": 400
         },

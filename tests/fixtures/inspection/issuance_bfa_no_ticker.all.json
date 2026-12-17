@@ -1,0 +1,40 @@
+{
+  "consignment_id": "rgb:csg:tqkQk9zE-rI_Rpjo-G0dP~A6-n0GySLE-duNUdM7-odr3gOM#office-solo-person",
+  "version": 1,
+  "is_transfer": false,
+  "asset_id": "rgb:ie_sUhkj-dFjn592-jZZ64ME-Zmgrjgn-XWYo~eQ-tGrm9gs",
+  "asset_schema": "Bfa",
+  "genesis": {
+    "chain_net": "bcrt",
+    "timestamp": 1797521624,
+    "issuer": "ssi:anonymous",
+    "name": "asset name",
+    "ticker": null,
+    "details": null,
+    "precision": 7,
+    "issued_supply": null,
+    "max_supply": null,
+    "linked_from_contract": null,
+    "bridge_location": {
+      "Evm": {
+        "chain_id": 31337,
+        "address": "0x5fbdb2315678afecb367f032d93f642f64180aa3"
+      }
+    },
+    "reject_list": null,
+    "media": [],
+    "outputs": [
+      {
+        "txid": "ad93991071ffbcab1534aecef758c08e3e8c7d6d31bc58cabafe5aaee6d4dbba",
+        "vout": 4,
+        "blinding": 931601248163097476,
+        "assignment": "MintRight",
+        "is_concealed": false,
+        "recipient_id": null,
+        "is_ours": null,
+        "is_terminal": false
+      }
+    ]
+  },
+  "witnesses": []
+}

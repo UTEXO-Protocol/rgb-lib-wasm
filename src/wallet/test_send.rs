@@ -1945,7 +1945,7 @@ async fn change_allocations_placed_separately() {
         funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]), 1).await;
     let asset_id = a
         .issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![AMOUNT],
@@ -2004,7 +2004,7 @@ async fn receive_assignment_of_another_type() {
     let (mut r, r_on) = funded_wallet(wallet_data(vec![AssetSchema::Ifa]), 3).await;
     let asset_id = a
         .issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![AMOUNT],

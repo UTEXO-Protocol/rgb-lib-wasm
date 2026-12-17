@@ -209,7 +209,7 @@ async fn bfa_mint_reused_invoice() {
     // a mint right per mint, plus the last one that cannot be spent
     let asset_id = a
         .issue_asset_bfa(
-            s("BFA"),
+            Some(s("BFA")),
             s("Bridged"),
             0,
             3,
@@ -438,7 +438,7 @@ async fn bfa_mint_settles_and_is_spendable() {
     deploy_bridge(&bridge).await;
     let asset = a
         .issue_asset_bfa(
-            s("BFA"),
+            Some(s("BFA")),
             s("Bridged"),
             0,
             3,
@@ -981,7 +981,7 @@ async fn bfa_mint_begin_refusals() {
     // the last mint right is never spent
     let single = a
         .issue_asset_bfa(
-            s("BFA"),
+            Some(s("BFA")),
             s("Bridged"),
             0,
             1,
@@ -1005,7 +1005,7 @@ async fn bfa_mint_begin_refusals() {
     // a mint recipient has no expiration
     let bfa = a
         .issue_asset_bfa(
-            s("BFA"),
+            Some(s("BFA")),
             s("Bridged"),
             0,
             2,
@@ -1040,7 +1040,7 @@ async fn bfa_mint_begin_refusals() {
         funded_wallet_with(wallet_data(vec![AssetSchema::Bfa]), 5, None, 10, 100).await;
     let bfa_c = c
         .issue_asset_bfa(
-            s("BFA"),
+            Some(s("BFA")),
             s("Bridged"),
             0,
             2,
@@ -1089,7 +1089,7 @@ async fn bfa_mint_history_refused_by_reject_list() {
     deploy_reject_list(&reject_list, &[]).await;
     let asset = a
         .issue_asset_bfa(
-            s("BFA"),
+            Some(s("BFA")),
             s("Bridged"),
             0,
             3,
@@ -1211,7 +1211,7 @@ async fn bfa_mint_multi_right_utxo() {
     deploy_reject_list(&reject_list, &[]).await;
     let asset_id = a
         .issue_asset_bfa(
-            s("BFA"),
+            Some(s("BFA")),
             s("Bridged"),
             0,
             4,
@@ -1307,7 +1307,7 @@ async fn bfa_mint_receiver_checks() {
     deploy_bridge(&bridge).await;
     let asset_id = a
         .issue_asset_bfa(
-            s("BFA"),
+            Some(s("BFA")),
             s("Bridged"),
             0,
             6,
@@ -1709,7 +1709,7 @@ async fn bfa_mint_begin_reserves_inputs() {
     deploy_bridge(&bridge).await;
     let asset_id = a
         .issue_asset_bfa(
-            s("BFA"),
+            Some(s("BFA")),
             s("Bridged"),
             0,
             2,
@@ -1795,7 +1795,7 @@ async fn bfa_mint_begin_reserves_inputs() {
     // a burn PSBT does not end a mint
     let ifa = a
         .issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![100],
@@ -1846,7 +1846,7 @@ async fn minter_and_receiver(
     deploy_bridge(&bridge).await;
     let asset_id = a
         .issue_asset_bfa(
-            s("BFA"),
+            Some(s("BFA")),
             s("Bridged"),
             0,
             rights,
@@ -2136,7 +2136,7 @@ async fn bfa_mint_reject_list_not_repeated() {
     deploy_reject_list(&reject_list, &[]).await;
     let asset_id = a
         .issue_asset_bfa(
-            s("BFA"),
+            Some(s("BFA")),
             s("Bridged"),
             0,
             2,
@@ -2198,7 +2198,7 @@ async fn bfa_mint_reject_list_not_repeated() {
     deploy_reject_list(&reject_list, &[]).await;
     let asset_id = a
         .issue_asset_bfa(
-            s("BFA"),
+            Some(s("BFA")),
             s("Bridged"),
             0,
             2,
@@ -2424,7 +2424,7 @@ async fn bfa_mint_is_atomic() {
         minter_and_receiver(2, 1, None).await;
     assert_no_partial_change(&mut a, "issue_asset_bfa", 0, async |w| {
         w.issue_asset_bfa(
-            s("BFA"),
+            Some(s("BFA")),
             s("Bridged"),
             0,
             1,
@@ -2856,7 +2856,7 @@ async fn bfa_mint_invoice_restrictions() {
         deploy_bridge(&bridge).await;
         let asset_id = a
             .issue_asset_bfa(
-                s(ticker),
+                Some(s(ticker)),
                 s("Bridged"),
                 0,
                 rights,
@@ -2955,7 +2955,7 @@ fn mint_right_recipient(receive: &ReceiveData, sat: Option<u64>) -> Recipient {
 fn issue_bfa(wallet: &mut Wallet, rights: u8, bridge: &str) -> String {
     wallet
         .issue_asset_bfa(
-            s("BFA"),
+            Some(s("BFA")),
             s("Bridged"),
             0,
             rights,

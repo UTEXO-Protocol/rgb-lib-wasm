@@ -437,7 +437,7 @@ async fn test_no_inflate_end_after_fail() {
     full_sync(&mut wallet, &online).await;
     let asset = wallet
         .issue_asset_ifa(
-            "FIN".to_string(),
+            Some("FIN".to_string()),
             "Failed inflation".to_string(),
             0,
             vec![],
@@ -646,7 +646,7 @@ async fn test_full_wallet_flow() {
 
     let ifa = wallet
         .issue_asset_ifa(
-            "TIFA".to_string(),
+            Some("TIFA".to_string()),
             "Test IFA".to_string(),
             0,
             vec![1000],
@@ -658,7 +658,7 @@ async fn test_full_wallet_flow() {
         )
         .unwrap();
     assert!(!ifa.asset_id.is_empty());
-    assert_eq!(ifa.ticker, "TIFA");
+    assert_eq!(ifa.ticker.as_deref(), Some("TIFA"));
     assert_eq!(ifa.balance.settled, 1000);
 
     let transport = transport_endpoint();
@@ -1188,7 +1188,7 @@ async fn test_full_wallet_flow() {
         .into_iter()
         .find(|a| a.asset_id == ifa.asset_id)
         .expect("receiver must list the received IFA asset");
-    assert_eq!(b_ifa.ticker, "TIFA");
+    assert_eq!(b_ifa.ticker.as_deref(), Some("TIFA"));
     let b_ifa_balance = wallet_b.get_asset_balance(ifa.asset_id.clone()).unwrap();
     assert!(
         b_ifa_balance.settled + b_ifa_balance.future + b_ifa_balance.spendable >= 5,
@@ -1654,7 +1654,7 @@ async fn test_restored_wallet_inflates_after_inflation() {
     create_utxos(&mut wallet, &online, 5).await;
     let ifa = wallet
         .issue_asset_ifa(
-            "TIFA".to_string(),
+            Some("TIFA".to_string()),
             "Test IFA".to_string(),
             0,
             vec![1000],
@@ -1744,7 +1744,7 @@ async fn test_inflate_end_needs_no_indexer_after_broadcast() {
     create_utxos(&mut wallet, &online, 5).await;
     let ifa = wallet
         .issue_asset_ifa(
-            "TIFA".to_string(),
+            Some("TIFA".to_string()),
             "Test IFA".to_string(),
             0,
             vec![1000],

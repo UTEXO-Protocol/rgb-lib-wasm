@@ -1436,7 +1436,7 @@ async fn issue_bfa_reports_supply_and_locations() {
     let reject_list = "0x00000000000000000000000000000000000000b2";
     let asset = wallet
         .issue_asset_bfa(
-            "BFA",
+            None,
             "Bridged",
             JsValue::from(0),
             JsValue::from(1),
@@ -1448,6 +1448,7 @@ async fn issue_bfa_reports_supply_and_locations() {
             false,
         )
         .unwrap();
+    assert!(prop(&asset, "ticker").is_null());
     let supply = prop(&asset, "knownCirculatingSupply");
     assert!(supply.is_bigint());
     assert!(supply.loose_eq(&JsValue::from(0u64)));
@@ -1486,7 +1487,7 @@ async fn inflate_begin_returns_result_object() {
     let (wallet, online) = funded_wallet(vec![AssetSchema::Nia, AssetSchema::Ifa]).await;
     let asset = wallet
         .issue_asset_ifa(
-            "IFA",
+            Some("IFA".to_string()),
             "Inflatable",
             JsValue::from(0),
             serde_wasm_bindgen::to_value(&vec![600u64, 400]).unwrap(),
@@ -1785,7 +1786,7 @@ async fn begun_send_and_burn_survive_reload_in_camel_case() {
         .unwrap();
     let ifa = sender
         .issue_asset_ifa(
-            "IFA",
+            Some("IFA".to_string()),
             "Ifa",
             JsValue::from(0),
             serde_wasm_bindgen::to_value(&vec![600u64, 400]).unwrap(),
@@ -2218,7 +2219,7 @@ async fn one_step_calls_return_results() {
 
     let asset = wallet
         .issue_asset_ifa(
-            "IFA",
+            Some("IFA".to_string()),
             "Inflatable",
             JsValue::from(0),
             serde_wasm_bindgen::to_value(&vec![600u64, 400]).unwrap(),
@@ -3795,6 +3796,8 @@ fn uda_cfa_values_are_declared() {
         ("ProofOfReserves", "proof: Uint8Array;"),
         ("AssetUDA", "token: TokenLight | null;"),
         ("AssetCFA", "Omit<AssetCommon, \"ticker\">"),
+        ("AssetIFA", "ticker: string | null;"),
+        ("AssetBFA", "ticker: string | null;"),
         ("Assets", "uda: AssetUDA[] | null;"),
         ("Assets", "cfa: AssetCFA[] | null;"),
         ("Metadata", "token: Token | null;"),

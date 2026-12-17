@@ -257,7 +257,7 @@ async fn import_contract_reject_list() {
     let (mut c, c_on) = funded_wallet(wallet_data(schemas.clone()), 1).await;
     let issued = a
         .issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![1000],
@@ -499,7 +499,7 @@ async fn import_contract_all_schemas() {
             }
             AssetSchema::Ifa => {
                 a.issue_asset_ifa(
-                    s("IFA"),
+                    Some(s("IFA")),
                     s("Ifa"),
                     0,
                     vec![100],
@@ -514,7 +514,7 @@ async fn import_contract_all_schemas() {
             }
             AssetSchema::Bfa => {
                 a.issue_asset_bfa(
-                    s("BFA"),
+                    Some(s("BFA")),
                     s("Bfa"),
                     0,
                     1,
@@ -672,7 +672,7 @@ async fn import_contract_ifa_inflated() {
     let (mut a, a_on) = funded_wallet(wallet_data(vec![AssetSchema::Ifa]), 3).await;
     let asset_id = a
         .issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![1000],
@@ -933,7 +933,7 @@ async fn accept_transfer_consignment_reject_list() {
     // no inflation right, so the input holds the asset only
     let asset_id = a
         .issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![1000],

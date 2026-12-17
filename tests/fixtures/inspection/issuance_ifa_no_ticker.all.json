@@ -1,0 +1,37 @@
+{
+  "consignment_id": "rgb:csg:O4s_QbZg-xf0QE7O-IR1tEbo-CnCplHA-hBXfLgc-urx1Eg8#cairo-lagoon-kitchen",
+  "version": 1,
+  "is_transfer": false,
+  "asset_id": "rgb:cm~vK9yn-iVFy7fY-NovwURG-3aXWHPb-19oKF~N-53TeBlU",
+  "asset_schema": "Ifa",
+  "genesis": {
+    "chain_net": "bcrt",
+    "timestamp": 1797521624,
+    "issuer": "ssi:anonymous",
+    "name": "asset name",
+    "ticker": null,
+    "details": null,
+    "precision": 7,
+    "issued_supply": 666,
+    "max_supply": 666,
+    "linked_from_contract": null,
+    "bridge_location": null,
+    "reject_list": null,
+    "media": [],
+    "outputs": [
+      {
+        "txid": "ad93991071ffbcab1534aecef758c08e3e8c7d6d31bc58cabafe5aaee6d4dbba",
+        "vout": 3,
+        "blinding": 8770094184801365004,
+        "assignment": {
+          "Fungible": 666
+        },
+        "is_concealed": false,
+        "recipient_id": null,
+        "is_ours": null,
+        "is_terminal": false
+      }
+    ]
+  },
+  "witnesses": []
+}
