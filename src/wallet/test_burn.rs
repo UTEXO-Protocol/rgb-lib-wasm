@@ -5,7 +5,7 @@ use super::test_bfa::utils::*;
 use super::test_bfa::*;
 use super::test_send::{
     ResetMocks, begin_map, consignment as saved_consignment, esplora_config, inspect_schema_rules,
-    invoice, proven, witness_ord, witness_ords,
+    invoice, issue, proven, witness_ord, witness_ords,
 };
 use crate::database::memory_db::{ActiveValue, DbAssetActMod};
 use crate::no_wallet::inspect_fascia;
@@ -999,6 +999,73 @@ async fn ifa_send_moves_inflation_rights() {
     // The recipient also reads the list from the genesis.
     assert_eq!(reject_list_fetches(&url) - fetches, 2);
     assert_eq!(inflation_rights(&mut b, &asset_id).await, vec![20, 20]);
+}
+
+#[wasm_bindgen_test]
+async fn ifa_send_recipient_amount_overflow() {
+    let (mut a, a_online, asset_ifa, _) = ifa(3, None).await;
+    let asset_nia = issue(&a, vec![1000]);
+    let (mut b, b_online) =
+        funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]), 3).await;
+    // out-of-band receives: the sender contacts no proxy
+    let mut rids = vec![];
+    for _ in 0..3 {
+        rids.push(invoice(&mut b, &b_online, Assignment::Any, &[]).await);
+    }
+    let rcp = |rid: &str, assignment: Assignment| Recipient {
+        assignment,
+        transport_endpoints: vec![],
+        ..recipient(rid, 0, None, PROXY_URL)
+    };
+
+    for (first, second, overflow) in [
+        (
+            Assignment::Fungible(u64::MAX),
+            Assignment::Fungible(1),
+            true,
+        ),
+        (
+            Assignment::InflationRight(u64::MAX),
+            Assignment::InflationRight(1),
+            true,
+        ),
+        (
+            Assignment::Fungible(u64::MAX),
+            Assignment::InflationRight(1),
+            true,
+        ),
+        // the total is per asset: u64::MAX of IFA and one unit of NIA reach input selection
+        (
+            Assignment::Fungible(u64::MAX - 1),
+            Assignment::InflationRight(1),
+            false,
+        ),
+    ] {
+        let map = HashMap::from([
+            (
+                asset_ifa.clone(),
+                vec![rcp(&rids[0], first), rcp(&rids[1], second)],
+            ),
+            (
+                asset_nia.clone(),
+                vec![rcp(&rids[2], Assignment::Fungible(1))],
+            ),
+        ]);
+        let begin = begin_map(&mut a, &a_online, map.clone(), false).await;
+        let exp = default_send_expiration();
+        let send = a.send(a_online.clone(), map, false, 1, 1, exp, None).await;
+        for result in [begin.map(|_| ()), send.map(|_| ())] {
+            match result {
+                Err(Error::InvalidRecipientData { details }) if overflow => {
+                    assert_eq!(details, "total recipient amount exceeds u64::MAX")
+                }
+                Err(Error::InsufficientAssignments { asset_id, .. }) if !overflow => {
+                    assert_eq!(asset_id, asset_ifa)
+                }
+                r => panic!("overflow {overflow}: {r:?}"),
+            }
+        }
+    }
 }
 
 // Erase the reject list URL from the DB. Only the genesis has it.
