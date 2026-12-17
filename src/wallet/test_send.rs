@@ -208,6 +208,15 @@ fn sent(wallet: &Wallet, txid: &str) -> Transfer {
         .unwrap()
 }
 
+fn sends(wallet: &Wallet, txid: &str) -> Vec<Transfer> {
+    wallet
+        .list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.kind == TransferKind::Send && t.txid.as_deref() == Some(txid))
+        .collect()
+}
+
 /// Send to `rid` and check that both sides fail the transfer.
 async fn send_refused(
     sender: &mut Wallet,
@@ -699,6 +708,150 @@ async fn send_enters_the_stock_at_broadcast() {
     assert_eq!(rpc_count("consignment.post"), 0);
     assert!(witness_ord(&a, &txid).is_some());
     assert!(a.get_consignment(sent(&a, &txid).idx).unwrap().is_some());
+}
+
+// a send that fails after its posts stays initiated and can end again
+async fn send_to_oneself_crash_impl(dry_run: bool) {
+    let _reset = ResetMocks;
+    let (mut a, a_on) = nia_wallet(3).await;
+    let asset_id = issue(&a, vec![AMOUNT]);
+    let r1 = invoice(&mut a, &a_on, Assignment::Fungible(66), &[PROXY_URL]).await;
+    let r2 = witness_rcv(
+        &mut a,
+        &a_on,
+        None,
+        Assignment::Fungible(33),
+        default_rcv_expiration(),
+        vec![transport_endpoint(PROXY_B_URL)],
+    )
+    .await
+    .unwrap()
+    .recipient_id;
+    let map = HashMap::from([(
+        asset_id.clone(),
+        vec![
+            recipient(&r1, 66, None, PROXY_URL),
+            recipient(&r2, 33, Some(1000), PROXY_B_URL),
+        ],
+    )]);
+    let res = a
+        .send_begin(
+            a_on.clone(),
+            map,
+            false,
+            1,
+            1,
+            default_send_expiration(),
+            Some(transport_endpoint(PROXY_URL)),
+            None,
+            dry_run,
+        )
+        .await
+        .unwrap();
+    let signed = a.sign_psbt(res.psbt.clone(), None).unwrap();
+    let txid = Psbt::from_str(&signed)
+        .unwrap()
+        .unsigned_tx
+        .compute_txid()
+        .to_string();
+    if !dry_run {
+        let inspection = a
+            .inspect_fascia(
+                res.psbt.clone(),
+                &res.details.fascia,
+                Some(res.details.entropy),
+                u64::MAX,
+                u32::MAX,
+            )
+            .unwrap();
+        let concealed: Vec<_> = inspection.operations[0].transitions[0]
+            .outputs
+            .iter()
+            .filter(|o| o.is_concealed)
+            .map(|o| (o.assignment.clone(), o.is_ours))
+            .collect();
+        assert_eq!(concealed, vec![(Assignment::Fungible(66), Some(true))]);
+    }
+
+    spy_rpc();
+    clear_rpc_hooks();
+    crate::utils::FAULT.with(|f| f.set(Some("send_end")));
+    assert_eq!(
+        a.send_end(a_on.clone(), signed.clone()).await.err(),
+        Some(Error::Internal {
+            details: s("fault injected in send_end")
+        })
+    );
+    assert_eq!(rpc_count("consignment.post"), 2);
+    let saved = sends(&a, &txid);
+    if dry_run {
+        assert!(saved.is_empty());
+    } else {
+        assert_eq!(saved.len(), 2);
+        assert!(saved.iter().all(|t| {
+            t.status == TransferStatus::Initiated
+                && t.batch_transfer_idx == res.batch_transfer_idx.unwrap()
+        }));
+    }
+
+    for _ in 0..3 {
+        let refreshed = a.refresh(a_on.clone(), None, vec![], false).await.unwrap();
+        assert!(
+            refreshed.values().all(|r| r.failure.is_none()),
+            "{refreshed:?}"
+        );
+        if [&r1, &r2]
+            .iter()
+            .all(|r| transfer_of(&a, r).txid.as_deref() == Some(txid.as_str()))
+        {
+            break;
+        }
+    }
+    assert_eq!(transfer_of(&a, &r1).txid, Some(txid.clone()));
+    assert_eq!(transfer_of(&a, &r2).txid, Some(txid.clone()));
+
+    clear_rpc_hooks();
+    let op = a.send_end(a_on.clone(), signed).await.unwrap();
+    assert_eq!(op.txid, txid);
+    if let Some(idx) = res.batch_transfer_idx {
+        assert_eq!(op.batch_transfer_idx, idx);
+    }
+    assert_eq!(rpc_count("consignment.post"), 0);
+    let transfers = a
+        .list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
+        .unwrap();
+    assert_eq!(transfers.len(), 5);
+    let count = |k: TransferKind| transfers.iter().filter(|t| t.kind == k).count();
+    assert_eq!(count(TransferKind::Issuance), 1);
+    assert_eq!(count(TransferKind::Send), 2);
+    assert_eq!(count(TransferKind::ReceiveBlind), 1);
+    assert_eq!(count(TransferKind::ReceiveWitness), 1);
+    let begin_psbt = Psbt::from_str(&res.psbt).unwrap().serialize();
+    let sent = sends(&a, &txid);
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|t| {
+        t.batch_transfer_idx == op.batch_transfer_idx
+            && !matches!(t.status, TransferStatus::Initiated | TransferStatus::Failed)
+            && t.psbt.as_ref() == Some(&begin_psbt)
+    }));
+    for r in [&r1, &r2] {
+        let t = transfer_of(&a, r);
+        assert_eq!(t.txid, Some(txid.clone()));
+        assert!(!matches!(
+            t.status,
+            TransferStatus::WaitingCounterparty | TransferStatus::Failed
+        ));
+    }
+}
+
+#[wasm_bindgen_test]
+async fn send_to_oneself_crash_dry_run() {
+    send_to_oneself_crash_impl(true).await;
+}
+
+#[wasm_bindgen_test]
+async fn send_to_oneself_crash_no_dry_run() {
+    send_to_oneself_crash_impl(false).await;
 }
 
 // a donation that fails after its broadcast reports its failed save with the operation error
