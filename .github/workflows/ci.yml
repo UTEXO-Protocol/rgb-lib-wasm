@@ -170,6 +170,8 @@ jobs:
       - name: Start regtest services
         working-directory: tests
         run: |
+          # Host port 50004 is in the ephemeral range. Reserve it, so that no outgoing connection holds it.
+          sudo sysctl -w net.ipv4.ip_local_reserved_ports=50004
           docker compose -f docker-compose.ci.yml up -d
           echo "Waiting for regtest-helper..."
           for i in $(seq 1 60); do
