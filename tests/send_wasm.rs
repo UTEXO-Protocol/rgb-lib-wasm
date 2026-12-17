@@ -407,7 +407,13 @@ async fn send_end_retry_after_post_failure() {
     let idx = res.batch_transfer_idx.unwrap();
     let transfer_idx = sends(&wallet, &txid)[0].idx;
     assert_eq!(wallet.get_consignment(transfer_idx), Ok(None));
-    fail_posts(":3010", true);
+    // proxy B stores the consignment, then the post fails
+    clear_rpc_hooks();
+    rpc_hook(
+        ":3010",
+        "consignment.post",
+        "throw new TypeError('injected failure')",
+    );
     assert!(matches!(
         end(&mut wallet, &online, &signed).await,
         Err(Error::Proxy { .. })
@@ -438,18 +444,40 @@ async fn send_end_retry_after_post_failure() {
             .iter()
             .all(|t| t.status == TransferStatus::Initiated)
     );
+    // every recipient ACKs, but cannot get the revoked TX
+    refresh(&mut rcv, &rcv_online).await;
+    assert_eq!(
+        transfer_of(&rcv, &ra).status,
+        TransferStatus::WaitingBroadcast
+    );
+    assert_eq!(
+        transfer_of(&rcv, &rb).status,
+        TransferStatus::WaitingBroadcast
+    );
+    let (reloaded, online) = saved_wallet(&wallet).await;
+    drop(wallet);
+    let mut wallet = reloaded;
+    refresh(&mut wallet, &online).await;
     assert!(
+        sends(&wallet, &txid)
+            .iter()
+            .all(|t| t.status == TransferStatus::Initiated)
+    );
+    clear_rpc_hooks();
+    assert_eq!(
         wallet
             .fail_transfers(online.clone(), Some(idx), false, false)
-            .await
-            .unwrap()
+            .await,
+        Ok(true)
     );
+    assert_eq!(rpc_count("ack.clean"), 1);
     assert!(
         sends(&wallet, &txid)
             .iter()
             .all(|t| t.status == TransferStatus::Failed)
     );
-    assert_eq!(balance(&wallet, &asset_id), 1000);
+    let balance = wallet.get_asset_balance(asset_id).unwrap();
+    assert_eq!((balance.settled, balance.spendable), (1000, 1000));
 }
 
 // A browser cannot crash between the posts. A failed post and a failed revoke stand in:
