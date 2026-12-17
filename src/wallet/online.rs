@@ -10115,8 +10115,12 @@ impl Wallet {
     ///
     /// See native [`send_end`](Wallet::send_end) for full documentation.
     ///
-    /// After a post error, the sender proxy revokes the signed TX. The send is then cancelled and
-    /// a later end returns [`Error::SendCancelled`]. If the proxy released the TX, the send is saved.
+    /// After a post error in a non-donation send, the wallet asks the sender proxy to revoke the
+    /// signed TX. A revoke cancels the send: a later end returns [`Error::SendCancelled`], unless
+    /// the send has failed since. If the revoke fails and a recipient may have the consignment, the
+    /// wallet saves the send.
+    ///
+    /// A send that already ended or failed returns [`Error::CannotEndTransfer`].
     ///
     /// The wallet applies the broadcast TX locally. It syncs only after a dry-run begin, to find an
     /// input it does not know.
@@ -10197,15 +10201,9 @@ impl Wallet {
         let psbt = Psbt::from_str(&signed_psbt)?;
         let txid = psbt.unsigned_tx.compute_txid().to_string();
 
-        // a failed or progressed send must not end again
-        if let Some(bt) = self._get_outgoing_batch_transfer(&txid)?
-            && !matches!(
-                bt.status,
-                TransferStatus::Initiated | TransferStatus::WaitingCounterparty
-            )
-        {
-            return Err(Error::CannotEndTransfer { txid });
-        }
+        // a send can end again, e.g. after a crash, only while it is initiated
+        // a failed send must not go back to waiting for the counterparty
+        self._check_end_initiated(&txid)?;
 
         // extract the signed transaction (needed for its hash and, for donations, to embed it)
         let tx = psbt.clone().extract_tx().map_err(InternalError::from)?;
@@ -13973,6 +13971,7 @@ pub(crate) mod send_end_tests {
     fn send_end_after_fail_or_end() {
         let (psbt, txid, _) = two_txid_psbt();
         for st in [
+            TransferStatus::WaitingCounterparty,
             TransferStatus::Failed,
             TransferStatus::WaitingConfirmations,
             TransferStatus::Settled,
@@ -13986,7 +13985,7 @@ pub(crate) mod send_end_tests {
     }
 
     #[test]
-    fn send_end_accepts_initiated_or_waiting_counterparty() {
+    fn send_end_accepts_initiated() {
         let (psbt, txid) = dummy_psbt();
         let (mut wallet, online) = setup();
         seed_batch(&wallet, &txid, TransferStatus::Settled, true, None);
@@ -14004,7 +14003,8 @@ pub(crate) mod send_end_tests {
         updated.status = ActiveValue::Set(TransferStatus::WaitingCounterparty);
         wallet.database.update_batch_transfer(&mut updated).unwrap();
         let res = send_end_err(&mut wallet, &online, &psbt);
-        assert_eq!(res, Error::UnknownTransfer { txid });
+        assert_eq!(res, Error::CannotEndTransfer { txid });
+        assert_eq!(status(&wallet, idx), TransferStatus::WaitingCounterparty);
     }
 
     #[test]
@@ -18561,8 +18561,9 @@ pub(crate) mod send_end_tests {
     }
 
     // Begin a send to a proxy that stores each consignment, then errors. End it until it is
-    // cancelled. With `on_retry` the first revoke fails: the send is saved and the recipient ACKs.
-    fn cancelled_send(on_retry: bool) -> Cancelled {
+    // cancelled. With `saved` the revoke fails: the send is saved and the recipient ACKs. Then mark
+    // it cancelled.
+    fn cancelled_send(saved: bool) -> Cancelled {
         let (mut wallet, online) = rgb_op_setup(2);
         let mut proxy = mockito::Server::new();
         let (asset_id, signed, idx) =
@@ -18583,9 +18584,9 @@ pub(crate) mod send_end_tests {
                 INTERNAL_ERROR.into()
             })
             .create();
-        let revoke_reply = if on_retry { INTERNAL_ERROR } else { TRUE_BODY };
-        let mut clean = rpc_mock(&mut proxy, "ack.clean", revoke_reply);
-        if on_retry {
+        let revoke_reply = if saved { INTERNAL_ERROR } else { TRUE_BODY };
+        let clean = rpc_mock(&mut proxy, "ack.clean", revoke_reply);
+        if saved {
             assert!(block_on(wallet.send_end(online.clone(), signed.clone())).is_ok());
             assert_eq!(status(&wallet, idx), TransferStatus::WaitingCounterparty);
             assert!(!wallet.transfer_artifacts[&txid].send_cancelled);
@@ -18599,19 +18600,24 @@ pub(crate) mod send_end_tests {
                 r#"{{"jsonrpc":"2.0","id":null,"result":{{"acks":{{"{tid}":true}},"signatures":{{"{tid}":"{sig}"}}}}}}"#
             );
             rpc_mock(&mut proxy, "ack.get", &ack);
-            clean.remove();
-            clean = rpc_mock(&mut proxy, "ack.clean", TRUE_BODY);
+            // a saved send cannot end again, so no call can cancel it
+            wallet
+                .transfer_artifacts
+                .get_mut(&txid)
+                .unwrap()
+                .send_cancelled = true;
+        } else {
+            assert_eq!(
+                send_end_err(&mut wallet, &online, &signed),
+                Error::NoValidTransportEndpoint
+            );
+            assert_eq!(
+                send_end_err(&mut wallet, &online, &signed),
+                Error::SendCancelled
+            );
+            assert!(wallet.transfer_artifacts[&txid].send_cancelled);
         }
-        assert_eq!(
-            send_end_err(&mut wallet, &online, &signed),
-            Error::NoValidTransportEndpoint
-        );
-        assert_eq!(
-            send_end_err(&mut wallet, &online, &signed),
-            Error::SendCancelled
-        );
-        assert!(wallet.transfer_artifacts[&txid].send_cancelled);
-        let expected = if on_retry {
+        let expected = if saved {
             TransferStatus::WaitingCounterparty
         } else {
             TransferStatus::Initiated
@@ -18697,7 +18703,7 @@ pub(crate) mod send_end_tests {
     }
 
     #[test]
-    fn send_post_error_revoked_on_retry_fail_after_ack() {
+    fn send_cancelled_saved_fail_after_ack() {
         let mut c = cancelled_send(true);
         assert_reserved(&c);
         let online = c.online.clone();
@@ -18719,7 +18725,7 @@ pub(crate) mod send_end_tests {
     }
 
     #[test]
-    fn send_post_error_revoked_on_retry_completes_if_on_chain() {
+    fn send_cancelled_saved_completes_if_on_chain() {
         for fail in [false, true] {
             let mut c = cancelled_send(true);
             let raw = bdk_wallet::bitcoin::consensus::serialize(&c.tx);
