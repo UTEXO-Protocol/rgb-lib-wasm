@@ -181,7 +181,7 @@ async fn link_and_settle(
 fn issue_ifa_link(wallet: &Wallet, linked_from: Option<String>) -> String {
     wallet
         .issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![100],
@@ -201,7 +201,7 @@ async fn skip_contract_checks() {
     let (mut wallet, online) = funded_wallet(nia_ifa(), 5).await;
     let asset_id = wallet
         .issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![100],
@@ -287,7 +287,7 @@ async fn bfa_link_keeps_mint_rights() {
     let linked_from = issue_ifa_link(&wallet, None);
     let asset_id = wallet
         .issue_asset_bfa(
-            s("BFA"),
+            Some(s("BFA")),
             s("Bridged"),
             0,
             1,
@@ -445,7 +445,7 @@ async fn link_fails() {
         .asset_id;
     let no_link = a
         .issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![100],
@@ -631,7 +631,7 @@ async fn bfa_link_right_received_rejected_and_linked() {
     deploy_reject_list(&reject_list, &[]).await;
     let asset_id = a
         .issue_asset_bfa(
-            s("BFA"),
+            Some(s("BFA")),
             s("Bridged"),
             0,
             1,
@@ -742,7 +742,7 @@ async fn link_right_moves_with_spent_utxo() {
     MOCK_IFA_LINK_RIGHT.replace(Some(a.get_builder_seal(receive_outpoint)));
     let asset_id = a
         .issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![100],
@@ -844,7 +844,7 @@ async fn history_lists_as_rgb_lib() {
 
     let asset = a
         .issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![100],

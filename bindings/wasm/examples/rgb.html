@@ -205,7 +205,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
     <h2>Issue IFA (Inflatable Fungible Asset)</h2>
     <div class="field-row">
       <div>
-        <label for="ifa-ticker">Ticker</label>
+        <label for="ifa-ticker">Ticker (optional)</label>
         <input id="ifa-ticker" type="text" value="TIFA" />
       </div>
       <div>
@@ -806,7 +806,7 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       try {
         log('Issuing IFA: ' + ticker + '...', 'log-warn');
         const asset = state.wallet.issueAssetIfa(
-          ticker, name, precision, amounts, inflationAmounts, rejectListUrl, false, null, false
+          ticker || null, name, precision, amounts, inflationAmounts, rejectListUrl, false, null, false
         );
         showJson('ifa-output', 'ifa-result', asset);
         log('IFA issued: ' + (asset.assetId || ticker), 'log-ok');

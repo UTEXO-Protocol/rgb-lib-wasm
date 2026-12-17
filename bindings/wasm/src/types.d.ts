@@ -434,14 +434,16 @@ export interface AssetCFA extends Omit<AssetCommon, "ticker"> {
     issuedSupply: bigint;
 }
 
-export interface AssetIFA extends AssetCommon {
+export interface AssetIFA extends Omit<AssetCommon, "ticker"> {
+    ticker: string | null;
     initialSupply: bigint;
     maxSupply: bigint;
     knownCirculatingSupply: bigint;
     rejectList: RgbRejectListInfo | null;
 }
 
-export interface AssetBFA extends AssetCommon {
+export interface AssetBFA extends Omit<AssetCommon, "ticker"> {
+    ticker: string | null;
     knownCirculatingSupply: bigint;
     bridgeLocation: RgbBridgeLocationInfo;
     rejectList: RgbRejectListInfo | null;

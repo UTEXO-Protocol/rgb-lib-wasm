@@ -601,7 +601,7 @@ impl WasmWallet {
     #[allow(clippy::too_many_arguments)]
     pub fn issue_asset_ifa(
         &self,
-        ticker: &str,
+        ticker: Option<String>,
         name: &str,
         #[wasm_bindgen(unchecked_param_type = "number")] precision: JsValue,
         #[wasm_bindgen(unchecked_param_type = "(bigint | number)[]")] amounts: JsValue,
@@ -622,7 +622,7 @@ impl WasmWallet {
             .inner
             .borrow()
             .issue_asset_ifa(
-                ticker.to_string(),
+                ticker,
                 name.to_string(),
                 precision,
                 amounts,
@@ -646,7 +646,7 @@ impl WasmWallet {
     #[allow(clippy::too_many_arguments)]
     pub fn issue_asset_bfa(
         &self,
-        ticker: &str,
+        ticker: Option<String>,
         name: &str,
         #[wasm_bindgen(unchecked_param_type = "number")] precision: JsValue,
         #[wasm_bindgen(js_name = "mintRights", unchecked_param_type = "number")]
@@ -666,7 +666,7 @@ impl WasmWallet {
             .inner
             .borrow()
             .issue_asset_bfa(
-                ticker.to_string(),
+                ticker,
                 name.to_string(),
                 precision,
                 mint_rights,

@@ -303,7 +303,7 @@ async fn own_outputs_registered_after_dry_run() {
     // The change of an inflation follows the OP_RETURN output and the two new allocations.
     let asset = wallet
         .issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![1000],

@@ -132,7 +132,7 @@ async fn ifa(
     let (wallet, online) = funded_wallet(wd.clone(), wallet_utxos).await;
     let asset = wallet
         .issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![600, 400],
@@ -144,6 +144,37 @@ async fn ifa(
         )
         .unwrap();
     (wallet, online, asset.asset_id, wd)
+}
+
+#[wasm_bindgen_test]
+async fn ifa_no_ticker_sent() {
+    let (mut a, a_online) =
+        funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]), 3).await;
+    let (mut b, b_online) = funded_wallet(wallet_data(vec![AssetSchema::Ifa]), 1).await;
+    let asset_id = a
+        .issue_asset_ifa(
+            None,
+            s("Inflatable"),
+            0,
+            vec![600],
+            vec![],
+            None,
+            false,
+            None,
+            false,
+        )
+        .unwrap()
+        .asset_id;
+
+    send_and_settle(&mut a, &a_online, &mut b, &b_online, &asset_id, 100).await;
+    for (wallet, units) in [(&a, 500), (&b, 100)] {
+        let balance = wallet.get_asset_balance(asset_id.clone()).unwrap();
+        assert_eq!((balance.settled, balance.spendable), (units, units));
+        let ifa = wallet.list_assets(vec![]).unwrap().ifa.unwrap().remove(0);
+        assert_eq!(ifa.ticker, None);
+        let metadata = wallet.get_asset_metadata(asset_id.clone()).unwrap();
+        assert_eq!(metadata.ticker, None);
+    }
 }
 
 #[wasm_bindgen_test]
@@ -494,8 +525,14 @@ async fn bfa_burn_settles_and_keeps_send_receive() {
     let reject_list = new_evm_address();
     deploy_bridge(&bridge).await;
     deploy_reject_list(&reject_list, &[]).await;
-    let (asset_id, _, lock_id) =
-        bfa_with_units(&mut a, &a_online, &bridge, Some(reject_list)).await;
+    let (asset_id, _, lock_id) = bfa_with_units(
+        Some(s("₿FA")),
+        &mut a,
+        &a_online,
+        &bridge,
+        Some(reject_list),
+    )
+    .await;
 
     let res = a
         .burn(a_online.clone(), asset_id.clone(), 30, Some(reason()), 1, 1)
@@ -743,7 +780,7 @@ async fn ifa_reject_list_burn() {
     let (mut b, b_online) = funded_wallet(schemas(), 5).await;
     let asset_id = issuer
         .issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![1000],
@@ -1208,7 +1245,7 @@ async fn ifa_send_retry_keeps_only_final_artifacts() {
     let (mut a, a_online, first, _) = ifa(6, Some(url.clone())).await;
     let second = a
         .issue_asset_ifa(
-            s("IFB"),
+            Some(s("IFB")),
             s("Inflatable B"),
             0,
             vec![600, 400],
@@ -1294,7 +1331,7 @@ async fn ifa_reject_list_insufficient_assignments_near_maximum() {
         };
         let asset_id = a
             .issue_asset_ifa(
-                s("IFA"),
+                Some(s("IFA")),
                 s("Inflatable"),
                 0,
                 fungible,
@@ -1380,7 +1417,7 @@ async fn ifa_reject_list_retry_skips_earlier_rejections() {
         funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]), 1).await;
     let asset_id = a
         .issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![5, 6, 10, 20],
@@ -1423,7 +1460,7 @@ async fn inflate_and_burn_are_atomic() {
     let (mut wallet, online, asset_id, _) = ifa(6, None).await;
     assert_no_partial_change(&mut wallet, "issue_asset_ifa", 0, async |w| {
         w.issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![600, 400],
