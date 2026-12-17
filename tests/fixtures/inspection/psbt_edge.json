@@ -71,7 +71,7 @@
   ],
   "total_input_sat": 99995347,
   "total_output_sat": 199989042,
-  "fee_sat": 0,
+  "fee_sat": null,
   "signature_count": 0,
   "size_vbytes": 360
 }

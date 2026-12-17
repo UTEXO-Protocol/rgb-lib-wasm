@@ -1123,8 +1123,8 @@ pub struct PsbtInspection {
     pub total_input_sat: u64,
     /// Total output amount in satoshis
     pub total_output_sat: u64,
-    /// Calculated fee in satoshis
-    pub fee_sat: u64,
+    /// Fee in satoshis, `None` if the outputs exceed the inputs
+    pub fee_sat: Option<u64>,
     /// Number of signatures present
     pub signature_count: u16,
     /// Transaction size in virtual bytes
@@ -3590,6 +3590,23 @@ impl Wallet {
     pub fn inspect_psbt(&self, psbt: String) -> Result<PsbtInspection, Error> {
         info!(self.logger, "Inspecting PSBT...");
         let psbt = Psbt::from_str(&psbt)?;
+        let validate_amount = |total: BdkAmount, amount: BdkAmount| {
+            if amount > BdkAmount::MAX_MONEY || total + amount > BdkAmount::MAX_MONEY {
+                return Err(Error::InvalidPsbt {
+                    details: s!("input/output amounts and totals must not exceed MAX_MONEY"),
+                });
+            }
+            Ok(total + amount)
+        };
+        psbt.inputs
+            .iter()
+            .filter_map(|input| input.witness_utxo.as_ref().map(|utxo| utxo.value))
+            .try_fold(BdkAmount::ZERO, validate_amount)?;
+        psbt.unsigned_tx
+            .output
+            .iter()
+            .map(|output| output.value)
+            .try_fold(BdkAmount::ZERO, validate_amount)?;
 
         let mut inputs = Vec::new();
         let mut total_input_sat = 0u64;
@@ -3660,7 +3677,7 @@ impl Wallet {
             outputs,
             total_input_sat,
             total_output_sat,
-            fee_sat: total_input_sat.saturating_sub(total_output_sat),
+            fee_sat: total_input_sat.checked_sub(total_output_sat),
             signature_count,
             size_vbytes: psbt.unsigned_tx.vsize() as u64,
         };
@@ -8071,8 +8088,12 @@ mod available_allocations_tests {
 mod inspect_psbt_tests {
     //! Expected values come from rgb-lib inspect_psbt at 4d87b372.
     use super::*;
-    use bdk_wallet::bitcoin::{TapLeafHash, hashes::Hash};
+    use bdk_wallet::bitcoin::{
+        TapLeafHash, TxIn, absolute::LockTime, hashes::Hash, transaction::Version,
+    };
     use serde_json::Value;
+
+    const MAX_MONEY_ERR: &str = "input/output amounts and totals must not exceed MAX_MONEY";
 
     macro_rules! fixture {
         ($name:literal) => {
@@ -8086,6 +8107,24 @@ mod inspect_psbt_tests {
 
     fn wallet(keys: &str) -> Wallet {
         test_wallet::make_test_wallet_with_singlesig_keys(serde_json::from_str(keys).unwrap())
+    }
+
+    fn psbt_with_amounts(input_amounts: [u64; 2], output_amounts: [u64; 2]) -> Psbt {
+        let txout = |amount| TxOut {
+            value: BdkAmount::from_sat(amount),
+            script_pubkey: ScriptBuf::new(),
+        };
+        let mut psbt = Psbt::from_unsigned_tx(BdkTransaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn::default(); input_amounts.len()],
+            output: output_amounts.into_iter().map(txout).collect(),
+        })
+        .unwrap();
+        for (input, amount) in psbt.inputs.iter_mut().zip(input_amounts) {
+            input.witness_utxo = Some(txout(amount));
+        }
+        psbt
     }
 
     fn matches_rgb_lib(w: &Wallet, psbt: &str, expected: &str) -> PsbtInspection {
@@ -8144,7 +8183,7 @@ mod inspect_psbt_tests {
     #[test]
     fn edge_matches_rgb_lib() {
         let w = wallet(fixture!("psbt_keys_taproot.json"));
-        // a foreign input, an output without address, outputs above inputs (fee 0)
+        // a foreign input, an output without address, outputs above inputs (no fee)
         matches_rgb_lib(&w, fixture!("psbt_edge.psbt"), fixture!("psbt_edge.json"));
     }
 
@@ -8161,6 +8200,62 @@ mod inspect_psbt_tests {
             matches!(&res, Err(Error::PsbtInspection { details }) if details == "cannot inspect non-segwit PSBT"),
             "{res:?}"
         );
+    }
+
+    #[test]
+    fn inspect_psbt_invalid_amounts() {
+        let w = wallet(fixture!("psbt_keys_taproot.json"));
+        let max = BdkAmount::MAX_MONEY.to_sat();
+        for (i, (inputs, outputs)) in [
+            ([max + 1, 0], [1, 1]),
+            ([1, 1], [max + 1, 0]),
+            ([max, 1], [1, 1]),
+            ([1, 1], [max, 1]),
+            ([u64::MAX, 1], [1, 1]),
+            ([1, 1], [u64::MAX, 1]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let res = w.inspect_psbt(psbt_with_amounts(inputs, outputs).to_string());
+            assert!(
+                matches!(&res, Err(Error::InvalidPsbt { details }) if details == MAX_MONEY_ERR),
+                "case {i}: {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_psbt_maximum_total_amount() {
+        let w = wallet(fixture!("psbt_keys_taproot.json"));
+        let max = BdkAmount::MAX_MONEY.to_sat();
+        let psbt = psbt_with_amounts([max - 1, 1], [max - 2, 1]);
+        let res = w.inspect_psbt(psbt.to_string()).unwrap();
+        assert_eq!(res.total_input_sat, max);
+        assert_eq!(res.total_output_sat, max - 1);
+        assert_eq!(res.fee_sat, Some(1));
+
+        // one amount and one total of exactly MAX_MONEY on each side
+        let psbt = psbt_with_amounts([max, 0], [0, max]);
+        let res = w.inspect_psbt(psbt.to_string()).unwrap();
+        assert_eq!(res.total_input_sat, max);
+        assert_eq!(res.total_output_sat, max);
+        assert_eq!(res.fee_sat, Some(0));
+    }
+
+    #[test]
+    fn inspect_psbt_bounds_before_segwit_check() {
+        let w = wallet(fixture!("psbt_keys_taproot.json"));
+        let max = BdkAmount::MAX_MONEY.to_sat();
+        for (inputs, outputs) in [([1, max + 1], [1, 1]), ([1, 1], [max + 1, 0])] {
+            let mut psbt = psbt_with_amounts(inputs, outputs);
+            psbt.inputs[0].witness_utxo = None;
+            let res = w.inspect_psbt(psbt.to_string());
+            assert!(
+                matches!(&res, Err(Error::InvalidPsbt { details }) if details == MAX_MONEY_ERR),
+                "{res:?}"
+            );
+        }
     }
 }
 
