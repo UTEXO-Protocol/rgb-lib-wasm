@@ -27,17 +27,6 @@ pub struct ColoringInfo {
 /// Map of contract ID and list of its beneficiaries
 pub type AssetBeneficiariesMap = BTreeMap<ContractId, Vec<BuilderSeal<GraphSeal>>>;
 
-/// Roll back to the checkpoint on drop, also when the caller drops the future.
-struct RollbackOnDrop<'a>(&'a Wallet, Option<SharedCheckpoint>);
-
-impl Drop for RollbackOnDrop<'_> {
-    fn drop(&mut self) {
-        if let Some(cp) = self.1.take() {
-            self.0.rollback_shared(cp);
-        }
-    }
-}
-
 impl Wallet {
     /// Return all contract IDs currently held in the RGB stock.
     pub(crate) fn rgb_contract_ids(&self) -> Result<Vec<ContractId>, Error> {
@@ -250,8 +239,7 @@ impl Wallet {
         let witness_txid = psbt.get_txid();
 
         // declare before the runtime: the runtime must hand its stock back first
-        let cp = self.shared_checkpoint("color_psbt_and_consume");
-        let mut rollback = RollbackOnDrop(self, Some(cp));
+        let mut rollback = self.rollback_on_drop(self.shared_checkpoint("color_psbt_and_consume"));
         let mut runtime = self.rgb_runtime()?;
         runtime.consume_fascia(fascia, None)?;
         fault_point("color_psbt_and_consume")?;
@@ -285,7 +273,7 @@ impl Wallet {
         }
         drop(runtime);
         // a dropped save may have committed, so it keeps the state
-        let cp = rollback.1.take();
+        let cp = rollback.cp.take();
         if let Err(e) = self.flush().await {
             if let Some(cp) = cp {
                 self.rollback_shared(cp);

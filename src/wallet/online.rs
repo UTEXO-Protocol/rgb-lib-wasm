@@ -3720,12 +3720,18 @@ impl Wallet {
         psbt: &Psbt,
         r#type: WalletTransactionType,
     ) -> Result<(), Error> {
-        let idx = self
-            .database
-            .set_wallet_transaction(DbWalletTransactionActMod {
-                txid: ActiveValue::Set(psbt.unsigned_tx.compute_txid().to_string()),
-                r#type: ActiveValue::Set(r#type),
-            })?;
+        let txid = psbt.unsigned_tx.compute_txid().to_string();
+        // A second begin of the same PSBT and type reuses the row.
+        let idx = match self.database.get_wallet_transaction_by_txid(&txid)? {
+            Some(wt) if wt.r#type != r#type => return Err(Error::WrongOperation { txid }),
+            Some(wt) => wt.idx,
+            None => self
+                .database
+                .set_wallet_transaction(DbWalletTransactionActMod {
+                    txid: ActiveValue::Set(txid),
+                    r#type: ActiveValue::Set(r#type),
+                })?,
+        };
         // An input that another operation reserved keeps that reservation.
         let reserved: HashSet<Outpoint> = self
             .database
@@ -3763,36 +3769,30 @@ impl Wallet {
         }
         let tx = self._broadcast_psbt(signed_psbt).await?;
         let txid = tx.compute_txid().to_string();
-        match self.database.get_wallet_transaction_by_txid(&txid)? {
-            Some(wt) => self
-                .database
-                .del_reserved_txos_for_wallet_transaction(wt.idx)?,
-            // a dry run or an abort leaves no row
-            None => {
-                self.database
-                    .set_wallet_transaction(DbWalletTransactionActMod {
-                        txid: ActiveValue::Set(txid),
-                        r#type: ActiveValue::Set(r#type),
-                    })?;
-            }
+        if let Some(wt) = self.database.get_wallet_transaction_by_txid(&txid)? {
+            self.database
+                .del_reserved_txos_for_wallet_transaction(wt.idx)?;
         }
         self.update_backup_info(false)?;
         Ok(tx)
     }
 
-    /// Check that the PSBT is of the given vanilla operation.
+    /// Check that a begin recorded the PSBT for the given vanilla operation.
+    /// A dry run records nothing, so its PSBT is unknown.
     fn _check_vanilla_end(&self, psbt: &Psbt, r#type: WalletTransactionType) -> Result<(), Error> {
         let bdk_txid = psbt.unsigned_tx.compute_txid();
         let txid = bdk_txid.to_string();
-        let row = self.database.get_wallet_transaction_by_txid(&txid)?;
         // an end or a refresh keeps only the consignments of an RGB operation, and its batch
         if self.transfer_artifacts.contains_key(&txid)
             || self._get_outgoing_batch_transfer(&txid)?.is_some()
-            || row.as_ref().is_some_and(|t| t.r#type != r#type)
         {
             return Err(Error::WrongOperation { txid });
         }
-        Ok(())
+        match self.database.get_wallet_transaction_by_txid(&txid)? {
+            Some(t) if t.r#type != r#type => Err(Error::WrongOperation { txid }),
+            Some(_) => Ok(()),
+            None => Err(Error::UnknownTransfer { txid }),
+        }
     }
 
     /// Create new UTXOs.
@@ -3814,9 +3814,11 @@ impl Wallet {
         skip_sync: bool,
     ) -> Result<u8, Error> {
         let cp = self.checkpoint("create_utxos");
+        let on_drop = self.rollback_on_drop(cp);
         let res = self
             ._create_utxos(online, up_to, exact, num, size, fee_rate, skip_sync)
             .await;
+        let cp = on_drop.disarm();
         crate::abort::shield(self.commit(cp, res, |_| false)).await
     }
 
@@ -3833,7 +3835,7 @@ impl Wallet {
         info!(self.logger, "Creating UTXOs...");
         self._check_xprv()?;
         let psbt = self
-            ._create_utxos_begin(online, up_to, exact, num, size, fee_rate, skip_sync, true)
+            ._create_utxos_begin(online, up_to, exact, num, size, fee_rate, skip_sync, false)
             .await?;
         let signed_psbt = self.sign_psbt(psbt, None)?;
         let res = crate::abort::end(self._create_utxos_end(online, signed_psbt)).await?;
@@ -3843,8 +3845,9 @@ impl Wallet {
 
     /// Prepare a transaction to create new UTXOs for RGB allocations (wasm32 async).
     ///
-    /// If `dry_run` is true, the wallet reserves no inputs and records no pending operation. The
-    /// PSBT can still be signed and ended, but other vanilla operations can select the same inputs.
+    /// If `dry_run` is true, the wallet records no pending operation and reserves no inputs.
+    /// It does not change its backup info.
+    /// [`create_utxos_end`](Wallet::create_utxos_end) refuses the PSBT with [`Error::UnknownTransfer`].
     ///
     /// If `exact` is true, the PSBT creates exactly the requested number of UTXOs of `size` sats.
     /// The funds must pay for all the UTXOs and the fee. If they do not, the call fails with
@@ -3855,8 +3858,8 @@ impl Wallet {
     /// or less, the call fails with [`Error::AllocationsAlreadyAvailable`] in both modes. A dry run
     /// checks an exact request in the same way.
     ///
-    /// Signing of the returned PSBT needs to be carried out separately. The signed PSBT then needs
-    /// to be fed to the [`create_utxos_end`](Wallet::create_utxos_end) function.
+    /// Unless `dry_run` is true, sign the returned PSBT separately and then give it to
+    /// [`create_utxos_end`](Wallet::create_utxos_end).
     ///
     /// This doesn't require the wallet to have private keys.
     ///
@@ -10568,9 +10571,11 @@ impl Wallet {
         skip_sync: bool,
     ) -> Result<String, Error> {
         let cp = self.checkpoint("send_btc");
+        let on_drop = self.rollback_on_drop(cp);
         let res = self
             ._send_btc(online, address, amount, fee_rate, skip_sync)
             .await;
+        let cp = on_drop.disarm();
         crate::abort::shield(self.commit(cp, res, |_| false)).await
     }
 
@@ -10585,7 +10590,7 @@ impl Wallet {
         info!(self.logger, "Sending BTC...");
         self._check_xprv()?;
         let psbt = self
-            ._send_btc_begin(online, address, amount, fee_rate, skip_sync, true)
+            ._send_btc_begin(online, address, amount, fee_rate, skip_sync, false)
             .await?;
         let signed_psbt = self.sign_psbt(psbt, None)?;
         let res = crate::abort::end(self._send_btc_end(online, signed_psbt)).await?;
@@ -10597,8 +10602,9 @@ impl Wallet {
     ///
     /// See native [`send_btc_begin`](Wallet::send_btc_begin) for full documentation.
     ///
-    /// If `dry_run` is true, the wallet reserves no inputs and records no pending operation. The
-    /// PSBT can still be signed and ended, but other vanilla operations can select the same inputs.
+    /// If `dry_run` is true, the wallet records no pending operation and reserves no inputs.
+    /// It does not change its backup info.
+    /// [`send_btc_end`](Wallet::send_btc_end) refuses the PSBT with [`Error::UnknownTransfer`].
     pub async fn send_btc_begin(
         &mut self,
         online: Online,
@@ -10735,7 +10741,9 @@ impl Wallet {
         fee_rate: u64,
     ) -> Result<String, Error> {
         let cp = self.checkpoint("drain_to");
+        let on_drop = self.rollback_on_drop(cp);
         let res = self._drain_to(online, address, fee_rate).await;
+        let cp = on_drop.disarm();
         crate::abort::shield(self.commit(cp, res, |_| false)).await
     }
 
@@ -10748,7 +10756,7 @@ impl Wallet {
         info!(self.logger, "Draining to '{}'...", address);
         self._check_xprv()?;
         let psbt = self
-            ._drain_to_begin(online, address, fee_rate, true)
+            ._drain_to_begin(online, address, fee_rate, false)
             .await?;
         let signed_psbt = self.sign_psbt(psbt, None)?;
         let res = crate::abort::end(self._drain_to_end(online, signed_psbt)).await?;
@@ -10762,8 +10770,9 @@ impl Wallet {
     /// operation, only do this if you know what you're doing! It spends the colored UTXOs too
     /// and destroys their assets. After draining the wallet will not be usable anymore.</div>
     ///
-    /// If `dry_run` is true, the wallet reserves no inputs and records no pending operation. The
-    /// PSBT can still be signed and ended, but other vanilla operations can select the same inputs.
+    /// If `dry_run` is true, the wallet records no pending operation and reserves no inputs.
+    /// It does not change its backup info.
+    /// [`drain_to_end`](Wallet::drain_to_end) refuses the PSBT with [`Error::UnknownTransfer`].
     pub async fn drain_to_begin(
         &mut self,
         online: Online,
@@ -14303,6 +14312,10 @@ pub(crate) mod send_end_tests {
         let online = use_esplora(&mut wallet, url);
         let (psbt, txid) = dummy_psbt_to(spk.clone());
         seed_txo(&wallet, &Txid::from_byte_array([1; 32]).to_string(), 0);
+        let parsed = Psbt::from_str(&psbt).unwrap();
+        wallet
+            ._record_vanilla_begin(&parsed, WalletTransactionType::CreateUtxos)
+            .unwrap();
         expect_registered_at_broadcast(&wallet, &txid, 0);
         assert_eq!(block_on(wallet.create_utxos_end(online, psbt)), Ok(1));
         assert_checked_at_broadcast();
@@ -14429,6 +14442,10 @@ pub(crate) mod send_end_tests {
         let online = use_esplora(&mut wallet, url);
         let (psbt, _) = dummy_psbt_to(spk);
         seed_txo(&wallet, &Txid::from_byte_array([1; 32]).to_string(), 0);
+        let parsed = Psbt::from_str(&psbt).unwrap();
+        wallet
+            ._record_vanilla_begin(&parsed, WalletTransactionType::CreateUtxos)
+            .unwrap();
         let before = wallet.database.iter_txos().unwrap();
         let res = block_on(wallet.create_utxos_end(online, psbt));
         assert!(matches!(res, Err(Error::FailedBroadcast { .. })));
@@ -14532,6 +14549,9 @@ pub(crate) mod send_end_tests {
             let online = Online { id: 1 };
             let input_txid = Txid::from_byte_array([1; 32]).to_string();
             seed_txo(&wallet, &input_txid, 0);
+            wallet
+                ._record_vanilla_begin(&Psbt::from_str(&psbt).unwrap(), r#type)
+                .unwrap();
 
             let res = match r#type {
                 WalletTransactionType::CreateUtxos => {
@@ -14574,6 +14594,12 @@ pub(crate) mod send_end_tests {
             .reveal_next_address(KeychainKind::External)
             .script_pubkey();
         let (psbt, txid) = dummy_psbt_to(spk);
+        wallet
+            ._record_vanilla_begin(
+                &Psbt::from_str(&psbt).unwrap(),
+                WalletTransactionType::Drain,
+            )
+            .unwrap();
 
         assert_eq!(
             block_on(wallet.drain_to_end(online, psbt)),
@@ -14584,6 +14610,69 @@ pub(crate) mod send_end_tests {
         assert!(!txos.iter().any(|t| t.txid == input_txid && t.vout == 0));
         let output = txos.iter().find(|t| t.txid == txid && t.vout == 0).unwrap();
         assert!(output.exists && !output.spent);
+    }
+
+    #[test]
+    fn drain_begun_again_after_an_abort_ends_its_own_row() {
+        let url = fake_esplora(|path| match path {
+            "/tx" => ("200 OK", vec![]),
+            _ => ("404 Not Found", vec![]),
+        });
+        let (mut wallet, online) = setup_at(&url);
+        let spk = |w: &mut Wallet| {
+            w.bdk_wallet
+                .reveal_next_address(KeychainKind::External)
+                .script_pubkey()
+        };
+        let (psbt_a, txid_a) = dummy_psbt_to(spk(&mut wallet));
+        let (psbt_b, txid_b) = dummy_psbt_to(spk(&mut wallet));
+        let begin = |w: &Wallet, psbt: &str| {
+            w._record_vanilla_begin(&Psbt::from_str(psbt).unwrap(), WalletTransactionType::Drain)
+                .unwrap()
+        };
+        // both drains spend one input, which drain A reserves
+        begin(&wallet, &psbt_a);
+        begin(&wallet, &psbt_b);
+        block_on(wallet.abort_pending_vanilla_tx(txid_a)).unwrap();
+        // a one-step drain to the destination of drain B begins B again
+        begin(&wallet, &psbt_b);
+        assert_eq!(
+            block_on(wallet.drain_to_end(online, psbt_b)),
+            Ok(txid_b.clone())
+        );
+        let rows = wallet.database.iter_wallet_transactions().unwrap();
+        assert_eq!(rows.iter().filter(|r| r.txid == txid_b).count(), 1);
+        assert_nothing_pending(&wallet);
+    }
+
+    #[test]
+    fn vanilla_begin_refuses_the_row_of_another_operation() {
+        let (mut wallet, _) = setup();
+        let spk = |w: &mut Wallet| {
+            w.bdk_wallet
+                .reveal_next_address(KeychainKind::External)
+                .script_pubkey()
+        };
+        let (psbt_a, txid_a) = dummy_psbt_to(spk(&mut wallet));
+        let (psbt_b, txid_b) = dummy_psbt_to(spk(&mut wallet));
+        let begin = |w: &Wallet, psbt: &str, r#type: WalletTransactionType| {
+            w._record_vanilla_begin(&Psbt::from_str(psbt).unwrap(), r#type)
+        };
+        // both drains spend one input, which drain A reserves
+        begin(&wallet, &psbt_a, WalletTransactionType::Drain).unwrap();
+        begin(&wallet, &psbt_b, WalletTransactionType::Drain).unwrap();
+        block_on(wallet.abort_pending_vanilla_tx(txid_a)).unwrap();
+        // a send with the outputs of drain B has the TXID of drain B
+        let res = begin(&wallet, &psbt_b, WalletTransactionType::SendBtc);
+        assert_eq!(
+            res,
+            Err(Error::WrongOperation {
+                txid: txid_b.clone()
+            })
+        );
+        assert!(wallet.database.iter_reserved_txos().unwrap().is_empty());
+        let row = wallet.database.get_wallet_transaction_by_txid(&txid_b);
+        assert_eq!(row.unwrap().unwrap().r#type, WalletTransactionType::Drain);
     }
 
     #[test]
@@ -14747,6 +14836,13 @@ pub(crate) mod send_end_tests {
         assert_eq!(colored.len(), 2);
         assert_ne!(colored[0], colored[1]);
         assert_eq!(revealed(&wallet), revealed_before);
+        let txid = Psbt::from_str(&send).unwrap().unsigned_tx.compute_txid();
+        let unknown = Error::UnknownTransfer {
+            txid: txid.to_string(),
+        };
+        for err in vanilla_end_errs(&mut wallet, &online, &send) {
+            assert_eq!(err, unknown);
+        }
         for psbt in [send, create] {
             let txid = Psbt::from_str(&psbt).unwrap().unsigned_tx.compute_txid();
             let row = wallet
@@ -20496,7 +20592,7 @@ pub(crate) mod send_end_tests {
     }
 
     // A confirmed vanilla output of the wallet.
-    fn confirmed_vanilla(wallet: &mut Wallet) -> OutPoint {
+    pub(super) fn confirmed_vanilla(wallet: &mut Wallet) -> OutPoint {
         let script = vanilla_script(wallet);
         let txid = incoming(wallet, 8, &[script], 1);
         confirm_tx(wallet, txid);
@@ -24218,13 +24314,13 @@ pub(crate) async fn assert_abort_restores<T>(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod abort_tests {
     use super::go_online_tests::options;
-    use super::send_end_tests::{dummy_psbt, fund_vanilla, setup_at};
+    use super::send_end_tests::{confirmed_vanilla, dummy_psbt, fund_vanilla, setup_at};
     use super::*;
     use crate::AbortController;
-    use crate::wallet::offline::test_wallet::{make_test_wallet, state};
+    use crate::wallet::offline::test_wallet::{make_test_wallet, state, state_but_bdk};
     use std::{
-        future::poll_fn,
-        pin::pin,
+        future::{Future, poll_fn},
+        pin::{Pin, pin},
         sync::atomic::{AtomicUsize, Ordering::SeqCst},
         task::Poll,
         time::Instant,
@@ -24508,6 +24604,60 @@ mod abort_tests {
         ));
         assert_eq!(res.err(), Some(Error::Aborted));
         assert_eq!(count.load(SeqCst), 0);
+    }
+
+    // The caller drops a one-step call while it broadcasts: the wallet keeps nothing of it.
+    #[test]
+    fn dropped_one_shot_calls_keep_nothing() {
+        use std::sync::atomic::AtomicBool;
+        let addr = make_test_wallet().get_address().unwrap();
+        for call in 0..3 {
+            let broadcast = Arc::new(AtomicBool::new(false));
+            let b = broadcast.clone();
+            let url = fake_esplora(move |path| match path {
+                "/tx" => {
+                    b.store(true, SeqCst);
+                    loop {
+                        std::thread::park();
+                    }
+                }
+                p if p.ends_with("/status") => ("200 OK", br#"{"confirmed":false}"#.to_vec()),
+                p => scan_route(p),
+            });
+            let (mut w, online) = setup_at(&url);
+            // a drain syncs first, and a sync keeps only confirmed funds here
+            if call == 2 {
+                confirmed_vanilla(&mut w);
+            } else {
+                fund_vanilla(&mut w, 100_000);
+            }
+            let before = state_but_bdk(&w);
+            let addr = addr.clone();
+            block_on(async {
+                let mut fut: Pin<Box<dyn Future<Output = Result<(), Error>> + '_>> = match call {
+                    0 => Box::pin(async {
+                        w.create_utxos(online, false, false, Some(1), Some(1000), 1, true)
+                            .await
+                            .map(|_| ())
+                    }),
+                    1 => Box::pin(async {
+                        w.send_btc(online, addr, 1000, 1, true).await.map(|_| ())
+                    }),
+                    _ => Box::pin(async { w.drain_to(online, addr, 1).await.map(|_| ()) }),
+                };
+                poll_fn(|cx| {
+                    if broadcast.load(SeqCst) {
+                        return Poll::Ready(());
+                    }
+                    let res = fut.as_mut().poll(cx);
+                    assert!(res.is_pending(), "call {call}: {res:?}");
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                })
+                .await;
+            });
+            assert_eq!(state_but_bdk(&w), before, "call {call}");
+        }
     }
 
     // The signal fires while the end step broadcasts: the call returns the result of that step.

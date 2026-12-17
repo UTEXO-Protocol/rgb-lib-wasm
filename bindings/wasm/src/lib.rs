@@ -1172,7 +1172,8 @@ impl WasmWallet {
     }
 
     /// Create UTXOs (begin): prepare a PSBT to create new UTXOs for RGB allocations.
-    /// If `dryRun` is true, the wallet reserves no inputs and records no pending operation.
+    /// If `dryRun` is true, the wallet records no pending operation and reserves no inputs.
+    /// It does not change its backup info. `createUtxosEnd` refuses the PSBT with `UnknownTransfer`.
     /// If `exact` is true, create exactly the requested number of UTXOs, or fail with the
     /// insufficient-funds error and reserve nothing.
     /// Returns the unsigned PSBT string.
@@ -1397,7 +1398,8 @@ impl WasmWallet {
     }
 
     /// Send BTC (begin): prepare a PSBT. Returns the unsigned PSBT string.
-    /// If `dryRun` is true, the wallet reserves no inputs and records no pending operation.
+    /// If `dryRun` is true, the wallet records no pending operation and reserves no inputs.
+    /// It does not change its backup info. `sendBtcEnd` refuses the PSBT with `UnknownTransfer`.
     #[wasm_bindgen(js_name = "sendBtcBegin")]
     #[allow(clippy::too_many_arguments)]
     pub async fn send_btc_begin(
@@ -1587,7 +1589,8 @@ impl WasmWallet {
 
     /// Drain all wallet funds (begin): prepare a PSBT. Returns the unsigned PSBT string.
     /// It spends the colored UTXOs too and destroys their assets.
-    /// If `dryRun` is true, the wallet reserves no inputs and records no pending operation.
+    /// If `dryRun` is true, the wallet records no pending operation and reserves no inputs.
+    /// It does not change its backup info. `drainToEnd` refuses the PSBT with `UnknownTransfer`.
     #[wasm_bindgen(js_name = "drainToBegin")]
     pub async fn drain_to_begin(
         &self,

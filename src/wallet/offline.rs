@@ -5779,6 +5779,32 @@ pub(crate) struct SharedCheckpoint {
     media_len: usize,
 }
 
+/// Roll back to the checkpoint on drop, also when the caller drops the future.
+pub(crate) struct RollbackOnDrop<C: Into<SharedCheckpoint>> {
+    database: Arc<RgbLibDb>,
+    rgb_stock: Rc<RefCell<Option<crate::utils::MemStock>>>,
+    pub(crate) cp: Option<C>,
+}
+
+impl<C: Into<SharedCheckpoint>> Drop for RollbackOnDrop<C> {
+    fn drop(&mut self) {
+        if let Some(cp) = self.cp.take() {
+            let cp = cp.into();
+            self.database.restore(cp.database);
+            *self.rgb_stock.borrow_mut() = cp.stock.map(Stock::with);
+        }
+    }
+}
+
+impl RollbackOnDrop<Checkpoint> {
+    /// Stop the guard and give back its checkpoint.
+    pub(crate) fn disarm(mut self) -> Checkpoint {
+        self.cp
+            .take()
+            .expect("the guard holds its checkpoint until disarm")
+    }
+}
+
 /// The wallet state an operation can change, restored when the operation fails.
 pub(crate) struct Checkpoint {
     shared: SharedCheckpoint,
@@ -5794,6 +5820,12 @@ pub(crate) struct Checkpoint {
     pending_mint_locks: HashMap<String, PendingMintLocks>,
     #[cfg(feature = "esplora")]
     releases: usize,
+}
+
+impl From<Checkpoint> for SharedCheckpoint {
+    fn from(cp: Checkpoint) -> Self {
+        cp.shared
+    }
 }
 
 pub(crate) fn idb_key_for(wallet_dir: &Path) -> String {
@@ -6060,6 +6092,14 @@ impl Wallet {
             pending_mint_locks: self.pending_mint_locks.clone(),
             #[cfg(feature = "esplora")]
             releases: self.pending_releases.len(),
+        }
+    }
+
+    pub(crate) fn rollback_on_drop<C: Into<SharedCheckpoint>>(&self, cp: C) -> RollbackOnDrop<C> {
+        RollbackOnDrop {
+            database: self.database.clone(),
+            rgb_stock: self.rgb_stock.clone(),
+            cp: Some(cp),
         }
     }
 
