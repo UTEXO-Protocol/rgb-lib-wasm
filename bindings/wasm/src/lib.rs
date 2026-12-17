@@ -1358,7 +1358,9 @@ impl WasmWallet {
     }
 
     /// Send RGB assets (end): broadcast a signed PSBT. Returns an OperationResult JS object.
-    /// After a post error revokes the signed TX, a later call for the same send throws `SendCancelled`.
+    /// After a post error in a non-donation send, the sender proxy can revoke the signed TX. A
+    /// later call then throws `SendCancelled`, unless the send has failed since.
+    /// A send that already ended or failed throws `CannotEndTransfer`.
     #[wasm_bindgen(js_name = "sendEnd", unchecked_return_type = "OperationResult")]
     pub async fn send_end(
         &self,

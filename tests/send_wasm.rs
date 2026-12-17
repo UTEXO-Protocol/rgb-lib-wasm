@@ -480,106 +480,6 @@ async fn send_end_retry_after_post_failure() {
     assert_eq!((balance.settled, balance.spendable), (1000, 1000));
 }
 
-// A browser cannot crash between the posts. A failed post and a failed revoke stand in:
-// the send is saved with a post missing.
-async fn send_to_oneself_crash_impl(dry_run: bool) {
-    let (mut wallet, online) = sender().await;
-    let asset_id = issue(&wallet, "TST", 1000);
-    let r1 = blind(&mut wallet, &online, 66, PROXY_URL).await;
-    let r2 = witness_rcv(
-        &mut wallet,
-        &online,
-        None,
-        Assignment::Fungible(33),
-        default_rcv_expiration(),
-        vec![transport_endpoint(PROXY_B_URL)],
-    )
-    .await
-    .unwrap()
-    .recipient_id;
-    let map = HashMap::from([(
-        asset_id.clone(),
-        vec![
-            recipient(&r1, 66, None, PROXY_URL),
-            recipient(&r2, 33, Some(1000), PROXY_B_URL),
-        ],
-    )]);
-    let (res, signed, txid) = begin(&mut wallet, &online, map, false, dry_run).await;
-    if !dry_run {
-        // the blinded receive of the wallet itself is ours
-        let inspection = wallet
-            .inspect_fascia(
-                res.psbt.clone(),
-                &res.details.fascia,
-                Some(res.details.entropy),
-                u64::MAX,
-                u32::MAX,
-            )
-            .unwrap();
-        let concealed: Vec<_> = inspection.operations[0].transitions[0]
-            .outputs
-            .iter()
-            .filter(|o| o.is_concealed)
-            .map(|o| (o.assignment.clone(), o.is_ours))
-            .collect();
-        assert_eq!(concealed, vec![(Assignment::Fungible(66), Some(true))]);
-    }
-    fail_posts(":3010", true);
-    rpc_fail(PROXY_URL, "ack.clean");
-    let (first_txid, first_idx) = end(&mut wallet, &online, &signed).await.unwrap();
-    assert_eq!(first_txid, txid);
-    let saved = sends(&wallet, &txid);
-    assert_eq!(saved.len(), 2);
-    assert!(saved.iter().all(|t| {
-        t.status == TransferStatus::WaitingCounterparty && t.batch_transfer_idx == first_idx
-    }));
-    refresh(&mut wallet, &online).await;
-    assert_eq!(transfer_of(&wallet, &r1).txid, Some(txid.clone()));
-
-    fail_posts(":3010", false);
-    let (end_txid, idx) = end(&mut wallet, &online, &signed).await.unwrap();
-    assert_eq!(end_txid, txid);
-    assert_eq!(idx, first_idx);
-    if let Some(begin_idx) = res.batch_transfer_idx {
-        assert_eq!(idx, begin_idx);
-    }
-    let transfers = wallet
-        .list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
-        .unwrap();
-    assert_eq!(transfers.len(), 5);
-    let count = |k: TransferKind| transfers.iter().filter(|t| t.kind == k).count();
-    assert_eq!(count(TransferKind::Issuance), 1);
-    assert_eq!(count(TransferKind::Send), 2);
-    assert_eq!(count(TransferKind::ReceiveBlind), 1);
-    assert_eq!(count(TransferKind::ReceiveWitness), 1);
-    assert!(
-        sends(&wallet, &txid)
-            .iter()
-            .all(|t| t.status == TransferStatus::WaitingCounterparty)
-    );
-    let begin_psbt = Psbt::from_str(&res.psbt).unwrap().serialize();
-    assert!(
-        sends(&wallet, &txid)
-            .iter()
-            .all(|t| t.psbt.as_ref() == Some(&begin_psbt))
-    );
-    let r1_transfer = transfers
-        .iter()
-        .find(|t| t.kind == TransferKind::ReceiveBlind)
-        .unwrap();
-    assert_eq!(r1_transfer.status, TransferStatus::WaitingBroadcast);
-}
-
-#[wasm_bindgen_test]
-async fn send_to_oneself_crash_dry_run() {
-    send_to_oneself_crash_impl(true).await;
-}
-
-#[wasm_bindgen_test]
-async fn send_to_oneself_crash_no_dry_run() {
-    send_to_oneself_crash_impl(false).await;
-}
-
 async fn send_extra_allocations_no_dry_run_impl(donation: bool) {
     let (mut wallet, online) = new_wallet().await;
     fund_and_sync(&mut wallet, &online, "1.0").await;
@@ -1945,9 +1845,24 @@ async fn send_post_error_not_revoked() {
     // the sender proxy cannot revoke the signed TX, so the send is saved
     store_then_fail_posts(-32000);
     rpc_fail(PROXY_URL, "ack.clean");
-    let res = send_now(&mut wallet, &online, map, false).await;
+    let (_, signed, txid) = begin(&mut wallet, &online, map, false, false).await;
+    let res = end(&mut wallet, &online, &signed).await;
     clear_rpc_hooks();
-    let txid = res.unwrap();
+    assert_eq!(res.unwrap().0, txid);
+    assert_eq!(
+        sends(&wallet, &txid)[0].status,
+        TransferStatus::WaitingCounterparty
+    );
+
+    // an ended send does not end again: no proxy call and no broadcast
+    store_then_fail_posts(-32000);
+    assert_eq!(
+        end(&mut wallet, &online, &signed).await,
+        Err(Error::CannotEndTransfer { txid: txid.clone() })
+    );
+    assert_eq!(rpc_total(), 0);
+    assert_eq!(tx_confirmed(&txid).await, None);
+    clear_rpc_hooks();
     assert_eq!(
         sends(&wallet, &txid)[0].status,
         TransferStatus::WaitingCounterparty
