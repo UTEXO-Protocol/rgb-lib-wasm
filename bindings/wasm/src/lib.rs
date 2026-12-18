@@ -1290,7 +1290,8 @@ impl WasmWallet {
     /// proxy for it. Hand over its consignment (`getConsignment`) and record its ACK with
     /// `provideOutOfBandAck`. Temporarily, a send that is not a donation cannot mix proxy and
     /// out-of-band recipients.
-    /// If `dryRun` is true, the wallet does not save the transfer as Initiated.
+    /// If `dryRun` is true, the wallet saves no transfer and reserves no input, and `sendEnd`
+    /// refuses the PSBT with `UnknownTransfer`.
     ///
     /// If `donation` is true, `sendEnd` broadcasts the transaction as soon as it is ready, without
     /// an ACK from the recipients. If `donation` is false, all recipients must ACK the transfer
@@ -1673,8 +1674,9 @@ impl WasmWallet {
     }
 
     /// Inflate an IFA asset (begin): prepare a PSBT. Returns an InflateBeginResult JS object
-    /// `{ psbt, batchTransferIdx, details }`. If `dryRun` is true, the wallet does not save the
-    /// transfer as Initiated.
+    /// `{ psbt, batchTransferIdx, details }`.
+    /// If `dryRun` is true, the wallet saves no transfer and reserves no input, and `inflateEnd`
+    /// refuses the PSBT with `UnknownTransfer`.
     ///
     /// `inflationAmounts` is a JS array of u64 values.
     #[allow(clippy::too_many_arguments)]
@@ -1773,6 +1775,8 @@ impl WasmWallet {
     }
 
     /// Burn RGB assets (begin): prepare a PSBT. Returns a BurnBeginResult JS object.
+    /// If `dryRun` is true, the wallet saves no transfer and reserves no input, and `burnEnd`
+    /// refuses the PSBT with `UnknownTransfer`.
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = "burnBegin", unchecked_return_type = "BurnBeginResult")]
     pub async fn burn_begin(
@@ -1884,6 +1888,8 @@ impl WasmWallet {
 
     /// Link an IFA or BFA asset to another contract (begin): prepare a PSBT. Returns a
     /// LinkBeginResult JS object.
+    /// If `dryRun` is true, the wallet saves no transfer and reserves no input, and `linkEnd`
+    /// refuses the PSBT with `UnknownTransfer`.
     #[wasm_bindgen(js_name = "linkBegin", unchecked_return_type = "LinkBeginResult")]
     #[allow(clippy::too_many_arguments)]
     pub async fn link_begin(

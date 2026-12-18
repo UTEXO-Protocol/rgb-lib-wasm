@@ -1215,7 +1215,8 @@ pub struct Transfer {
     pub sender_transport_endpoint: Option<String>,
     /// Invoice string of the incoming transfer
     pub invoice_string: Option<String>,
-    /// Unsigned PSBT (BIP-174 bytes) produced by the `_begin` step, when available
+    /// Unsigned PSBT (BIP-174 bytes) that the `_begin` step saved: None for incoming transfers and
+    /// issuances. A dry-run begin saves nothing.
     #[serde(serialize_with = "serialize_opt_bytes")]
     pub psbt: Option<Vec<u8>>,
     /// Hex-encoded 32-byte reason of a burn transfer, if any

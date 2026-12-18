@@ -247,7 +247,7 @@ async fn begin_end() {
     let (mut saved, saved_online) = saved_wallet(&wallet).await;
     assert_eq!(
         saved.send_btc_end(saved_online, dry_signed).await,
-        Err(Error::WrongOperation { txid: txid.clone() })
+        Err(Error::UnknownTransfer { txid: txid.clone() })
     );
 
     // the operation expires at least the margin before the earliest invoice
@@ -1748,8 +1748,8 @@ async fn send_post_error_revoked_impl(code: i64, error: Error) {
     let rid = blind(&mut rcv, &rcv_online, 66, PROXY_URL).await;
     let map = HashMap::from([(asset_id.clone(), vec![recipient(&rid, 66, None, PROXY_URL)])]);
 
-    // the sender proxy revokes the signed TX, so the send fails and leaves nothing
-    let (_, signed, txid) = begin(&mut wallet, &online, map, false, true).await;
+    // the sender proxy revokes the signed TX, so the send fails and stays Initiated
+    let (_, signed, txid) = begin(&mut wallet, &online, map, false, false).await;
     store_then_fail_posts(code);
     let res = end(&mut wallet, &online, &signed).await;
     clear_rpc_hooks();
@@ -1760,7 +1760,9 @@ async fn send_post_error_revoked_impl(code: i64, error: Error) {
         end(&mut wallet, &online, &signed).await,
         Err(Error::SendCancelled)
     );
-    assert!(sends(&wallet, &txid).is_empty());
+    let s = sends(&wallet, &txid);
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].status, TransferStatus::Initiated);
 
     // the recipient gets the consignment and ACKs, but cannot get the signed TX
     for _ in 0..2 {
@@ -1771,6 +1773,12 @@ async fn send_post_error_revoked_impl(code: i64, error: Error) {
         );
     }
     assert!(!outpoint_spent(&outpoint).await);
+    assert!(
+        wallet
+            .fail_transfers(online.clone(), Some(s[0].batch_transfer_idx), false, true)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         wallet.get_asset_balance(asset_id).unwrap(),
         Balance {
@@ -1802,20 +1810,28 @@ async fn send_post_error_unreachable_revoked() {
     let map = HashMap::from([(asset_id.clone(), vec![recipient(&rid, 66, None, PROXY_URL)])]);
 
     // the recipient proxy is unreachable: the end revokes the signed TX, then fails
-    let (_, signed, txid) = begin(&mut wallet, &online, map.clone(), false, true).await;
+    let (_, signed, txid) = begin(&mut wallet, &online, map.clone(), false, false).await;
     rpc_fail(PROXY_URL, "consignment.post");
     let res = end(&mut wallet, &online, &signed).await;
     clear_rpc_hooks();
     assert!(matches!(res, Err(Error::Proxy { .. })));
 
-    // the send is cancelled and leaves nothing
+    // the send is cancelled and stays Initiated
     assert_eq!(
         end(&mut wallet, &online, &signed).await,
         Err(Error::SendCancelled)
     );
     assert_eq!(rpc_count("ack.prepare"), 0);
-    assert!(sends(&wallet, &txid).is_empty());
+    let s = sends(&wallet, &txid);
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].status, TransferStatus::Initiated);
     assert!(!outpoint_spent(&outpoint).await);
+    assert!(
+        wallet
+            .fail_transfers(online.clone(), Some(s[0].batch_transfer_idx), false, true)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         wallet.get_asset_balance(asset_id.clone()).unwrap(),
         Balance {
@@ -1826,10 +1842,17 @@ async fn send_post_error_unreachable_revoked() {
     );
 
     // the invoice is unused: a new send completes
-    send_now(&mut wallet, &online, map, false).await.unwrap();
+    let txid = send_now(&mut wallet, &online, map, false).await.unwrap();
     refresh(&mut rcv, &rcv_online).await;
-    settle(&mut rcv, &rcv_online, &[rid.clone()]).await;
-    settle(&mut wallet, &online, &[rid]).await;
+    settle(&mut rcv, &rcv_online, &[rid]).await;
+    // the failed send has the same recipient, so find the new send by its TXID
+    for _ in 0..5 {
+        if sends(&wallet, &txid)[0].status == TransferStatus::Settled {
+            break;
+        }
+        settle(&mut wallet, &online, &[]).await;
+    }
+    assert_eq!(sends(&wallet, &txid)[0].status, TransferStatus::Settled);
     assert_eq!(balance(&wallet, &asset_id), 934);
     assert_eq!(balance(&rcv, &asset_id), 66);
 }
@@ -2078,12 +2101,17 @@ async fn out_of_band_send_ack_and_consignment() {
         if details == "proxy and out-of-band recipients cannot be mixed in the same transfer")
     );
 
-    // a dry run keeps the consignment and stores no transfer
+    // a dry run stores nothing
     let dry = oob_begin(&mut s, &s_on, oob(), None, true).await.unwrap();
     let signed = s.sign_psbt(dry.psbt, None).unwrap();
-    s.create_consignments(signed.clone()).await.unwrap();
     let dry_txid = txid_of(&signed);
-    assert!(s.get_send_consignment(&asset_id, &dry_txid).is_some());
+    assert_eq!(
+        s.create_consignments(signed.clone()).await,
+        Err(Error::UnknownTransfer {
+            txid: dry_txid.clone()
+        })
+    );
+    assert!(s.get_send_consignment(&asset_id, &dry_txid).is_none());
     assert!(sends(&s, &dry_txid).is_empty());
     assert_eq!(s.get_send_consignment(&asset_id, &"00".repeat(32)), None);
 

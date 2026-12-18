@@ -1807,7 +1807,7 @@ async fn bfa_mint_begin_reserves_inputs() {
         )
         .unwrap();
     let burn = a
-        .burn_begin(a_online.clone(), ifa.asset_id, 10, None, 1, 1, true)
+        .burn_begin(a_online.clone(), ifa.asset_id, 10, None, 1, 1, false)
         .await
         .unwrap();
     let signed = a.sign_psbt(burn.psbt, None).unwrap();
@@ -1816,6 +1816,9 @@ async fn bfa_mint_begin_reserves_inputs() {
         matches!(result, Err(Error::WrongOperation { .. })),
         "{result:?}"
     );
+    a.fail_transfers(a_online.clone(), burn.batch_transfer_idx, false, true)
+        .await
+        .unwrap();
 
     // a failed post leaves no transfer
     let rcv = mint_rcv(&mut b, &b_online).await;

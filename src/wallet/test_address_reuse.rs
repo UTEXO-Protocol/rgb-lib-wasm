@@ -263,9 +263,9 @@ async fn own_outputs_usable_with_pending_deposit() {
     assert_own_change(&wallet, &txid, 1);
 }
 
-// After a dry-run begin, the end registers its change before it broadcasts it.
+// The end registers the outputs of the wallet before it broadcasts them.
 #[wasm_bindgen_test]
-async fn own_outputs_registered_after_dry_run() {
+async fn own_outputs_registered_before_broadcast() {
     let (mut wd, keys) = wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]);
     wd.address_reuse_colored_auto = true;
     let (mut wallet, online) = funded_wallet((wd, keys), 5).await;
@@ -289,11 +289,11 @@ async fn own_outputs_registered_after_dry_run() {
             default_send_expiration(),
             Some(transport_endpoint(PROXY_URL)),
             None,
-            true,
+            false,
         )
         .await
         .unwrap();
-    assert!(begin.batch_transfer_idx.is_none());
+    assert!(begin.batch_transfer_idx.is_some());
     let signed = wallet.sign_psbt(begin.psbt, None).unwrap();
     expect_registered_at_broadcast(&wallet, &signed, 2);
     let sent = wallet.send_end(online.clone(), signed).await.unwrap();
@@ -315,10 +315,10 @@ async fn own_outputs_registered_after_dry_run() {
         )
         .unwrap();
     let begin = wallet
-        .inflate_begin(online.clone(), asset.asset_id, vec![1, 2], 1, 1, true)
+        .inflate_begin(online.clone(), asset.asset_id, vec![1, 2], 1, 1, false)
         .await
         .unwrap();
-    assert!(begin.batch_transfer_idx.is_none());
+    assert!(begin.batch_transfer_idx.is_some());
     let signed = wallet.sign_psbt(begin.psbt, None).unwrap();
     expect_registered_at_broadcast(&wallet, &signed, 3);
     let inflated = wallet.inflate_end(online, signed).await.unwrap();

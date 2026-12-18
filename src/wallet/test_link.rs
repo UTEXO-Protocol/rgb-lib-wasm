@@ -21,7 +21,7 @@ use bdk_wallet::bitcoin::psbt::Psbt;
 use bdk_wallet::bitcoin::{OutPoint, Txid};
 use rgbstd::{ContractId, Opout};
 use schemata::{GS_LINKED_TO_CONTRACT, TS_TRANSFER, TS_TRANSFER_LINK};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 
 fn nia_ifa() -> (crate::wallet::WalletData, crate::wallet::SinglesigKeys) {
@@ -494,7 +494,11 @@ async fn link_fails() {
         .unwrap();
     let signed_link = a.sign_psbt(begin.psbt, None).unwrap();
     let link_txid = txid_of(&signed_link);
-    let res = b.link_end(b_online.clone(), signed_link).await;
+    let res = b.link_end(b_online.clone(), signed_link.clone()).await;
+    assert!(matches!(res, Err(Error::UnknownTransfer { txid }) if txid == link_txid));
+
+    // a link begun as a dry run
+    let res = a.link_end(a_online.clone(), signed_link).await;
     assert!(matches!(res, Err(Error::UnknownTransfer { txid }) if txid == link_txid));
 
     // the link right to more than one recipient
@@ -543,6 +547,132 @@ async fn link_fails() {
         )
         .await;
     assert!(matches!(res, Err(Error::InsufficientAssignments { .. })));
+}
+
+#[derive(Debug, PartialEq)]
+struct Saved {
+    artifacts: BTreeSet<String>,
+    batches: usize,
+    reserved: Vec<Outpoint>,
+    last_operation_timestamp: Option<String>,
+}
+
+fn saved(wallet: &Wallet) -> Saved {
+    Saved {
+        artifacts: wallet.transfer_artifacts.keys().cloned().collect(),
+        batches: wallet.database.iter_batch_transfers().unwrap().len(),
+        reserved: wallet.get_reserved_outpoints().unwrap(),
+        last_operation_timestamp: wallet
+            .database
+            .get_backup_info()
+            .unwrap()
+            .map(|b| b.last_operation_timestamp),
+    }
+}
+
+#[wasm_bindgen_test]
+async fn dry_run_saves_nothing() {
+    let (mut a, a_online) = funded_wallet(nia_ifa(), 9).await;
+    let (mut b, b_online) = funded_wallet(nia_ifa(), 2).await;
+    let asset_id = a
+        .issue_asset_ifa(
+            Some(s("IFA")),
+            s("Inflatable"),
+            0,
+            vec![600],
+            vec![100],
+            None,
+            true,
+            None,
+            false,
+        )
+        .unwrap()
+        .asset_id;
+    let replacement = issue_ifa_link(&a, Some(asset_id.clone()));
+    let r = Recipient {
+        assignment: Assignment::Fungible(10),
+        ..link_recipient(&mut b, &b_online).await
+    };
+    for op in ["send", "inflate", "burn", "link"] {
+        let before = saved(&a);
+        let mut inputs = BTreeSet::new();
+        for dry_run in [true, false] {
+            let (psbt, fascia, idx) = match op {
+                "send" => a
+                    .send_begin(
+                        a_online.clone(),
+                        HashMap::from([(asset_id.clone(), vec![r.clone()])]),
+                        false,
+                        1,
+                        1,
+                        default_send_expiration(),
+                        Some(transport_endpoint(PROXY_URL)),
+                        None,
+                        dry_run,
+                    )
+                    .await
+                    .map(|b| (b.psbt, b.details.fascia, b.batch_transfer_idx)),
+                "inflate" => a
+                    .inflate_begin(a_online.clone(), asset_id.clone(), vec![10], 1, 1, dry_run)
+                    .await
+                    .map(|b| (b.psbt, b.details.fascia, b.batch_transfer_idx)),
+                "burn" => a
+                    .burn_begin(a_online.clone(), asset_id.clone(), 10, None, 1, 1, dry_run)
+                    .await
+                    .map(|b| (b.psbt, b.details.fascia, b.batch_transfer_idx)),
+                _ => a
+                    .link_begin(
+                        a_online.clone(),
+                        asset_id.clone(),
+                        replacement.clone(),
+                        1,
+                        1,
+                        false,
+                        dry_run,
+                    )
+                    .await
+                    .map(|b| (b.psbt, b.details.fascia, b.batch_transfer_idx)),
+            }
+            .unwrap();
+            let unsigned_inputs: BTreeSet<OutPoint> = Psbt::from_str(&psbt)
+                .unwrap()
+                .unsigned_tx
+                .input
+                .iter()
+                .map(|i| i.previous_output)
+                .collect();
+            if !dry_run {
+                // a real begin selects the inputs of the preview
+                assert_eq!(unsigned_inputs, inputs);
+                assert!(
+                    a.fail_transfers(a_online.clone(), idx, false, true)
+                        .await
+                        .unwrap()
+                );
+                continue;
+            }
+            inputs = unsigned_inputs;
+            assert!(idx.is_none(), "{op}");
+            assert!(!fascia.is_empty(), "{op}");
+            assert_eq!(saved(&a), before, "{op}");
+            let signed = a.sign_psbt(psbt, None).unwrap();
+            let txid = txid_of(&signed);
+            let data = a.get_wallet_data();
+            let reloaded = Wallet::load(&data.data_dir, &a.get_keys().master_fingerprint, None)
+                .await
+                .unwrap();
+            assert!(!reloaded.transfer_artifacts.contains_key(&txid), "{op}");
+            drop(reloaded);
+            let res = match op {
+                "send" => a.send_end(a_online.clone(), signed).await.map(|_| ()),
+                "inflate" => a.inflate_end(a_online.clone(), signed).await.map(|_| ()),
+                "burn" => a.burn_end(a_online.clone(), signed).await.map(|_| ()),
+                _ => a.link_end(a_online.clone(), signed).await.map(|_| ()),
+            };
+            assert_eq!(res, Err(Error::UnknownTransfer { txid }), "{op}");
+            assert_eq!(saved(&a), before, "{op}");
+        }
+    }
 }
 
 #[wasm_bindgen_test]
