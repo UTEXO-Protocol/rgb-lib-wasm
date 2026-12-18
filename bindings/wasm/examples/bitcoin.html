@@ -476,18 +476,10 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       const feeRate = parseInt(document.getElementById('send-btc-fee-rate').value, 10) || 1;
       const skipSync = document.getElementById('send-btc-skip-sync').checked;
       try {
-        log('sendBtc (auto) begin...', 'log-warn');
-        const unsignedPsbt = await state.wallet.sendBtcBegin(
-          state.online, address, BigInt(amount), BigInt(feeRate), skipSync, true
+        log('sendBtc (auto)...', 'log-warn');
+        const txid = await state.wallet.sendBtc(
+          state.online, address, BigInt(amount), BigInt(feeRate), skipSync
         );
-        document.getElementById('send-btc-unsigned-psbt').value = unsignedPsbt;
-
-        log('sendBtc (auto) sign...', 'log-warn');
-        const signed = state.wallet.signPsbt(unsignedPsbt);
-        document.getElementById('send-btc-signed-psbt').value = signed;
-
-        log('sendBtc (auto) end...', 'log-warn');
-        const txid = await state.wallet.sendBtcEnd(state.online, signed);
         showResult('send-btc-output', 'send-btc-result', 'Transaction broadcast (auto)!\nTxid: ' + txid);
         log('sendBtc (auto) complete: ' + txid, 'log-ok');
       } catch (e) {
@@ -567,18 +559,8 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       }
       const feeRate = parseInt(document.getElementById('drain-fee-rate').value, 10) || 1;
       try {
-        log('drain (auto) begin...', 'log-warn');
-        const unsignedPsbt = await state.wallet.drainToBegin(
-          state.online, address, BigInt(feeRate), true
-        );
-        document.getElementById('drain-unsigned-psbt').value = unsignedPsbt;
-
-        log('drain (auto) sign...', 'log-warn');
-        const signed = state.wallet.signPsbt(unsignedPsbt);
-        document.getElementById('drain-signed-psbt').value = signed;
-
-        log('drain (auto) end...', 'log-warn');
-        const txid = await state.wallet.drainToEnd(state.online, signed);
+        log('drain (auto)...', 'log-warn');
+        const txid = await state.wallet.drainTo(state.online, address, BigInt(feeRate));
         showResult('drain-output', 'drain-result', 'Wallet drained (auto)!\nTxid: ' + txid);
         log('drain (auto) complete: ' + txid, 'log-ok');
       } catch (e) {

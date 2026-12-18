@@ -1,12 +1,12 @@
 {
-  "consignment_id": "rgb:csg:MnpWnifQ-8ejZ5za-weG1bs1-O79mklv-nHLmBzM-8_PmKLg#academy-whiskey-cave",
+  "consignment_id": "rgb:csg:OeXPt_1j-FI498ZV-OSkcEoS-mjicKax-7uqgDjv-bWstZUs#minute-lobster-yankee",
   "version": 1,
   "is_transfer": true,
-  "asset_id": "rgb:OMsZiT5Q-mxkeZzo-HK27r8~-B9ykhUo-xSjC1Lw-1u6AvTU",
+  "asset_id": "rgb:~aa1Artc-KnNhKRs-SIP_mK2-uc0Yqs6-JEsS~zO-cQnk2x4",
   "asset_schema": "Ifa",
   "genesis": {
     "chain_net": "bcrt",
-    "timestamp": 1795089191,
+    "timestamp": 1797521617,
     "issuer": "ssi:anonymous",
     "name": "asset name",
     "ticker": "TICKER",
@@ -20,9 +20,9 @@
     "media": [],
     "outputs": [
       {
-        "txid": "e65988eb494991148296f6c3d2c79d7765672967cbab0148f9a670a52f0f1917",
-        "vout": 3,
-        "blinding": 4363122356426393658,
+        "txid": "59319752dcbe848fae5de8ffc1af5e05344ae228e2c91996c9d0309ecaa75aa8",
+        "vout": 0,
+        "blinding": 1920519375253720279,
         "assignment": {
           "Fungible": 666
         },
@@ -32,9 +32,9 @@
         "is_terminal": false
       },
       {
-        "txid": "e65988eb494991148296f6c3d2c79d7765672967cbab0148f9a670a52f0f1917",
-        "vout": 4,
-        "blinding": 606109815212414622,
+        "txid": "59319752dcbe848fae5de8ffc1af5e05344ae228e2c91996c9d0309ecaa75aa8",
+        "vout": 1,
+        "blinding": 16469523119637121886,
         "assignment": "LinkRight",
         "is_concealed": false,
         "recipient_id": null,
@@ -45,23 +45,22 @@
   },
   "witnesses": [
     {
-      "txid": "69068922ebb0710b50b620aa7a7ca226276eb884dd3205aeabbf05c938e547ed",
+      "txid": "de7d8c0cbd324c2b8c5c5bb868cbed81d3777be9144b7026f88909cef64e5bba",
       "close_method": "opretFirst",
-      "commitment_hex": "db03813dab30ce33a09c4f88a699e471a02324bfd770d122f19f959a7f6f987a",
+      "commitment_hex": "c2029026214701f5f658e4bb1eb3f3adc085929dbcfc104beb158e197faa1b3b",
       "operations": [
         {
-          "asset_id": "rgb:OMsZiT5Q-mxkeZzo-HK27r8~-B9ykhUo-xSjC1Lw-1u6AvTU",
+          "asset_id": "rgb:~aa1Artc-KnNhKRs-SIP_mK2-uc0Yqs6-JEsS~zO-cQnk2x4",
           "committed_transition_count": 1,
           "committed_input_count": 1,
-          "checked_schema": null,
           "transitions": [
             {
               "type": "Link",
-              "opid": "d2faff4fdc2bf56151bc9791a3d51e049454dd22c6883bbcc7aef1f050322ce1",
+              "opid": "8dceefb1cb63c947be7500156288d2b07701de865c9ea387388617410d8322bc",
               "inputs": [
                 {
                   "opout": {
-                    "opid": "38cb19893e509b191e673a072b6eebf3f07dca4854a314a30b52f0d6ee80bd35",
+                    "opid": "fda6b502bb5c2a7361291b1220ffa62b6b9cd18aace8912c4bfcce7109e4db1e",
                     "assignment_type": "LinkRight",
                     "index": 0
                   },
@@ -72,12 +71,13 @@
               "outputs": [],
               "globals": [
                 {
-                  "LinkedToContract": "rgb:b2wJYApv-twfwDnz-TmSRO0F-pvp1UrD-njQ~dMS-aQg52mM"
+                  "LinkedToContract": "rgb:8A2h7Bzz-TNi8zTv-GoE_HaB-og2NIYA-~8~tF~u-LmvDchU"
                 }
               ],
               "metadata": []
             }
-          ]
+          ],
+          "checked_schema": null
         }
       ]
     }

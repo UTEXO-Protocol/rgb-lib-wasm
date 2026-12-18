@@ -314,7 +314,7 @@ async fn bfa_issue_list_and_backup() {
 
     assert!(matches!(
         wallet.issue_asset_bfa(
-            s("BFA"),
+            Some(s("BFA")),
             s("Bridged"),
             2,
             0,
@@ -329,7 +329,7 @@ async fn bfa_issue_list_and_backup() {
     ));
     assert!(matches!(
         wallet.issue_asset_bfa(
-            s("BFA"),
+            Some(s("BFA")),
             s("Bridged"),
             2,
             1,
@@ -347,7 +347,7 @@ async fn bfa_issue_list_and_backup() {
     let reject_list = new_evm_address();
     let bfa = wallet
         .issue_asset_bfa(
-            ticker.clone(),
+            Some(ticker.clone()),
             s("Bridged"),
             2,
             2,
@@ -359,7 +359,7 @@ async fn bfa_issue_list_and_backup() {
             false,
         )
         .unwrap();
-    assert_eq!(bfa.ticker, ticker);
+    assert_eq!(bfa.ticker, Some(ticker.clone()));
     let bridge_location = RgbBridgeLocationInfo::Evm(RgbEvmContractInfo {
         chain_id: CHAIN_ID,
         address: s(BRIDGE),
@@ -410,7 +410,7 @@ async fn bfa_issue_list_and_backup() {
         .unwrap();
     assert_eq!(restored_bfa.len(), 1);
     assert_eq!(restored_bfa[0].asset_id, bfa.asset_id);
-    assert_eq!(restored_bfa[0].ticker, ticker);
+    assert_eq!(restored_bfa[0].ticker, Some(ticker));
     assert_eq!(restored_bfa[0].reject_list, expected);
     assert_eq!(restored_bfa[0].bridge_location, bridge_location);
     assert_eq!(mint_rights(&mut restored, &bfa.asset_id).await, 2);
@@ -476,7 +476,7 @@ async fn bfa_mint_right_moves_with_another_asset() {
         funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Bfa]), 2).await;
     let bfa = a
         .issue_asset_bfa(
-            s("BFA"),
+            Some(s("BFA")),
             s("Bridged"),
             0,
             2,
@@ -654,6 +654,7 @@ pub(super) async fn deploy_reject_list_opouts(address: &str, rejected: &[Opout])
 
 /// Issue a BFA with `bridge` and mint 100 units. The minter does not check the lock.
 pub(super) async fn bfa_with_units(
+    ticker: Option<String>,
     wallet: &mut Wallet,
     online: &Online,
     bridge: &str,
@@ -661,7 +662,7 @@ pub(super) async fn bfa_with_units(
 ) -> (String, OpId, LockId) {
     let bfa = wallet
         .issue_asset_bfa(
-            s("₿FA"),
+            ticker,
             s("Bridged"),
             2,
             2,
@@ -697,12 +698,34 @@ pub(super) async fn bfa_with_units(
 }
 
 #[wasm_bindgen_test]
+async fn bfa_no_ticker_sent() {
+    let (mut a, a_online) = funded_wallet(wallet_data(vec![AssetSchema::Bfa]), 3).await;
+    let (mut b, b_online) = funded_wallet(wallet_data(vec![AssetSchema::Bfa]), 1).await;
+    let bridge = new_evm_address();
+    deploy_bridge(&bridge).await;
+    let (asset_id, _, lock_id) = bfa_with_units(None, &mut a, &a_online, &bridge, None).await;
+    record_lock(&bridge, &lock_id, 100, evm_block_number().await).await;
+    finalize_evm().await;
+
+    send_and_settle(&mut a, &a_online, &mut b, &b_online, &asset_id, 30).await;
+    for (wallet, units) in [(&a, 70), (&b, 30)] {
+        let balance = wallet.get_asset_balance(asset_id.clone()).unwrap();
+        assert_eq!((balance.settled, balance.spendable), (units, units));
+        let bfa = wallet.list_assets(vec![]).unwrap().bfa.unwrap().remove(0);
+        assert_eq!(bfa.ticker, None);
+        let metadata = wallet.get_asset_metadata(asset_id.clone()).unwrap();
+        assert_eq!(metadata.ticker, None);
+    }
+}
+
+#[wasm_bindgen_test]
 async fn bfa_send_receive_waits_for_mint_lock() {
     let (mut a, a_online) = funded_wallet(wallet_data(vec![AssetSchema::Bfa]), 3).await;
     let (mut b, b_online) = funded_wallet(wallet_data(vec![AssetSchema::Bfa]), 1).await;
     let bridge = new_evm_address();
     deploy_bridge(&bridge).await;
-    let (asset_id, _, lock_id) = bfa_with_units(&mut a, &a_online, &bridge, None).await;
+    let (asset_id, _, lock_id) =
+        bfa_with_units(Some(s("₿FA")), &mut a, &a_online, &bridge, None).await;
 
     // no lock: the receiver does not accept the transfer
     send(
@@ -748,8 +771,12 @@ async fn bfa_send_receive_waits_for_mint_lock() {
     let b_bfa = b.list_assets(vec![]).unwrap().bfa.unwrap().remove(0);
     assert_eq!(b_bfa.asset_id, asset_id);
     assert_eq!(
-        (b_bfa.ticker.as_str(), b_bfa.name.as_str(), b_bfa.precision),
-        ("₿FA", "Bridged", 2)
+        (
+            b_bfa.ticker.as_deref(),
+            b_bfa.name.as_str(),
+            b_bfa.precision
+        ),
+        (Some("₿FA"), "Bridged", 2)
     );
     assert_eq!(b_bfa.details, None);
 
@@ -797,8 +824,14 @@ async fn bfa_receive_refuses_rejected_allocation() {
     let reject_list = new_evm_address();
     deploy_bridge(&bridge).await;
     deploy_reject_list(&reject_list, &[]).await;
-    let (asset_id, opid, lock_id) =
-        bfa_with_units(&mut a, &a_online, &bridge, Some(reject_list.clone())).await;
+    let (asset_id, opid, lock_id) = bfa_with_units(
+        Some(s("₿FA")),
+        &mut a,
+        &a_online,
+        &bridge,
+        Some(reject_list.clone()),
+    )
+    .await;
     record_lock(&bridge, &lock_id, 100, evm_block_number().await).await;
     finalize_evm().await;
 
@@ -840,8 +873,14 @@ async fn bfa_receive_refuses_malicious_reject_list() {
     let reject_list = new_evm_address();
     deploy_bridge(&bridge).await;
     deploy_reject_list(&reject_list, &[]).await;
-    let (asset_id, _, lock_id) =
-        bfa_with_units(&mut a, &a_online, &bridge, Some(reject_list.clone())).await;
+    let (asset_id, _, lock_id) = bfa_with_units(
+        Some(s("₿FA")),
+        &mut a,
+        &a_online,
+        &bridge,
+        Some(reject_list.clone()),
+    )
+    .await;
     record_lock(&bridge, &lock_id, 100, evm_block_number().await).await;
     finalize_evm().await;
     send(
@@ -1036,8 +1075,14 @@ async fn bfa_reject_list_rpc_config() {
     let reject_list = new_evm_address();
     deploy_bridge(&bridge).await;
     deploy_reject_list(&reject_list, &[]).await;
-    let (asset_id, _, lock_id) =
-        bfa_with_units(&mut a, &a_online, &bridge, Some(reject_list)).await;
+    let (asset_id, _, lock_id) = bfa_with_units(
+        Some(s("₿FA")),
+        &mut a,
+        &a_online,
+        &bridge,
+        Some(reject_list),
+    )
+    .await;
     record_lock(&bridge, &lock_id, 100, evm_block_number().await).await;
     finalize_evm().await;
     let b_no_evm = b.go_online(go_online_options(false)).await.unwrap();

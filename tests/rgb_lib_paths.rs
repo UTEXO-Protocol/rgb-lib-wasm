@@ -220,7 +220,7 @@ fn method_signatures() {
         Wallet::issue_asset_bfa,
         fn(
             &Wallet,
-            String,
+            Option<String>,
             String,
             u8,
             u8,
@@ -236,7 +236,7 @@ fn method_signatures() {
         Wallet::issue_asset_ifa,
         fn(
             &Wallet,
-            String,
+            Option<String>,
             String,
             u8,
             Vec<u64>,

@@ -14,6 +14,7 @@ use bdk_wallet::KeychainKind;
 use bdk_wallet::bitcoin::OutPoint;
 use bdk_wallet::bitcoin::psbt::Psbt;
 use bdk_wallet::bitcoin::secp256k1::SecretKey;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::str::FromStr;
 
@@ -214,6 +215,27 @@ async fn send_btc_begin_reservation_interactions() {
         .find(|t| t.txid == txid)
         .unwrap();
     assert!(matches!(tx.transaction_type, TransactionType::SendBtc));
+
+    // a dry-run begin saves nothing, so its end refuses the PSBT
+    let backup_before = w.database.get_backup_info().unwrap();
+    let dry = w
+        .send_btc_begin(online.clone(), rcv_address(), AMOUNT, 1, true, true)
+        .await
+        .unwrap();
+    let dry_txid = txid_of(&dry);
+    assert!(no_row(&w, &dry_txid));
+    assert!(reserved(&w).is_empty());
+    assert!(pending(&w).is_empty());
+    assert_eq!(w.database.get_backup_info().unwrap(), backup_before);
+    let res = send_end(&mut w, &online, dry).await;
+    assert_eq!(
+        res,
+        Err(Error::UnknownTransfer {
+            txid: dry_txid.clone()
+        })
+    );
+    assert!(no_row(&w, &dry_txid));
+    assert!(reserved(&w).is_empty());
 }
 
 #[wasm_bindgen_test]
@@ -267,47 +289,69 @@ async fn drain_to_reservation_interaction() {
     assert!(matches!(res, Err(Error::InsufficientBitcoins { .. })));
 
     w.abort_pending_vanilla_tx(txid_of(&drain)).await.unwrap();
-    let send_inputs = inputs_of(&send_begin(&mut w, &online).await.unwrap());
+    let send = send_begin(&mut w, &online).await.unwrap();
+    let send_inputs: HashSet<OutPoint> = inputs_of(&send).into_iter().collect();
     assert!(!send_inputs.is_empty());
-    let before = reserved(&w);
-    let pending_before = pending(&w);
-    let dry = w
-        .drain_to_begin(online.clone(), rcv_address(), 1, true)
-        .await
-        .unwrap();
-    assert!(send_inputs.iter().all(|i| inputs_of(&dry).contains(i)));
-    assert_eq!(reserved(&w), before);
 
-    // a drain spends the reserved inputs too, so it cannot reserve them
-    let res = drain_begin(&mut w, &online).await;
-    assert!(matches!(res, Err(Error::Database { .. })), "{res:?}");
-    assert_eq!(reserved(&w), before);
-    assert_eq!(pending(&w), pending_before);
+    // a drain spends all UTXOs and reserves only the free ones
+    let drain = drain_begin(&mut w, &online).await.unwrap();
+    let drain_inputs: HashSet<OutPoint> = inputs_of(&drain).into_iter().collect();
+    let unspent: HashSet<OutPoint> = w.bdk_wallet.list_unspent().map(|u| u.outpoint).collect();
+    assert_eq!(drain_inputs, unspent);
+    assert!(drain_inputs.len() > send_inputs.len());
+    assert!(send_inputs.is_subset(&drain_inputs));
+    assert_eq!(
+        reserved(&w).into_iter().collect::<HashSet<_>>(),
+        drain_inputs
+    );
+
+    // an abort of the drain releases its own reservations only
+    w.abort_pending_vanilla_tx(txid_of(&drain)).await.unwrap();
+    assert_eq!(
+        reserved(&w).into_iter().collect::<HashSet<_>>(),
+        send_inputs
+    );
+    assert_eq!(
+        pending(&w),
+        vec![(txid_of(&send), WalletTransactionType::SendBtc)]
+    );
+
+    // a one-step drain spends the reserved UTXOs and reserves none
+    w.drain_to(online.clone(), rcv_address(), 1).await.unwrap();
+    assert!(w.bdk_wallet.list_unspent().next().is_none());
+    assert_eq!(
+        reserved(&w).into_iter().collect::<HashSet<_>>(),
+        send_inputs
+    );
 }
 
 #[wasm_bindgen_test]
-async fn drain_to_repeated_begin_fails() {
-    // one UTXO: BDK shuffles the inputs of a drain
+async fn drain_to_begin_owning_no_reservation() {
+    // one UTXO: the second drain takes no input of its own
     let (w_wd, w_keys) = wallet_data(vec![AssetSchema::Nia]);
     let mut w = Wallet::new(w_wd, w_keys).await.unwrap();
     let online = w.go_online(go_online_options(false)).await.unwrap();
     fund_and_sync(&mut w, &online, "1.0").await;
-    let address = rcv_address();
-    let first = w
-        .drain_to_begin(online.clone(), address.clone(), 1, false)
-        .await
-        .unwrap();
-    let res = w.drain_to_begin(online.clone(), address, 1, false).await;
-    assert!(matches!(res, Err(Error::Database { .. })), "{res:?}");
-    let txid = txid_of(&first);
-    row(&w, &txid);
+    let first = drain_begin(&mut w, &online).await.unwrap();
+    let second = drain_begin(&mut w, &online).await.unwrap();
+    assert_eq!(inputs_of(&second), inputs_of(&first));
+    let second_txid = txid_of(&second);
+    row(&w, &second_txid);
     assert_eq!(reserved(&w), inputs_of(&first));
-    assert_eq!(pending(&w).len(), 1);
+    assert_eq!(
+        pending(&w),
+        vec![(txid_of(&first), WalletTransactionType::Drain)]
+    );
+    assert_eq!(
+        w.abort_pending_vanilla_tx(second_txid.clone()).await,
+        Err(Error::CannotAbortPendingVanillaTx)
+    );
 
-    drain_end(&mut w, &online, first).await.unwrap();
-    assert!(pending(&w).is_empty());
-    assert!(reserved(&w).is_empty());
-    row(&w, &txid);
+    assert_eq!(
+        drain_end(&mut w, &online, second).await,
+        Ok(second_txid.clone())
+    );
+    row(&w, &second_txid);
 }
 
 #[wasm_bindgen_test]

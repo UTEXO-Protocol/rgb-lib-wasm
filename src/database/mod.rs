@@ -184,7 +184,7 @@ impl From<LocalOutput> for DbTxoActMod {
             txid: ActiveValue::Set(x.outpoint.txid.to_string()),
             vout: ActiveValue::Set(x.outpoint.vout),
             btc_amount: ActiveValue::Set(x.txout.value.to_sat().to_string()),
-            spent: ActiveValue::Set(false),
+            spent: ActiveValue::Set(x.is_spent),
             exists: ActiveValue::Set(true),
             pending_witness: ActiveValue::Set(false),
         }

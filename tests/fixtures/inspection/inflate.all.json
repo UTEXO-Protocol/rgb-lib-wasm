@@ -1,12 +1,12 @@
 {
-  "consignment_id": "rgb:csg:YPjo1LFm-k~U~cMc-sVCfjHv-mJv0Ut6-tmuGID7-SZGL51c#critic-micro-symbol",
+  "consignment_id": "rgb:csg:I7awiVqO-SMGKUFv-ZuS1mUY-XGZgYif-O91gGNb-azEW4B8#orange-culture-insect",
   "version": 1,
   "is_transfer": true,
-  "asset_id": "rgb:gl3u_jnj-m7KujbW-tU59uBA-~s4jdzd-ScrrneH-mS~owiw",
+  "asset_id": "rgb:2wcxC_L8-RpSQIwP-smDCiHn-smzIE6N-M7CztG1-TUdhohA",
   "asset_schema": "Ifa",
   "genesis": {
     "chain_net": "bcrt",
-    "timestamp": 1795089192,
+    "timestamp": 1797521619,
     "issuer": "ssi:anonymous",
     "name": "asset name",
     "ticker": "TICKER",
@@ -20,9 +20,9 @@
     "media": [],
     "outputs": [
       {
-        "txid": "3107769923084855e800134d40c38b9ffc9a842d6335bb98e6e6e93e9404a390",
-        "vout": 3,
-        "blinding": 16563453084888166371,
+        "txid": "261b2db06b540686829f0b8c248f0bbec9cf3c36cb7d473844a163163eae79c0",
+        "vout": 2,
+        "blinding": 12322458265532231143,
         "assignment": {
           "Fungible": 666
         },
@@ -32,9 +32,9 @@
         "is_terminal": false
       },
       {
-        "txid": "3107769923084855e800134d40c38b9ffc9a842d6335bb98e6e6e93e9404a390",
-        "vout": 1,
-        "blinding": 6837070557788139925,
+        "txid": "261b2db06b540686829f0b8c248f0bbec9cf3c36cb7d473844a163163eae79c0",
+        "vout": 3,
+        "blinding": 2501583822066378506,
         "assignment": {
           "InflationRight": 500
         },
@@ -47,27 +47,26 @@
   },
   "witnesses": [
     {
-      "txid": "aeb154c788a0f47d67052f8385d2e46f9c291b783228bf00224ea273ec7b3619",
+      "txid": "f3e36e8c7800293426b016cbb73bed9722492741b3a37a9d3c15ee97c9e854ca",
       "close_method": "opretFirst",
-      "commitment_hex": "368dcdeef70ca0ebdd4c908dfb50e1316ea66f7c654dc2182ef64bf45fd1df9a",
+      "commitment_hex": "2bcd5af1dddba6d356b24e64ddc6835f8063cd44f454a11cc6314ef81b3cdea4",
       "operations": [
         {
-          "asset_id": "rgb:gl3u_jnj-m7KujbW-tU59uBA-~s4jdzd-ScrrneH-mS~owiw",
+          "asset_id": "rgb:2wcxC_L8-RpSQIwP-smDCiHn-smzIE6N-M7CztG1-TUdhohA",
           "committed_transition_count": 1,
           "committed_input_count": 1,
-          "checked_schema": null,
           "transitions": [
             {
               "type": "Inflate",
-              "opid": "e7faa695cccbc4e0294474bf7f3a0ff497b8a97dd1a9871f0ab22da9a84e35ed",
+              "opid": "71c35578f61c84eae3b7f4ffe2732593aaa0095d6740b2a7d2b601a76cdc6a54",
               "inputs": [
                 {
                   "opout": {
-                    "opid": "825deefa39e39bb2ae8db5ad539f6e040fece2377375272bae7787992fe8c22c",
+                    "opid": "db07310be2fc4694902303ec9830a21e7b26cc813a34cec2ced1b54d4761a210",
                     "assignment_type": "InflationRight",
                     "index": 0
                   },
-                  "vin": 1,
+                  "vin": 0,
                   "assignment": {
                     "InflationRight": 500
                   }
@@ -75,9 +74,9 @@
               ],
               "outputs": [
                 {
-                  "txid": "aeb154c788a0f47d67052f8385d2e46f9c291b783228bf00224ea273ec7b3619",
+                  "txid": "f3e36e8c7800293426b016cbb73bed9722492741b3a37a9d3c15ee97c9e854ca",
                   "vout": 1,
-                  "blinding": 4026523985947682840,
+                  "blinding": 5005542640719558708,
                   "assignment": {
                     "Fungible": 199
                   },
@@ -87,9 +86,9 @@
                   "is_terminal": false
                 },
                 {
-                  "txid": "aeb154c788a0f47d67052f8385d2e46f9c291b783228bf00224ea273ec7b3619",
+                  "txid": "f3e36e8c7800293426b016cbb73bed9722492741b3a37a9d3c15ee97c9e854ca",
                   "vout": 2,
-                  "blinding": 8976051545638809180,
+                  "blinding": 18445072043162450547,
                   "assignment": {
                     "InflationRight": 301
                   },
@@ -110,45 +109,45 @@
                 }
               ]
             }
-          ]
+          ],
+          "checked_schema": null
         }
       ]
     },
     {
-      "txid": "b71b0b1e3daebcdfdc780b3d5c7af85cc726a68a7f2535f62d7192c1a3626992",
+      "txid": "499c85e87234eee2e3b89a75c3908d636614291741b071d86e74cead0b15cc20",
       "close_method": "opretFirst",
-      "commitment_hex": "2374d2b90ca7112ca522dff4446f9df35034599e992d8f94ae030a8ef4d9b260",
+      "commitment_hex": "24f074a44f6ddc438aab607fbed91f49638f38311f0b62acd25229b7bfc823aa",
       "operations": [
         {
-          "asset_id": "rgb:gl3u_jnj-m7KujbW-tU59uBA-~s4jdzd-ScrrneH-mS~owiw",
+          "asset_id": "rgb:2wcxC_L8-RpSQIwP-smDCiHn-smzIE6N-M7CztG1-TUdhohA",
           "committed_transition_count": 1,
           "committed_input_count": 2,
-          "checked_schema": null,
           "transitions": [
             {
               "type": "Transfer",
-              "opid": "3bfa68560b9cd2393ab61504222aefc544234117b3276770dc0b169a394c3721",
+              "opid": "1e4d9211cfb93660e94c053687390451cceba0ce7ce59c12932fd494e7e3bc27",
               "inputs": [
                 {
                   "opout": {
-                    "opid": "825deefa39e39bb2ae8db5ad539f6e040fece2377375272bae7787992fe8c22c",
+                    "opid": "71c35578f61c84eae3b7f4ffe2732593aaa0095d6740b2a7d2b601a76cdc6a54",
                     "assignment_type": "Asset",
                     "index": 0
                   },
                   "vin": 0,
                   "assignment": {
-                    "Fungible": 666
+                    "Fungible": 199
                   }
                 },
                 {
                   "opout": {
-                    "opid": "e7faa695cccbc4e0294474bf7f3a0ff497b8a97dd1a9871f0ab22da9a84e35ed",
+                    "opid": "db07310be2fc4694902303ec9830a21e7b26cc813a34cec2ced1b54d4761a210",
                     "assignment_type": "Asset",
                     "index": 0
                   },
                   "vin": 1,
                   "assignment": {
-                    "Fungible": 199
+                    "Fungible": 666
                   }
                 }
               ],
@@ -161,7 +160,7 @@
                     "Fungible": 865
                   },
                   "is_concealed": true,
-                  "recipient_id": "bcrt:utxob:2dcrbCeY-nKs~y54-pbe4BNp-e~17HCz-P0JDkke-T3gl_Lk-Y8~MU",
+                  "recipient_id": "bcrt:utxob:b1DTLzJm-mOD3S~c-PMhpa6S-Xs9E6LS-YHS49Ct-dsE8tYm-jPDwn",
                   "is_ours": null,
                   "is_terminal": true
                 }
@@ -169,7 +168,8 @@
               "globals": [],
               "metadata": []
             }
-          ]
+          ],
+          "checked_schema": null
         }
       ]
     }

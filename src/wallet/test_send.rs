@@ -7,18 +7,20 @@ use super::offline::{
 use super::online::{
     MOCK_ACCEPT_MULTIPLE_ALLOCATIONS, MOCK_ACK_PENDING, MOCK_BROADCAST_FAIL,
     MOCK_SPAM_HIDDEN_SPENDS, MOCK_SPAM_RECIPIENT_ASSIGNMENTS, RECEIVED_CONSIGNMENT_VALIDATIONS,
-    UTXO_SIZE, tx_inputs,
+    SendBeginResult, UTXO_SIZE, tx_inputs,
 };
 use super::test_bfa::utils::*;
 use super::test_bfa::{funded_wallet, s, send, send_and_settle, settle_both, wallet_data};
 use super::test_receive::new_wallet;
-use crate::database::memory_db::{ActiveValue, DbBatchTransferActMod, DbTransferActMod};
+use crate::database::memory_db::{
+    ActiveValue, DbBatchTransferActMod, DbTransferActMod, DbTxoActMod,
+};
 use crate::no_wallet::inspection::tests::{
-    bump_nonce, fascia_with_bumped_nonce, unbalanced_transfer,
+    bump_nonce, commit_to_bundles, fascia_with_bumped_nonce, recommitted, unbalanced_transfer,
 };
 use crate::no_wallet::{
     RgbTransitionInfo, SpvProofFill, ValidationOptions, ValidationWarning, WitnessValidationStatus,
-    WitnessWithoutProof, fill_spv_proofs, inspect_fascia, validate_consignment,
+    WitnessWithoutProof, fill_spv_proofs, inspect_fascia, parse_fascia, validate_consignment,
 };
 use crate::utils::{ABORT_AT, BROADCAST_TXIDS, INDEXER_SYNCS, TRANSITION_BUILDERS_LOADED};
 use crate::wallet::idb_store::{load_snapshot, save_snapshot};
@@ -31,9 +33,10 @@ use crate::wallet::{
     SinglesigKeys, Transfer, TransferScope, Unspent, Wallet, WalletData, WitnessData,
 };
 use crate::{
-    AbortController, AssetSchema, Assignment, Attachment, BitcoinNetwork, Bytes32, Encryption,
-    Error, MediaType, ReceiveAmountPolicy, RgbTransfer, SpvProof, TransferKind, TransferStatus,
-    TypeOfTransition, WitnessBundle, sha256_digest,
+    AbortController, AssetSchema, AssignVec, Assignment, Attachment, BitcoinNetwork, BuilderSeal,
+    Bytes32, Conceal, Encryption, Error, GraphSeal, KnownTransition, MediaType, NonEmptyVec,
+    OS_ASSET, Operation, ReceiveAmountPolicy, RgbTransfer, SpvProof, TransferKind, TransferStatus,
+    TransitionBundle, TypeOfTransition, TypedAssigns, WitnessBundle, sha256_digest,
 };
 use amplify::confinement::Confined;
 use bdk_wallet::bitcoin::absolute::LockTime;
@@ -638,6 +641,24 @@ async fn send_enters_the_stock_at_broadcast() {
     assert!(a.get_send_consignment(&asset_id, &txid).is_none());
     let inputs = tx_inputs(&Psbt::from_str(&signed).unwrap().unsigned_tx);
     assert_eq!(a.get_reserved_outpoints().unwrap(), inputs);
+    // a drain spends the inputs of the pending send, which keep the send's reservation
+    let drain = a
+        .drain_to_begin(a_on.clone(), r.get_address().unwrap(), 1, false)
+        .await
+        .unwrap();
+    let drain = Psbt::from_str(&drain).unwrap().unsigned_tx;
+    let drain_inputs = tx_inputs(&drain);
+    assert!(inputs.iter().all(|i| drain_inputs.contains(i)));
+    assert_eq!(
+        a.get_reserved_vanilla_outpoints().unwrap().len(),
+        drain_inputs.len() - inputs.len()
+    );
+    assert_eq!(a.get_reserved_outpoints().unwrap(), inputs);
+    a.abort_pending_vanilla_tx(drain.compute_txid().to_string())
+        .await
+        .unwrap();
+    assert_eq!(a.get_reserved_outpoints().unwrap(), inputs);
+    assert!(a.get_reserved_vanilla_outpoints().unwrap().is_empty());
     // a colored send has no abort
     assert_eq!(
         a.abort_pending_vanilla_tx(txid.clone()).await,
@@ -1771,7 +1792,7 @@ async fn change_allocations_placed_separately() {
         funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]), 1).await;
     let asset_id = a
         .issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![AMOUNT],
@@ -1830,7 +1851,7 @@ async fn receive_assignment_of_another_type() {
     let (mut r, r_on) = funded_wallet(wallet_data(vec![AssetSchema::Ifa]), 3).await;
     let asset_id = a
         .issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![AMOUNT],
@@ -2648,6 +2669,117 @@ async fn send_and_refresh_are_atomic() {
     assert_eq!(transfer_of(&b, &witness).status, TransferStatus::Settled);
 }
 
+// A send fails after its posts and before its commit. The receives of the wallet then share its
+// TXID, and the retry updates only the batch that the begin saved.
+#[wasm_bindgen_test]
+async fn send_to_oneself_crash() {
+    let (mut a, a_on) = nia_wallet(5).await;
+    let asset_id = issue(&a, vec![AMOUNT]);
+    let r1 = invoice(&mut a, &a_on, Assignment::Fungible(66), &[PROXY_URL]).await;
+    let r2 = witness_rcv(
+        &mut a,
+        &a_on,
+        None,
+        Assignment::Fungible(33),
+        default_rcv_expiration(),
+        vec![transport_endpoint(PROXY_URL)],
+    )
+    .await
+    .unwrap()
+    .recipient_id;
+    let map = HashMap::from([(
+        asset_id,
+        vec![
+            recipient(&r1, 66, None, PROXY_URL),
+            recipient(&r2, 33, Some(1000), PROXY_URL),
+        ],
+    )]);
+    let begin = a
+        .send_begin(
+            a_on.clone(),
+            map,
+            false,
+            1,
+            1,
+            default_send_expiration(),
+            Some(transport_endpoint(PROXY_URL)),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let begun = begin.batch_transfer_idx.unwrap();
+    // the inspection marks the blinded output to this wallet as ours
+    let inspection = a
+        .inspect_fascia(
+            begin.psbt.clone(),
+            &begin.details.fascia,
+            Some(begin.details.entropy),
+            u64::MAX,
+            u32::MAX,
+        )
+        .unwrap();
+    let concealed: Vec<_> = inspection.operations[0].transitions[0]
+        .outputs
+        .iter()
+        .filter(|o| o.is_concealed)
+        .map(|o| (o.assignment.clone(), o.is_ours))
+        .collect();
+    assert_eq!(concealed, vec![(Assignment::Fungible(66), Some(true))]);
+    let signed = a.sign_psbt(begin.psbt.clone(), None).unwrap();
+    let txid = Psbt::from_str(&signed)
+        .unwrap()
+        .unsigned_tx
+        .compute_txid()
+        .to_string();
+
+    spy_rpc();
+    clear_rpc_hooks();
+    crate::utils::FAULT.with(|f| f.set(Some("send_end")));
+    assert_eq!(
+        a.send_end(a_on.clone(), signed.clone()).await.err(),
+        Some(Error::Internal {
+            details: s("fault injected in send_end")
+        })
+    );
+    assert_eq!(rpc_count("consignment.post"), 2);
+    assert_eq!(sent(&a, &txid).status, TransferStatus::Initiated);
+    let of_txid = |w: &Wallet| -> Vec<Transfer> {
+        w.list_transfers(AssetFilter::AnyOrNone, TransferScope::All)
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.txid.as_deref() == Some(&txid))
+            .collect()
+    };
+    let batches =
+        |w: &Wallet| -> HashSet<i32> { of_txid(w).iter().map(|t| t.batch_transfer_idx).collect() };
+    refresh(&mut a, &a_on).await;
+    assert_eq!(batches(&a).len(), 3);
+
+    clear_rpc_hooks();
+    let res = a.send_end(a_on.clone(), signed).await.unwrap();
+    assert_eq!(res.batch_transfer_idx, begun);
+    assert_eq!(rpc_count("consignment.post"), 0);
+    assert_eq!(batches(&a).len(), 3);
+    let transfers = of_txid(&a);
+    assert!(
+        transfers
+            .iter()
+            .all(|t| t.status != TransferStatus::Initiated)
+    );
+    let count = |k: TransferKind| transfers.iter().filter(|t| t.kind == k).count();
+    assert_eq!(count(TransferKind::Send), 2);
+    assert_eq!(count(TransferKind::ReceiveBlind), 1);
+    assert_eq!(count(TransferKind::ReceiveWitness), 1);
+    let begin_psbt = Psbt::from_str(&begin.psbt).unwrap().serialize();
+    assert!(
+        transfers
+            .iter()
+            .filter(|t| t.kind == TransferKind::Send)
+            .all(|t| t.psbt.as_ref() == Some(&begin_psbt))
+    );
+}
+
 #[wasm_bindgen_test]
 async fn failed_receive_saves_revealed_addresses() {
     let (mut b, b_on) = nia_wallet(1).await;
@@ -3285,6 +3417,277 @@ async fn inspect_fascia_with_and_without_wallet() {
         a.inspect_fascia(psbt, &fascia, Some(entropy), u64::MAX, u32::MAX),
         "doesn't follow the NonInflatableAsset schema",
     );
+}
+
+/// Inspection without a wallet accepts a fascia that omits a contract of a spent output. The
+/// wallet knows that contract and refuses the fascia.
+#[wasm_bindgen_test]
+async fn fail_omitted_contract() {
+    let (mut a, a_online) =
+        funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Cfa]), 1).await;
+    let (mut b, b_online) = nia_wallet(1).await;
+    let nia_id = issue(&a, vec![1000]);
+    let cfa_id = a
+        .issue_asset_cfa(s("Cfa"), None, 0, vec![1000], None)
+        .unwrap()
+        .asset_id;
+    let has = |al: &[RgbAllocation], id: &str| al.iter().any(|x| x.asset_id.as_deref() == Some(id));
+    let (cfa_outpoint, _) = allocations(&mut a)
+        .await
+        .into_iter()
+        .find(|(_, al)| has(al, &nia_id) && has(al, &cfa_id))
+        .unwrap();
+    let cfa_outpoint = OutPoint::from(cfa_outpoint);
+    let rid = invoice(&mut b, &b_online, Assignment::Any, &[PROXY_URL]).await;
+    let begin = a
+        .send_begin(
+            a_online.clone(),
+            HashMap::from([(nia_id.clone(), vec![recipient(&rid, 66, None, PROXY_URL)])]),
+            false,
+            1,
+            1,
+            default_send_expiration(),
+            Some(transport_endpoint(PROXY_URL)),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let entropy = begin.details.entropy;
+    a.inspect_fascia(
+        begin.psbt.clone(),
+        &begin.details.fascia,
+        Some(entropy),
+        u64::MAX,
+        u32::MAX,
+    )
+    .unwrap();
+    let fascia = parse_fascia(&begin.details.fascia, u64::MAX).unwrap();
+    assert_eq!(fascia.bundles().len(), 2);
+    let nia_cid = ContractId::from_str(&nia_id).unwrap();
+    let nia_bundle = fascia.bundles().get(&nia_cid).unwrap().clone();
+
+    let (psbt, omitting) = commit_to_bundles(
+        &begin.psbt,
+        &fascia,
+        entropy,
+        BTreeMap::from([(nia_cid, nia_bundle)]),
+    );
+
+    let inspection = inspect_fascia(
+        psbt.clone(),
+        &omitting,
+        Some(entropy),
+        u64::MAX,
+        u32::MAX,
+        BitcoinNetwork::Regtest,
+        None,
+    )
+    .unwrap();
+    assert_eq!(inspection.operations.len(), 1);
+    assert_eq!(inspection.operations[0].asset_id, nia_id);
+
+    let expected = format!(
+        "stock contains allocations of 1 contract(s) the fascia has no bundle for, \
+         which would be lost: {cfa_id} on {{\"{cfa_outpoint}\"}}"
+    );
+    let result = a.inspect_fascia(psbt, &omitting, Some(entropy), u64::MAX, u32::MAX);
+    assert!(
+        matches!(&result, Err(Error::RgbInspection { details }) if details == &expected),
+        "{result:?}"
+    );
+}
+
+fn seal_on(outpoint: &Outpoint) -> GraphSeal {
+    GraphSeal::new_random(RgbTxid::from_str(&outpoint.txid).unwrap(), outpoint.vout)
+}
+
+/// Save the seal as a blind receive does.
+fn store_secret_seal(wallet: &Wallet, seal: GraphSeal) {
+    let mut runtime = wallet.rgb_runtime().unwrap();
+    runtime.store_secret_seal(seal).unwrap();
+}
+
+/// A started send and one outpoint of the sender in each state.
+struct IsOursSend {
+    begin: SendBeginResult,
+    /// Not spent, and the send does not spend it
+    unspent_outpoint: Outpoint,
+    input_outpoint: Outpoint,
+    /// Spent by an earlier send
+    spent_outpoint: Outpoint,
+}
+
+/// Send part of a NIA asset twice. The first send settles and spends the issuance UTXO.
+/// The second send only starts.
+async fn is_ours_send() -> (Wallet, IsOursSend) {
+    let (mut a, a_online) = nia_wallet(3).await;
+    let (mut b, b_online) = nia_wallet(2).await;
+    let asset_id = issue(&a, vec![AMOUNT]);
+    let spent_outpoint = a
+        .list_unspents(None, false, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|u| {
+            u.rgb_allocations
+                .iter()
+                .any(|al| al.asset_id.as_deref() == Some(asset_id.as_str()))
+        })
+        .unwrap()
+        .utxo
+        .outpoint;
+    send_and_settle(&mut a, &a_online, &mut b, &b_online, &asset_id, 100).await;
+    let unspents = a.list_unspents(None, false, true).await.unwrap();
+    assert!(!unspents.iter().any(|u| u.utxo.outpoint == spent_outpoint));
+    assert!(a.database.get_txo(&spent_outpoint).unwrap().unwrap().spent);
+
+    let recipient_id = invoice(&mut b, &b_online, Assignment::Any, &[PROXY_URL]).await;
+    let begin = a
+        .send_begin(
+            a_online.clone(),
+            HashMap::from([(
+                asset_id.clone(),
+                vec![recipient(&recipient_id, 100, None, PROXY_URL)],
+            )]),
+            false,
+            1,
+            1,
+            default_send_expiration(),
+            Some(transport_endpoint(PROXY_URL)),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let psbt_inputs: Vec<Outpoint> = Psbt::from_str(&begin.psbt)
+        .unwrap()
+        .unsigned_tx
+        .input
+        .iter()
+        .map(|i| Outpoint::from(i.previous_output))
+        .collect();
+    let unspent_outpoint = unspents
+        .iter()
+        .map(|u| &u.utxo)
+        .find(|u| u.colorable && u.exists && !psbt_inputs.contains(&u.outpoint))
+        .unwrap()
+        .outpoint
+        .clone();
+
+    let send = IsOursSend {
+        begin,
+        unspent_outpoint,
+        input_outpoint: psbt_inputs[0].clone(),
+        spent_outpoint,
+    };
+    (a, send)
+}
+
+/// Move the change of the send to `seal`, inspect, and return `is_ours` of that output.
+fn is_ours_with_change_seal(
+    wallet: &Wallet,
+    send: &IsOursSend,
+    seal: BuilderSeal<GraphSeal>,
+) -> Option<bool> {
+    let fascia = parse_fascia(&send.begin.details.fascia, u64::MAX).unwrap();
+    let bundle = fascia.bundles().values().next().unwrap().clone();
+    assert_eq!(bundle.known_transitions.len(), 1);
+
+    let mut transition = bundle.known_transitions[0].transition.clone();
+    let Some(TypedAssigns::Fungible(assigns)) = transition.assignments.get(&OS_ASSET) else {
+        panic!("a NIA transfer assigns fungible state");
+    };
+    let mut assigns: Vec<_> = assigns.iter().cloned().collect();
+    let change = assigns
+        .iter_mut()
+        .find(|a| matches!(a.seal, BuilderSeal::Revealed(_)))
+        .unwrap();
+    let change_amount = change.state.as_u64();
+    change.seal = seal;
+    let assigns = TypedAssigns::Fungible(AssignVec::with(
+        NonEmptyVec::try_from_iter(assigns).unwrap(),
+    ));
+    transition.assignments.insert(OS_ASSET, assigns).unwrap();
+
+    // the PSBT must commit to the changed transition
+    let opid = transition.id();
+    let input_map: BTreeMap<_, _> = bundle
+        .input_map
+        .keys()
+        .map(|opout| (*opout, opid))
+        .collect();
+    let bundle = TransitionBundle {
+        input_map: Confined::from_checked(input_map),
+        known_transitions: NonEmptyVec::with(KnownTransition::new(opid, transition)),
+    };
+    let (psbt, fascia) = recommitted(&send.begin.psbt, &send.begin.details.fascia, bundle);
+
+    let inspection = wallet
+        .inspect_fascia(
+            psbt,
+            &fascia,
+            Some(send.begin.details.entropy),
+            u64::MAX,
+            u32::MAX,
+        )
+        .unwrap();
+    let mut outputs = inspection.operations[0].transitions[0]
+        .outputs
+        .iter()
+        .filter(|o| o.assignment == Assignment::Fungible(change_amount));
+    let output = outputs.next().unwrap();
+    assert!(outputs.next().is_none());
+    output.is_ours
+}
+
+/// State allocated to a spent outpoint is lost, so that output is not the wallet's.
+#[wasm_bindgen_test]
+async fn is_ours_spent_outpoints() {
+    let _reset = ResetMocks;
+    let (a, send) = is_ours_send().await;
+    let is_ours_on = |outpoint: &Outpoint| {
+        is_ours_with_change_seal(&a, &send, BuilderSeal::Revealed(seal_on(outpoint)))
+    };
+
+    assert_eq!(is_ours_on(&send.unspent_outpoint), Some(true));
+
+    assert_eq!(is_ours_on(&send.input_outpoint), Some(false));
+
+    assert_eq!(is_ours_on(&send.spent_outpoint), Some(false));
+
+    // a TXO that does not exist yet is still the wallet's
+    let txo = a.database.get_txo(&send.unspent_outpoint).unwrap().unwrap();
+    a.database
+        .update_txo(DbTxoActMod {
+            idx: ActiveValue::Set(txo.idx),
+            exists: ActiveValue::Set(false),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(is_ours_on(&send.unspent_outpoint), Some(true));
+}
+
+/// As [`is_ours_spent_outpoints`]. A concealed seal is the wallet's only if the wallet saved it.
+#[wasm_bindgen_test]
+async fn is_ours_spent_outpoints_concealed() {
+    let _reset = ResetMocks;
+    let (a, send) = is_ours_send().await;
+    let is_ours_on = |outpoint: &Outpoint, store: bool| {
+        let seal = seal_on(outpoint);
+        if store {
+            store_secret_seal(&a, seal);
+        }
+        is_ours_with_change_seal(&a, &send, BuilderSeal::Concealed(seal.conceal()))
+    };
+
+    assert_eq!(is_ours_on(&send.unspent_outpoint, false), Some(false));
+
+    assert_eq!(is_ours_on(&send.unspent_outpoint, true), Some(true));
+
+    assert_eq!(is_ours_on(&send.input_outpoint, true), Some(false));
+
+    assert_eq!(is_ours_on(&send.spent_outpoint, true), Some(false));
 }
 
 /// The outpoints that a PSBT spends.

@@ -5,7 +5,7 @@ use super::test_bfa::utils::*;
 use super::test_bfa::*;
 use super::test_send::{
     ResetMocks, begin_map, consignment as saved_consignment, esplora_config, inspect_schema_rules,
-    invoice, proven, witness_ord, witness_ords,
+    invoice, issue, proven, witness_ord, witness_ords,
 };
 use crate::database::memory_db::{ActiveValue, DbAssetActMod};
 use crate::no_wallet::inspect_fascia;
@@ -18,8 +18,8 @@ use crate::wallet::{
     WalletData,
 };
 use crate::{
-    AssetSchema, Assignment, BitcoinNetwork, Error, Fascia, FileContent, OS_ASSET, RgbTransfer,
-    TS_BURN, TransferKind, TransferStatus, TypeOfTransition,
+    AssetSchema, Assignment, AssignmentsCollection, BitcoinNetwork, Error, Fascia, FileContent,
+    OS_ASSET, RgbTransfer, TS_BURN, TransferKind, TransferStatus, TypeOfTransition,
     no_wallet::{ValidationOptions, validate_consignment},
 };
 use amplify::confinement::{Confined, U32};
@@ -132,7 +132,7 @@ async fn ifa(
     let (wallet, online) = funded_wallet(wd.clone(), wallet_utxos).await;
     let asset = wallet
         .issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![600, 400],
@@ -144,6 +144,37 @@ async fn ifa(
         )
         .unwrap();
     (wallet, online, asset.asset_id, wd)
+}
+
+#[wasm_bindgen_test]
+async fn ifa_no_ticker_sent() {
+    let (mut a, a_online) =
+        funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]), 3).await;
+    let (mut b, b_online) = funded_wallet(wallet_data(vec![AssetSchema::Ifa]), 1).await;
+    let asset_id = a
+        .issue_asset_ifa(
+            None,
+            s("Inflatable"),
+            0,
+            vec![600],
+            vec![],
+            None,
+            false,
+            None,
+            false,
+        )
+        .unwrap()
+        .asset_id;
+
+    send_and_settle(&mut a, &a_online, &mut b, &b_online, &asset_id, 100).await;
+    for (wallet, units) in [(&a, 500), (&b, 100)] {
+        let balance = wallet.get_asset_balance(asset_id.clone()).unwrap();
+        assert_eq!((balance.settled, balance.spendable), (units, units));
+        let ifa = wallet.list_assets(vec![]).unwrap().ifa.unwrap().remove(0);
+        assert_eq!(ifa.ticker, None);
+        let metadata = wallet.get_asset_metadata(asset_id.clone()).unwrap();
+        assert_eq!(metadata.ticker, None);
+    }
 }
 
 #[wasm_bindgen_test]
@@ -326,7 +357,7 @@ async fn ifa_burn_with_and_without_reason_settles() {
         types,
         vec![TypeOfTransition::Transfer, TypeOfTransition::Burn]
     );
-    // the split output on a spent outpoint and the change are ours
+    // the burn spends the outpoint of the split output, so only the change is ours
     let split = inspection.operations[0]
         .transitions
         .iter()
@@ -342,7 +373,7 @@ async fn ifa_burn_with_and_without_reason_settles() {
         outputs,
         vec![
             (Assignment::Fungible(150), Some(true)),
-            (Assignment::Fungible(700), Some(true)),
+            (Assignment::Fungible(700), Some(false)),
         ]
     );
     let spent = psbt.unsigned_tx.input[0].previous_output;
@@ -494,8 +525,14 @@ async fn bfa_burn_settles_and_keeps_send_receive() {
     let reject_list = new_evm_address();
     deploy_bridge(&bridge).await;
     deploy_reject_list(&reject_list, &[]).await;
-    let (asset_id, _, lock_id) =
-        bfa_with_units(&mut a, &a_online, &bridge, Some(reject_list)).await;
+    let (asset_id, _, lock_id) = bfa_with_units(
+        Some(s("₿FA")),
+        &mut a,
+        &a_online,
+        &bridge,
+        Some(reject_list),
+    )
+    .await;
 
     let res = a
         .burn(a_online.clone(), asset_id.clone(), 30, Some(reason()), 1, 1)
@@ -511,12 +548,13 @@ async fn bfa_burn_settles_and_keeps_send_receive() {
     assert_burn_split(&RgbTransfer::load(&bytes[..]).unwrap(), &res.txid);
 
     let begin = a
-        .burn_begin(a_online.clone(), asset_id.clone(), 20, None, 1, 1, true)
+        .burn_begin(a_online.clone(), asset_id.clone(), 20, None, 1, 1, false)
         .await
         .unwrap();
-    assert_eq!(begin.batch_transfer_idx, None);
+    let begun = begin.batch_transfer_idx.unwrap();
     let signed = a.sign_psbt(begin.psbt, None).unwrap();
     let ended = a.burn_end(a_online.clone(), signed).await.unwrap();
+    assert_eq!(ended.batch_transfer_idx, begun);
     // the second burn spends the change of the mined first burn and carries its proof
     assert!(proven(&saved_consignment(&a, &asset_id, &ended.txid))[&res.txid]);
     mine_and_refresh(&mut a, &a_online).await;
@@ -682,6 +720,63 @@ async fn burn_end_refuses_failed_ended_and_other_operations() {
 }
 
 #[wasm_bindgen_test]
+async fn burn_end_refuses_deleted_burn() {
+    // the burn spends the two UTXOs of the 600 and 400 units. Failing the burn releases their
+    // reservations and deletion removes only the burn's colorings, so the UTXOs keep their IFA
+    // allocations. The next issuance takes one of them.
+    let (mut wallet, online, asset_id, _) = ifa(3, None).await;
+    let begin = wallet
+        .burn_begin(online.clone(), asset_id.clone(), 700, None, 1, 1, false)
+        .await
+        .unwrap();
+    let idx = begin.batch_transfer_idx.unwrap();
+    let signed = wallet.sign_psbt(begin.psbt, None).unwrap();
+    let tx = Psbt::from_str(&signed).unwrap().extract_tx().unwrap();
+    let txid = tx.compute_txid().to_string();
+    let inputs: Vec<Outpoint> = tx.input.iter().map(|i| i.previous_output.into()).collect();
+    assert!(
+        wallet
+            .fail_transfers(online.clone(), Some(idx), false, false)
+            .await
+            .unwrap()
+    );
+    assert!(wallet.delete_transfers(Some(idx), false).unwrap());
+
+    let other = wallet
+        .issue_asset_ifa(
+            Some(s("OTH")),
+            s("Other"),
+            0,
+            vec![75],
+            vec![],
+            None,
+            false,
+            None,
+            false,
+        )
+        .unwrap()
+        .asset_id;
+    let unspents = wallet.list_unspents(None, false, true).await.unwrap();
+    assert!(unspents.iter().any(|u| {
+        inputs.contains(&u.utxo.outpoint)
+            && u.rgb_allocations
+                .iter()
+                .any(|a| a.asset_id.as_deref() == Some(&other))
+    }));
+
+    assert!(matches!(
+        wallet.burn_end(online.clone(), signed).await,
+        Err(Error::UnknownTransfer { txid: t }) if t == txid
+    ));
+    assert!(wallet.broadcast_txs.is_empty());
+    assert_eq!(
+        wallet.indexer().get_tx_confirmations(&txid).await.unwrap(),
+        None
+    );
+    assert_eq!(balance(&wallet, &other), (75, 75, 75));
+}
+
+#[wasm_bindgen_test]
 async fn burn_begin_reserves_inputs_until_end_or_fail() {
     let (mut wallet, online, asset_id, _) = ifa(5, None).await;
     let inputs = |psbt: &str| -> Vec<Outpoint> {
@@ -743,7 +838,7 @@ async fn ifa_reject_list_burn() {
     let (mut b, b_online) = funded_wallet(schemas(), 5).await;
     let asset_id = issuer
         .issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![1000],
@@ -1001,6 +1096,73 @@ async fn ifa_send_moves_inflation_rights() {
     assert_eq!(inflation_rights(&mut b, &asset_id).await, vec![20, 20]);
 }
 
+#[wasm_bindgen_test]
+async fn ifa_send_recipient_amount_overflow() {
+    let (mut a, a_online, asset_ifa, _) = ifa(3, None).await;
+    let asset_nia = issue(&a, vec![1000]);
+    let (mut b, b_online) =
+        funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]), 3).await;
+    // out-of-band receives: the sender contacts no proxy
+    let mut rids = vec![];
+    for _ in 0..3 {
+        rids.push(invoice(&mut b, &b_online, Assignment::Any, &[]).await);
+    }
+    let rcp = |rid: &str, assignment: Assignment| Recipient {
+        assignment,
+        transport_endpoints: vec![],
+        ..recipient(rid, 0, None, PROXY_URL)
+    };
+
+    for (first, second, overflow) in [
+        (
+            Assignment::Fungible(u64::MAX),
+            Assignment::Fungible(1),
+            true,
+        ),
+        (
+            Assignment::InflationRight(u64::MAX),
+            Assignment::InflationRight(1),
+            true,
+        ),
+        (
+            Assignment::Fungible(u64::MAX),
+            Assignment::InflationRight(1),
+            true,
+        ),
+        // the total is per asset: u64::MAX of IFA and one unit of NIA reach input selection
+        (
+            Assignment::Fungible(u64::MAX - 1),
+            Assignment::InflationRight(1),
+            false,
+        ),
+    ] {
+        let map = HashMap::from([
+            (
+                asset_ifa.clone(),
+                vec![rcp(&rids[0], first), rcp(&rids[1], second)],
+            ),
+            (
+                asset_nia.clone(),
+                vec![rcp(&rids[2], Assignment::Fungible(1))],
+            ),
+        ]);
+        let begin = begin_map(&mut a, &a_online, map.clone(), false).await;
+        let exp = default_send_expiration();
+        let send = a.send(a_online.clone(), map, false, 1, 1, exp, None).await;
+        for result in [begin.map(|_| ()), send.map(|_| ())] {
+            match result {
+                Err(Error::InvalidRecipientData { details }) if overflow => {
+                    assert_eq!(details, "total recipient amount exceeds u64::MAX")
+                }
+                Err(Error::InsufficientAssignments { asset_id, .. }) if !overflow => {
+                    assert_eq!(asset_id, asset_ifa)
+                }
+                r => panic!("overflow {overflow}: {r:?}"),
+            }
+        }
+    }
+}
+
 // Erase the reject list URL from the DB. Only the genesis has it.
 fn forget_reject_list_url(wallet: &Wallet, asset_id: &str) {
     let mut asset: DbAssetActMod = wallet
@@ -1141,7 +1303,7 @@ async fn ifa_send_retry_keeps_only_final_artifacts() {
     let (mut a, a_online, first, _) = ifa(6, Some(url.clone())).await;
     let second = a
         .issue_asset_ifa(
-            s("IFB"),
+            Some(s("IFB")),
             s("Inflatable B"),
             0,
             vec![600, 400],
@@ -1204,11 +1366,159 @@ async fn ifa_send_retry_keeps_only_final_artifacts() {
 }
 
 #[wasm_bindgen_test]
+async fn ifa_reject_list_insufficient_assignments_near_maximum() {
+    let (mut b, b_online) =
+        funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]), 3).await;
+    for (assignment, inflation, name) in [
+        (
+            Assignment::Fungible as fn(u64) -> Assignment,
+            false,
+            "near-max-fungible",
+        ),
+        (Assignment::InflationRight, true, "near-max-inflation"),
+    ] {
+        let url = format!("{REGTEST_HELPER_URL}/reject-list/test/{name}");
+        serve_reject_list(&url, "");
+        let (mut a, a_online) =
+            funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]), 5).await;
+        let amounts = vec![10, u64::MAX - 11];
+        let (fungible, inflation_amounts) = if inflation {
+            (vec![1], amounts)
+        } else {
+            (amounts, vec![1])
+        };
+        let asset_id = a
+            .issue_asset_ifa(
+                Some(s("IFA")),
+                s("Inflatable"),
+                0,
+                fungible,
+                inflation_amounts,
+                Some(url.clone()),
+                false,
+                None,
+                false,
+            )
+            .unwrap()
+            .asset_id;
+        let rejected = opouts_holding(&mut a, &asset_id, &assignment(10))
+            .await
+            .concat();
+        assert_eq!(rejected.len(), 1);
+        serve_reject_list(&url, &rejected[0].to_string());
+        let rid = invoice(&mut b, &b_online, Assignment::Any, &[PROXY_URL]).await;
+        let map = |amount: u64| {
+            HashMap::from([(
+                asset_id.clone(),
+                vec![Recipient {
+                    assignment: assignment(amount),
+                    ..recipient(&rid, 0, None, PROXY_URL)
+                }],
+            )])
+        };
+        let available = AssignmentsCollection {
+            fungible: if inflation { 1 } else { u64::MAX - 11 },
+            inflation: if inflation { u64::MAX - 11 } else { 1 },
+            ..Default::default()
+        };
+        let send = async |w: &mut Wallet, amount: u64| {
+            w.send(
+                a_online.clone(),
+                map(amount),
+                false,
+                1,
+                1,
+                default_send_expiration(),
+                Some(transport_endpoint(PROXY_URL)),
+            )
+            .await
+            .map(|_| ())
+        };
+        // Adding the rejected 10 to u64::MAX - 5 overflows.
+        let begin = begin_map(&mut a, &a_online, map(u64::MAX - 5), false)
+            .await
+            .map(|_| ());
+        let sent = send(&mut a, u64::MAX - 5).await;
+        for result in [begin, sent] {
+            assert!(
+                matches!(&result, Err(Error::InsufficientAssignments { asset_id: id, available: av })
+                    if *id == asset_id && *av == available),
+                "{result:?}"
+            );
+        }
+
+        // The other holdings cover this amount, so the retry succeeds.
+        a.send_begin(
+            a_online.clone(),
+            map(u64::MAX - 11),
+            false,
+            1,
+            1,
+            default_send_expiration(),
+            Some(transport_endpoint(PROXY_URL)),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        send(&mut a, u64::MAX - 11).await.unwrap();
+    }
+}
+
+#[wasm_bindgen_test]
+async fn ifa_reject_list_retry_skips_earlier_rejections() {
+    let url = format!("{REGTEST_HELPER_URL}/reject-list/test/earlier-rejections");
+    serve_reject_list(&url, "");
+    let (mut a, a_online) =
+        funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]), 6).await;
+    let (mut b, b_online) =
+        funded_wallet(wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]), 1).await;
+    let asset_id = a
+        .issue_asset_ifa(
+            Some(s("IFA")),
+            s("Inflatable"),
+            0,
+            vec![5, 6, 10, 20],
+            vec![1],
+            Some(url.clone()),
+            false,
+            None,
+            false,
+        )
+        .unwrap()
+        .asset_id;
+    let mut list = vec![];
+    for amount in [10, 20] {
+        let opouts = opouts_holding(&mut a, &asset_id, &Assignment::Fungible(amount))
+            .await
+            .concat();
+        assert_eq!(opouts.len(), 1);
+        list.push(opouts[0].to_string());
+    }
+    serve_reject_list(&url, &list.join("\n"));
+    let rid = invoice(&mut b, &b_online, Assignment::Any, &[PROXY_URL]).await;
+    let map = HashMap::from([(asset_id.clone(), vec![recipient(&rid, 12, None, PROXY_URL)])]);
+
+    // This retry rejects the 20. The 10 rejected earlier does not count.
+    let result = begin_map(&mut a, &a_online, map, false).await;
+    let available = AssignmentsCollection {
+        fungible: 11,
+        inflation: 1,
+        ..Default::default()
+    };
+    assert!(
+        matches!(&result, Err(Error::InsufficientAssignments { asset_id: id, available: av })
+            if *id == asset_id && *av == available),
+        "{result:?}"
+    );
+}
+
+#[wasm_bindgen_test]
 async fn inflate_and_burn_are_atomic() {
     let (mut wallet, online, asset_id, _) = ifa(6, None).await;
     assert_no_partial_change(&mut wallet, "issue_asset_ifa", 0, async |w| {
         w.issue_asset_ifa(
-            s("IFA"),
+            Some(s("IFA")),
             s("Inflatable"),
             0,
             vec![600, 400],
@@ -1507,15 +1817,15 @@ async fn inflate_begin_end() {
 }
 
 #[wasm_bindgen_test]
-async fn inflate_dry_run_end_saves_transfer() {
+async fn inflate_end_has_no_expiration() {
     let (mut wallet, online, asset_id, _) = ifa(5, None).await;
     let begin = wallet
-        .inflate_begin(online.clone(), asset_id.clone(), vec![50], 1, 1, true)
+        .inflate_begin(online.clone(), asset_id.clone(), vec![50], 1, 1, false)
         .await
         .unwrap();
     let signed = wallet.sign_psbt(begin.psbt, None).unwrap();
 
-    // a dry run has no expiration
+    // an inflation has no expiration
     js_sys::eval("globalThis.realDateNow = Date.now; Date.now = () => realDateNow() + 7200000")
         .unwrap();
     let res = wallet.inflate_end(online.clone(), signed).await;

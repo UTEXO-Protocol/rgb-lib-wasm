@@ -27,17 +27,6 @@ pub struct ColoringInfo {
 /// Map of contract ID and list of its beneficiaries
 pub type AssetBeneficiariesMap = BTreeMap<ContractId, Vec<BuilderSeal<GraphSeal>>>;
 
-/// Roll back to the checkpoint on drop, also when the caller drops the future.
-struct RollbackOnDrop<'a>(&'a Wallet, Option<SharedCheckpoint>);
-
-impl Drop for RollbackOnDrop<'_> {
-    fn drop(&mut self) {
-        if let Some(cp) = self.1.take() {
-            self.0.rollback_shared(cp);
-        }
-    }
-}
-
 impl Wallet {
     /// Return all contract IDs currently held in the RGB stock.
     pub(crate) fn rgb_contract_ids(&self) -> Result<Vec<ContractId>, Error> {
@@ -250,8 +239,7 @@ impl Wallet {
         let witness_txid = psbt.get_txid();
 
         // declare before the runtime: the runtime must hand its stock back first
-        let cp = self.shared_checkpoint("color_psbt_and_consume");
-        let mut rollback = RollbackOnDrop(self, Some(cp));
+        let mut rollback = self.rollback_on_drop(self.shared_checkpoint("color_psbt_and_consume"));
         let mut runtime = self.rgb_runtime()?;
         runtime.consume_fascia(fascia, None)?;
         fault_point("color_psbt_and_consume")?;
@@ -285,7 +273,7 @@ impl Wallet {
         }
         drop(runtime);
         // a dropped save may have committed, so it keeps the state
-        let cp = rollback.1.take();
+        let cp = rollback.cp.take();
         if let Err(e) = self.flush().await {
             if let Some(cp) = cp {
                 self.rollback_shared(cp);
@@ -429,11 +417,10 @@ impl Wallet {
             }
             AssetSchema::Ifa => {
                 let contract = runtime.contract_wrapper::<InflatableFungibleAsset>(contract_id)?;
-                let spec = contract.spec();
-                let ticker = spec.ticker().to_string();
-                let name = spec.name().to_string();
-                let details = spec.details().map(|d| d.to_string());
-                let precision = spec.precision.into();
+                let ticker = contract.ticker().map(|t| t.to_string());
+                let name = contract.name().to_string();
+                let details = contract.details().map(|d| d.to_string());
+                let precision = contract.precision().into();
                 let media_idx = self.terms_media_idx(contract.contract_terms().media)?;
                 let initial_supply = contract.total_issued_supply().into();
                 let max_supply = contract.max_supply().into();
@@ -451,7 +438,7 @@ impl Wallet {
                 LocalAssetData {
                     name,
                     precision,
-                    ticker: Some(ticker),
+                    ticker,
                     details,
                     media_idx,
                     initial_supply,
@@ -470,7 +457,7 @@ impl Wallet {
                 LocalAssetData {
                     name: contract.name().to_string(),
                     precision: contract.precision().into(),
-                    ticker: Some(contract.ticker().to_string()),
+                    ticker: contract.ticker().map(|t| t.to_string()),
                     details: contract.details().map(|d| d.to_string()),
                     media_idx,
                     initial_supply: 0,
@@ -546,7 +533,8 @@ impl Wallet {
         Ok(())
     }
 
-    /// Create consignments for a PSBT created with the [`send_begin`](Wallet::send_begin) method.
+    /// Create consignments for a PSBT that [`send_begin`](Wallet::send_begin) prepared without a dry
+    /// run. A dry-run PSBT gives [`Error::UnknownTransfer`].
     ///
     /// <div class="warning">This method is meant for special usage and is normally not needed, use
     /// it only if you know what you're doing</div>
@@ -570,6 +558,8 @@ impl Wallet {
 
     /// Complete a donation send with a DB update only. This also broadcasts the transaction and
     /// updates BDK and the UTXOs.
+    ///
+    /// A PSBT from a dry-run begin gives [`Error::UnknownTransfer`].
     ///
     /// <div class="warning">This method is meant for special usage and is normally not needed, use
     /// it only if you know what you're doing</div>

@@ -102,9 +102,9 @@ pub(crate) const SCHEMA_ID_UDA: &str =
 pub(crate) const SCHEMA_ID_CFA: &str =
     "rgb:sch:JgqK5hJX9YBT4osCV7VcW_iLTcA5csUCnLzvaKTTrNY#mars-house-friend";
 pub(crate) const SCHEMA_ID_IFA: &str =
-    "rgb:sch:A2n9kPNWtXUqwQJyXfY8yGHKyEPZgvrNYYYPGhXawOk#graph-salute-retro";
+    "rgb:sch:pzjhMFcEPBzr5KymL8lclUhGUyRiPdKY65~LVaqlPCA#charlie-europe-cliff";
 pub(crate) const SCHEMA_ID_BFA: &str =
-    "rgb:sch:3I0xZVEQnQxYVk7vDnh5uNtQyUfsmThw6dX9n_Gvb5o#mama-swing-album";
+    "rgb:sch:8bXZ1WTxWbsiG6iaHXJppEOlTPV46BWbtyc4mHCOBIk#british-organic-hippie";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct LocalAssetData {
@@ -631,8 +631,8 @@ impl AssetNIA {
 pub struct AssetIFA {
     /// ID of the asset
     pub asset_id: String,
-    /// Ticker of the asset
-    pub ticker: String,
+    /// Ticker of the asset, if any
+    pub ticker: Option<String>,
     /// Name of the asset
     pub name: String,
     /// Details of the asset
@@ -697,7 +697,7 @@ impl AssetIFA {
             .unwrap();
         Ok(AssetIFA {
             asset_id: asset.id.clone(),
-            ticker: asset.ticker.clone().unwrap(),
+            ticker: asset.ticker.clone(),
             name: asset.name.clone(),
             details: asset.details.clone(),
             precision: asset.precision,
@@ -719,8 +719,8 @@ impl AssetIFA {
 pub struct AssetBFA {
     /// ID of the asset
     pub asset_id: String,
-    /// Ticker of the asset
-    pub ticker: String,
+    /// Ticker of the asset, if any
+    pub ticker: Option<String>,
     /// Name of the asset
     pub name: String,
     /// Details of the asset
@@ -780,7 +780,7 @@ impl AssetBFA {
             .map_or(0, |s| s.parse::<u64>().unwrap());
         Ok(AssetBFA {
             asset_id: asset.id.clone(),
-            ticker: asset.ticker.clone().unwrap(),
+            ticker: asset.ticker.clone(),
             name: asset.name.clone(),
             details: asset.details.clone(),
             precision: asset.precision,
@@ -1123,8 +1123,8 @@ pub struct PsbtInspection {
     pub total_input_sat: u64,
     /// Total output amount in satoshis
     pub total_output_sat: u64,
-    /// Calculated fee in satoshis
-    pub fee_sat: u64,
+    /// Fee in satoshis, `None` if the outputs exceed the inputs
+    pub fee_sat: Option<u64>,
     /// Number of signatures present
     pub signature_count: u16,
     /// Transaction size in virtual bytes
@@ -1215,7 +1215,8 @@ pub struct Transfer {
     pub sender_transport_endpoint: Option<String>,
     /// Invoice string of the incoming transfer
     pub invoice_string: Option<String>,
-    /// Unsigned PSBT (BIP-174 bytes) produced by the `_begin` step, when available
+    /// Unsigned PSBT (BIP-174 bytes) that the `_begin` step saved: None for incoming transfers and
+    /// issuances. A dry-run begin saves nothing.
     #[serde(serialize_with = "serialize_opt_bytes")]
     pub psbt: Option<Vec<u8>>,
     /// Hex-encoded 32-byte reason of a burn transfer, if any
@@ -3040,6 +3041,8 @@ impl Wallet {
     /// Issue a new RGB IFA asset with the provided `ticker`, `name`, `precision`, `amounts`,
     /// and `inflation_amounts`, then return it.
     ///
+    /// The `ticker` is optional. It has 1 to 16 Unicode characters.
+    ///
     /// At least 1 amount needs to be provided and the sum of all amounts cannot exceed the maximum
     /// `u64` value.
     ///
@@ -3061,7 +3064,7 @@ impl Wallet {
     #[allow(clippy::too_many_arguments)]
     pub fn issue_asset_ifa(
         &self,
-        ticker: String,
+        ticker: Option<String>,
         name: String,
         precision: u8,
         amounts: Vec<u64>,
@@ -3089,7 +3092,7 @@ impl Wallet {
     #[allow(clippy::too_many_arguments)]
     fn _issue_asset_ifa(
         &self,
-        ticker: String,
+        ticker: Option<String>,
         name: String,
         precision: u8,
         amounts: Vec<u64>,
@@ -3101,7 +3104,7 @@ impl Wallet {
     ) -> Result<AssetIFA, Error> {
         info!(
             self.logger,
-            "Issuing IFA asset with ticker '{}' name '{}' precision '{}' amounts '{:?}' inflation amounts {:?}...",
+            "Issuing IFA asset with ticker '{:?}' name '{}' precision '{}' amounts '{:?}' inflation amounts {:?}...",
             ticker,
             name,
             precision,
@@ -3137,13 +3140,11 @@ impl Wallet {
         let created_at = now().unix_timestamp();
         let text = RicardianContract::default();
         let terms = self.new_asset_terms(text, None);
-        let details = None;
-        let spec = AssetSpec {
-            ticker: self._check_ticker(ticker.clone())?,
-            name: self._check_name(name.clone())?,
-            details,
-            precision: self._check_precision(precision)?,
-        };
+        let details: Option<Details> = None;
+        let ifa_ticker = ticker
+            .clone()
+            .map(|t| self._check_unicode_ticker(t))
+            .transpose()?;
 
         let mut runtime = self.rgb_runtime()?;
         let mut builder = ContractBuilder::with(
@@ -3151,14 +3152,26 @@ impl Wallet {
             InflatableFungibleAsset::schema_rules(),
             self.chain_net(),
         )
-        .add_global_state("spec", spec.clone())
-        .expect("invalid spec")
+        .add_global_state("name", self._check_name(name.clone())?)
+        .expect("invalid name")
+        .add_global_state("precision", self._check_precision(precision)?)
+        .expect("invalid precision")
         .add_global_state("terms", terms)
         .expect("invalid terms")
         .add_global_state(RGB_GLOBAL_ISSUED_SUPPLY, Amount::from(settled))
         .expect("invalid issuedSupply")
         .add_global_state("maxSupply", Amount::from(max_supply))
         .expect("invalid maxSupply");
+        if let Some(ifa_ticker) = ifa_ticker {
+            builder = builder
+                .add_global_state("ticker", ifa_ticker)
+                .expect("invalid ticker");
+        }
+        if let Some(details) = &details {
+            builder = builder
+                .add_global_state("details", details.clone())
+                .expect("invalid details");
+        }
         if let Some(reject_list_url) = &reject_list_url {
             builder = builder
                 .add_global_state(
@@ -3231,8 +3244,8 @@ impl Wallet {
         let asset_data = LocalAssetData {
             name,
             precision,
-            ticker: Some(ticker),
-            details: spec.details().map(|d| d.to_string()),
+            ticker,
+            details: details.map(|d| d.to_string()),
             media_idx: None,
             initial_supply: settled,
             max_supply: Some(max_supply),
@@ -3309,6 +3322,8 @@ impl Wallet {
     /// Issue a new RGB BFA asset with the provided `ticker`, `name`, `precision` and
     /// `mint_rights`, then return it.
     ///
+    /// The `ticker` is optional. It has 1 to 16 Unicode characters.
+    ///
     /// The asset is bridged from the bridge contract at `contract_address` on the EVM chain with
     /// the given `chain_id`. The optional `reject_list_address` is a reject list contract on the
     /// same chain.
@@ -3327,7 +3342,7 @@ impl Wallet {
     #[allow(clippy::too_many_arguments)]
     pub fn issue_asset_bfa(
         &self,
-        ticker: String,
+        ticker: Option<String>,
         name: String,
         precision: u8,
         mint_rights: u8,
@@ -3357,7 +3372,7 @@ impl Wallet {
     #[allow(clippy::too_many_arguments)]
     fn _issue_asset_bfa(
         &self,
-        ticker: String,
+        ticker: Option<String>,
         name: String,
         precision: u8,
         mint_rights: u8,
@@ -3370,7 +3385,7 @@ impl Wallet {
     ) -> Result<AssetBFA, Error> {
         info!(
             self.logger,
-            "Issuing BFA asset with ticker '{}' name '{}' precision '{}' mint rights '{}'...",
+            "Issuing BFA asset with ticker '{:?}' name '{}' precision '{}' mint rights '{}'...",
             ticker,
             name,
             precision,
@@ -3402,7 +3417,10 @@ impl Wallet {
         let created_at = now().unix_timestamp();
         let text = RicardianContract::default();
         let terms = self.new_asset_terms(text, None);
-        let bfa_ticker = self._check_unicode_ticker(ticker.clone())?;
+        let bfa_ticker = ticker
+            .clone()
+            .map(|t| self._check_unicode_ticker(t))
+            .transpose()?;
         let bridge_location = BridgeLocation::Evm(EvmContract {
             chain_id,
             address: self._check_contract_address(contract_address)?,
@@ -3415,8 +3433,6 @@ impl Wallet {
             BridgedFungibleAsset::schema_rules(),
             self.chain_net(),
         )
-        .add_global_state("ticker", bfa_ticker)
-        .expect("invalid ticker")
         .add_global_state("name", bfa_name)
         .expect("invalid name")
         .add_global_state("precision", bfa_precision)
@@ -3425,6 +3441,11 @@ impl Wallet {
         .expect("invalid terms")
         .add_global_state(RGB_GLOBAL_BRIDGE_LOCATION, bridge_location.clone())
         .expect("invalid bridgeLocation");
+        if let Some(bfa_ticker) = bfa_ticker {
+            builder = builder
+                .add_global_state("ticker", bfa_ticker)
+                .expect("invalid ticker");
+        }
         let reject_list = reject_list_address
             .map(|address| {
                 Ok::<_, Error>(RejectListLocation::Evm(EvmContract {
@@ -3477,7 +3498,7 @@ impl Wallet {
         let asset_data = LocalAssetData {
             name,
             precision,
-            ticker: Some(ticker),
+            ticker,
             details: None,
             media_idx: None,
             initial_supply: 0,
@@ -3590,6 +3611,23 @@ impl Wallet {
     pub fn inspect_psbt(&self, psbt: String) -> Result<PsbtInspection, Error> {
         info!(self.logger, "Inspecting PSBT...");
         let psbt = Psbt::from_str(&psbt)?;
+        let validate_amount = |total: BdkAmount, amount: BdkAmount| {
+            if amount > BdkAmount::MAX_MONEY || total + amount > BdkAmount::MAX_MONEY {
+                return Err(Error::InvalidPsbt {
+                    details: s!("input/output amounts and totals must not exceed MAX_MONEY"),
+                });
+            }
+            Ok(total + amount)
+        };
+        psbt.inputs
+            .iter()
+            .filter_map(|input| input.witness_utxo.as_ref().map(|utxo| utxo.value))
+            .try_fold(BdkAmount::ZERO, validate_amount)?;
+        psbt.unsigned_tx
+            .output
+            .iter()
+            .map(|output| output.value)
+            .try_fold(BdkAmount::ZERO, validate_amount)?;
 
         let mut inputs = Vec::new();
         let mut total_input_sat = 0u64;
@@ -3660,7 +3698,7 @@ impl Wallet {
             outputs,
             total_input_sat,
             total_output_sat,
-            fee_sat: total_input_sat.saturating_sub(total_output_sat),
+            fee_sat: total_input_sat.checked_sub(total_output_sat),
             signature_count,
             size_vbytes: psbt.unsigned_tx.vsize() as u64,
         };
@@ -3676,6 +3714,14 @@ impl Wallet {
     /// scripts push, like the lock of a BFA mint, are not confirmed.
     ///
     /// A fascia has to disclose every transition its bundles commit to.
+    ///
+    /// The allocations the transitions spend come from the wallet: an input that is not allocated
+    /// in it, or that the bundle does not spend, is an error, as is an allocation of a contract the
+    /// fascia has no bundle for on an output the PSBT spends, which would be lost.
+    ///
+    /// An output on a spent outpoint is not the wallet's (`is_ours`), also if the PSBT spends it.
+    /// The wallet learns of spends from its own broadcasts and from outputs that a sync first
+    /// records. A spend made elsewhere of a known outpoint still reports it as the wallet's.
     ///
     /// A fascia longer than `max_fascia_size` bytes gives [`Error::FileTooLarge`], and a fascia
     /// with more than `max_bundles` bundles gives [`Error::RgbInspection`].
@@ -3715,19 +3761,24 @@ impl Wallet {
             .iter()
             .map(|input| input.previous_output)
             .collect();
+        // A TXO that does not exist yet is still the wallet's.
         let is_revealed_seal_ours = |txid: TxPtr, vout: u32| -> bool {
-            if txid == TxPtr::WitnessTx {
-                psbt.unsigned_tx
+            match txid {
+                TxPtr::WitnessTx => psbt
+                    .unsigned_tx
                     .output
                     .get(vout as usize)
                     .map(|output| self.bdk_wallet.is_mine(output.script_pubkey.clone()))
-                    .unwrap_or(false)
-            } else {
-                let outpoint = Outpoint {
-                    txid: txid.to_string(),
-                    vout,
-                };
-                self.database.get_txo(&outpoint).unwrap_or(None).is_some()
+                    .unwrap_or(false),
+                TxPtr::Txid(txid) => {
+                    let outpoint = OutPoint::new(txid, vout);
+                    !prev_outputs.contains(&outpoint)
+                        && self
+                            .database
+                            .get_txo(&outpoint.into())
+                            .unwrap_or(None)
+                            .is_some_and(|txo| !txo.spent)
+                }
             }
         };
         let inspection = fascia_inspection(
@@ -3740,21 +3791,19 @@ impl Wallet {
                 // they carry, which the validation scripts read
                 let mut stock_inputs = HashMap::new();
                 let mut stock_states = HashMap::new();
-                if let Ok(ass_map) =
-                    runtime.contract_assignments_for(contract_id, prev_outputs.iter().copied())
-                {
-                    for (explicit_seal, opout_state_map) in ass_map {
-                        let outpoint = explicit_seal.to_outpoint();
-                        for (opout, state) in opout_state_map {
-                            let assignment = Assignment::from_opout_and_state(opout, &state);
-                            stock_inputs.insert(opout, (outpoint, assignment));
-                            let state = match state {
-                                AllocatedState::Void => RevealedState::Void,
-                                AllocatedState::Amount(value) => RevealedState::Fungible(value),
-                                AllocatedState::Data(data) => RevealedState::Structured(data),
-                            };
-                            stock_states.insert(opout, state);
-                        }
+                let ass_map =
+                    runtime.contract_assignments_for(contract_id, prev_outputs.iter().copied())?;
+                for (explicit_seal, opout_state_map) in ass_map {
+                    let outpoint = explicit_seal.to_outpoint();
+                    for (opout, state) in opout_state_map {
+                        let assignment = Assignment::from_opout_and_state(opout, &state);
+                        stock_inputs.insert(opout, (outpoint, assignment));
+                        let state = match state {
+                            AllocatedState::Void => RevealedState::Void,
+                            AllocatedState::Amount(value) => RevealedState::Fungible(value),
+                            AllocatedState::Data(data) => RevealedState::Structured(data),
+                        };
+                        stock_states.insert(opout, state);
                     }
                 }
 
@@ -3770,7 +3819,9 @@ impl Wallet {
                             .as_store()
                             .seal_of_secret(*seal)
                             .unwrap_or(None)
-                            .is_some(),
+                            .is_some_and(|seal| {
+                                is_revealed_seal_ours(seal.txid, seal.vout.into_u32())
+                            }),
                     })
                 };
                 let mut operation = bundle_info(
@@ -3823,6 +3874,32 @@ impl Wallet {
                 Ok(operation)
             },
         )?;
+
+        // report an invalid PSBT commitment before checking for missing bundles
+        let missing_in_fascia: Vec<_> = runtime
+            .assignments_by_contract(prev_outputs.iter().copied())?
+            .into_iter()
+            .filter(|(contract_id, assignments)| {
+                !assignments.is_empty() && !fascia.bundles().contains_key(contract_id)
+            })
+            .map(|(contract_id, assignments)| {
+                let outpoints: BTreeSet<_> = assignments
+                    .keys()
+                    .map(|explicit_seal| explicit_seal.to_outpoint().to_string())
+                    .collect();
+                format!("{contract_id} on {outpoints:?}")
+            })
+            .collect();
+        if !missing_in_fascia.is_empty() {
+            return Err(Error::RgbInspection {
+                details: format!(
+                    "stock contains allocations of {} contract(s) the fascia has no bundle for, \
+                     which would be lost: {}",
+                    missing_in_fascia.len(),
+                    missing_in_fascia.join(", "),
+                ),
+            });
+        }
         info!(self.logger, "Fascia inspection completed");
         Ok(inspection)
     }
@@ -5740,6 +5817,32 @@ pub(crate) struct SharedCheckpoint {
     media_len: usize,
 }
 
+/// Roll back to the checkpoint on drop, also when the caller drops the future.
+pub(crate) struct RollbackOnDrop<C: Into<SharedCheckpoint>> {
+    database: Arc<RgbLibDb>,
+    rgb_stock: Rc<RefCell<Option<crate::utils::MemStock>>>,
+    pub(crate) cp: Option<C>,
+}
+
+impl<C: Into<SharedCheckpoint>> Drop for RollbackOnDrop<C> {
+    fn drop(&mut self) {
+        if let Some(cp) = self.cp.take() {
+            let cp = cp.into();
+            self.database.restore(cp.database);
+            *self.rgb_stock.borrow_mut() = cp.stock.map(Stock::with);
+        }
+    }
+}
+
+impl RollbackOnDrop<Checkpoint> {
+    /// Stop the guard and give back its checkpoint.
+    pub(crate) fn disarm(mut self) -> Checkpoint {
+        self.cp
+            .take()
+            .expect("the guard holds its checkpoint until disarm")
+    }
+}
+
 /// The wallet state an operation can change, restored when the operation fails.
 pub(crate) struct Checkpoint {
     shared: SharedCheckpoint,
@@ -5755,6 +5858,12 @@ pub(crate) struct Checkpoint {
     pending_mint_locks: HashMap<String, PendingMintLocks>,
     #[cfg(feature = "esplora")]
     releases: usize,
+}
+
+impl From<Checkpoint> for SharedCheckpoint {
+    fn from(cp: Checkpoint) -> Self {
+        cp.shared
+    }
 }
 
 pub(crate) fn idb_key_for(wallet_dir: &Path) -> String {
@@ -6021,6 +6130,14 @@ impl Wallet {
             pending_mint_locks: self.pending_mint_locks.clone(),
             #[cfg(feature = "esplora")]
             releases: self.pending_releases.len(),
+        }
+    }
+
+    pub(crate) fn rollback_on_drop<C: Into<SharedCheckpoint>>(&self, cp: C) -> RollbackOnDrop<C> {
+        RollbackOnDrop {
+            database: self.database.clone(),
+            rgb_stock: self.rgb_stock.clone(),
+            cp: Some(cp),
         }
     }
 
@@ -7757,7 +7874,7 @@ mod receive_expiration_tests {
             .asset_id;
         let ifa = wallet
             .issue_asset_ifa(
-                s!("IFA"),
+                Some(s!("IFA")),
                 s!("Ifa"),
                 0,
                 vec![100],
@@ -7771,7 +7888,7 @@ mod receive_expiration_tests {
             .asset_id;
         let bfa = wallet
             .issue_asset_bfa(
-                s!("BFA"),
+                Some(s!("BFA")),
                 s!("Bfa"),
                 0,
                 1,
@@ -7992,8 +8109,12 @@ mod available_allocations_tests {
 mod inspect_psbt_tests {
     //! Expected values come from rgb-lib inspect_psbt at 4d87b372.
     use super::*;
-    use bdk_wallet::bitcoin::{TapLeafHash, hashes::Hash};
+    use bdk_wallet::bitcoin::{
+        TapLeafHash, TxIn, absolute::LockTime, hashes::Hash, transaction::Version,
+    };
     use serde_json::Value;
+
+    const MAX_MONEY_ERR: &str = "input/output amounts and totals must not exceed MAX_MONEY";
 
     macro_rules! fixture {
         ($name:literal) => {
@@ -8007,6 +8128,24 @@ mod inspect_psbt_tests {
 
     fn wallet(keys: &str) -> Wallet {
         test_wallet::make_test_wallet_with_singlesig_keys(serde_json::from_str(keys).unwrap())
+    }
+
+    fn psbt_with_amounts(input_amounts: [u64; 2], output_amounts: [u64; 2]) -> Psbt {
+        let txout = |amount| TxOut {
+            value: BdkAmount::from_sat(amount),
+            script_pubkey: ScriptBuf::new(),
+        };
+        let mut psbt = Psbt::from_unsigned_tx(BdkTransaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn::default(); input_amounts.len()],
+            output: output_amounts.into_iter().map(txout).collect(),
+        })
+        .unwrap();
+        for (input, amount) in psbt.inputs.iter_mut().zip(input_amounts) {
+            input.witness_utxo = Some(txout(amount));
+        }
+        psbt
     }
 
     fn matches_rgb_lib(w: &Wallet, psbt: &str, expected: &str) -> PsbtInspection {
@@ -8065,7 +8204,7 @@ mod inspect_psbt_tests {
     #[test]
     fn edge_matches_rgb_lib() {
         let w = wallet(fixture!("psbt_keys_taproot.json"));
-        // a foreign input, an output without address, outputs above inputs (fee 0)
+        // a foreign input, an output without address, outputs above inputs (no fee)
         matches_rgb_lib(&w, fixture!("psbt_edge.psbt"), fixture!("psbt_edge.json"));
     }
 
@@ -8082,6 +8221,62 @@ mod inspect_psbt_tests {
             matches!(&res, Err(Error::PsbtInspection { details }) if details == "cannot inspect non-segwit PSBT"),
             "{res:?}"
         );
+    }
+
+    #[test]
+    fn inspect_psbt_invalid_amounts() {
+        let w = wallet(fixture!("psbt_keys_taproot.json"));
+        let max = BdkAmount::MAX_MONEY.to_sat();
+        for (i, (inputs, outputs)) in [
+            ([max + 1, 0], [1, 1]),
+            ([1, 1], [max + 1, 0]),
+            ([max, 1], [1, 1]),
+            ([1, 1], [max, 1]),
+            ([u64::MAX, 1], [1, 1]),
+            ([1, 1], [u64::MAX, 1]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let res = w.inspect_psbt(psbt_with_amounts(inputs, outputs).to_string());
+            assert!(
+                matches!(&res, Err(Error::InvalidPsbt { details }) if details == MAX_MONEY_ERR),
+                "case {i}: {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_psbt_maximum_total_amount() {
+        let w = wallet(fixture!("psbt_keys_taproot.json"));
+        let max = BdkAmount::MAX_MONEY.to_sat();
+        let psbt = psbt_with_amounts([max - 1, 1], [max - 2, 1]);
+        let res = w.inspect_psbt(psbt.to_string()).unwrap();
+        assert_eq!(res.total_input_sat, max);
+        assert_eq!(res.total_output_sat, max - 1);
+        assert_eq!(res.fee_sat, Some(1));
+
+        // one amount and one total of exactly MAX_MONEY on each side
+        let psbt = psbt_with_amounts([max, 0], [0, max]);
+        let res = w.inspect_psbt(psbt.to_string()).unwrap();
+        assert_eq!(res.total_input_sat, max);
+        assert_eq!(res.total_output_sat, max);
+        assert_eq!(res.fee_sat, Some(0));
+    }
+
+    #[test]
+    fn inspect_psbt_bounds_before_segwit_check() {
+        let w = wallet(fixture!("psbt_keys_taproot.json"));
+        let max = BdkAmount::MAX_MONEY.to_sat();
+        for (inputs, outputs) in [([1, max + 1], [1, 1]), ([1, 1], [max + 1, 0])] {
+            let mut psbt = psbt_with_amounts(inputs, outputs);
+            psbt.inputs[0].witness_utxo = None;
+            let res = w.inspect_psbt(psbt.to_string());
+            assert!(
+                matches!(&res, Err(Error::InvalidPsbt { details }) if details == MAX_MONEY_ERR),
+                "{res:?}"
+            );
+        }
     }
 }
 
@@ -8184,7 +8379,7 @@ pub(crate) mod export_contract_tests {
         let wallet = six_txo_wallet();
         let ifa = wallet
             .issue_asset_ifa(
-                s!("IFA"),
+                Some(s!("IFA")),
                 s!("Ifa"),
                 0,
                 amounts.clone(),
@@ -8217,7 +8412,7 @@ pub(crate) mod export_contract_tests {
         let wallet = exporting_wallet();
         let ifa = wallet
             .issue_asset_ifa(
-                s!("IFA"),
+                Some(s!("IFA")),
                 s!("Ifa"),
                 0,
                 vec![],
@@ -8313,10 +8508,11 @@ pub(crate) mod export_contract_tests {
         let nia = wallet
             .issue_asset_nia(s!("NIA"), s!("Nia"), 0, vec![100])
             .unwrap();
+        let t16 = "₿tc".repeat(5) + "₿";
         set_media(&mut wallet, b"ifa media");
         let ifa = wallet
             .issue_asset_ifa(
-                s!("IFA"),
+                Some(t16.clone()),
                 s!("Ifa"),
                 0,
                 vec![100],
@@ -8330,7 +8526,7 @@ pub(crate) mod export_contract_tests {
         set_media(&mut wallet, b"bfa media");
         let bfa = wallet
             .issue_asset_bfa(
-                s!("BFA"),
+                Some(t16.clone()),
                 s!("Bfa"),
                 0,
                 1,
@@ -8355,6 +8551,36 @@ pub(crate) mod export_contract_tests {
         assert_eq!(exported.media, vec![b"bfa media".to_vec()]);
         let exported = assert_exported(&wallet, &no_media.asset_id, AssetSchema::Nia);
         assert!(exported.media.is_empty());
+
+        let receiver = exporting_wallet();
+        for (asset_id, ticker) in [(ifa.asset_id, ifa.ticker), (bfa.asset_id, bfa.ticker)] {
+            assert_eq!(ticker.as_ref(), Some(&t16));
+            let exported = wallet.export_contract(asset_id.clone()).unwrap();
+            receiver
+                .import_contract(&exported.contract, exported.media)
+                .unwrap();
+            assert_eq!(
+                receiver.get_asset_metadata(asset_id).unwrap().ticker,
+                ticker
+            );
+        }
+    }
+
+    #[cfg(feature = "esplora")]
+    #[test]
+    fn import_rgb_lib_contracts_without_ticker() {
+        let wallet = exporting_wallet();
+        for contract in [
+            &include_bytes!("../../tests/fixtures/inspection/issuance_ifa_no_ticker.rgbc")[..],
+            &include_bytes!("../../tests/fixtures/inspection/issuance_bfa_no_ticker.rgbc")[..],
+        ] {
+            wallet.import_contract(contract, vec![]).unwrap();
+            let asset_id = Contract::load(contract).unwrap().contract_id().to_string();
+            let metadata = wallet.get_asset_metadata(asset_id).unwrap();
+            assert_eq!(metadata.ticker, None);
+            assert_eq!(metadata.name, "asset name");
+            assert_eq!(metadata.precision, 7);
+        }
     }
 
     #[cfg(feature = "esplora")]

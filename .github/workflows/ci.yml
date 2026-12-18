@@ -95,6 +95,7 @@ jobs:
           if printf '%s\n' "$API" | grep -nwE 'any'; then echo "::error::any in the generated types"; fail=1; fi
           if printf '%s\n' "$SIGS" | grep -nE '[(,] *[a-z][a-z0-9]*(_[a-z0-9]+)+\??:'; then echo "::error::snake_case parameter"; fail=1; fi
           if printf '%s\n' "$SIGS" | grep -nE '[(,] *(network|bitcoinNetwork|witnessVersion|encryption)\??: string\b'; then echo "::error::enum parameter typed string"; fail=1; fi
+          if printf '%s\n' "$SIGS" | grep -nF 'number[]'; then echo "::error::byte parameter typed number[]"; fail=1; fi
           for check in 'WalletDataInput|maxAllocationsPerUtxo: number | bigint;' 'WalletData|maxAllocationsPerUtxo: number;' \
               'SinglesigKeysInput|vanillaKeychain: number | bigint | null;' 'SinglesigKeys|vanillaKeychain: number | null;'; do
             name=${check%%|*}; field=${check#*|}
@@ -170,6 +171,8 @@ jobs:
       - name: Start regtest services
         working-directory: tests
         run: |
+          # Host port 50004 is in the ephemeral range. Reserve it, so that no outgoing connection holds it.
+          sudo sysctl -w net.ipv4.ip_local_reserved_ports=50004
           docker compose -f docker-compose.ci.yml up -d
           echo "Waiting for regtest-helper..."
           for i in $(seq 1 60); do

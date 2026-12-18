@@ -421,7 +421,9 @@ pub fn restore_keys(
 /// Restore an encrypted backup into `dataDir`. Open the wallet with `Wallet.load`.
 #[wasm_bindgen(js_name = "restoreBackup")]
 pub async fn restore_backup(
-    #[wasm_bindgen(js_name = "backupBytes")] backup_bytes: Vec<u8>,
+    #[wasm_bindgen(js_name = "backupBytes", unchecked_param_type = "Uint8Array")] backup_bytes: Vec<
+        u8,
+    >,
     password: String,
     #[wasm_bindgen(js_name = "dataDir")] data_dir: String,
 ) -> Result<(), JsValue> {
@@ -601,7 +603,7 @@ impl WasmWallet {
     #[allow(clippy::too_many_arguments)]
     pub fn issue_asset_ifa(
         &self,
-        ticker: &str,
+        ticker: Option<String>,
         name: &str,
         #[wasm_bindgen(unchecked_param_type = "number")] precision: JsValue,
         #[wasm_bindgen(unchecked_param_type = "(bigint | number)[]")] amounts: JsValue,
@@ -622,7 +624,7 @@ impl WasmWallet {
             .inner
             .borrow()
             .issue_asset_ifa(
-                ticker.to_string(),
+                ticker,
                 name.to_string(),
                 precision,
                 amounts,
@@ -646,7 +648,7 @@ impl WasmWallet {
     #[allow(clippy::too_many_arguments)]
     pub fn issue_asset_bfa(
         &self,
-        ticker: &str,
+        ticker: Option<String>,
         name: &str,
         #[wasm_bindgen(unchecked_param_type = "number")] precision: JsValue,
         #[wasm_bindgen(js_name = "mintRights", unchecked_param_type = "number")]
@@ -666,7 +668,7 @@ impl WasmWallet {
             .inner
             .borrow()
             .issue_asset_bfa(
-                ticker.to_string(),
+                ticker,
                 name.to_string(),
                 precision,
                 mint_rights,
@@ -740,7 +742,7 @@ impl WasmWallet {
     #[wasm_bindgen(js_name = "importContract")]
     pub fn import_contract(
         &self,
-        contract: &[u8],
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array")] contract: &[u8],
         media: Vec<js_sys::Uint8Array>,
     ) -> Result<(), JsValue> {
         let media = media.iter().map(|m| m.to_vec()).collect();
@@ -899,7 +901,7 @@ impl WasmWallet {
     pub fn inspect_fascia(
         &self,
         psbt: &str,
-        fascia: &[u8],
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array")] fascia: &[u8],
         #[wasm_bindgen(unchecked_param_type = "bigint | number | null")] entropy: JsValue,
         #[wasm_bindgen(js_name = "maxFasciaSize", unchecked_param_type = "bigint | number")]
         max_fascia_size: JsValue,
@@ -1172,7 +1174,8 @@ impl WasmWallet {
     }
 
     /// Create UTXOs (begin): prepare a PSBT to create new UTXOs for RGB allocations.
-    /// If `dryRun` is true, the wallet reserves no inputs and records no pending operation.
+    /// If `dryRun` is true, the wallet records no pending operation and reserves no inputs.
+    /// It does not change its backup info. `createUtxosEnd` refuses the PSBT with `UnknownTransfer`.
     /// If `exact` is true, create exactly the requested number of UTXOs, or fail with the
     /// insufficient-funds error and reserve nothing.
     /// Returns the unsigned PSBT string.
@@ -1287,7 +1290,8 @@ impl WasmWallet {
     /// proxy for it. Hand over its consignment (`getConsignment`) and record its ACK with
     /// `provideOutOfBandAck`. Temporarily, a send that is not a donation cannot mix proxy and
     /// out-of-band recipients.
-    /// If `dryRun` is true, the wallet does not save the transfer as Initiated.
+    /// If `dryRun` is true, the wallet saves no transfer and reserves no input, and `sendEnd`
+    /// refuses the PSBT with `UnknownTransfer`.
     ///
     /// If `donation` is true, `sendEnd` broadcasts the transaction as soon as it is ready, without
     /// an ACK from the recipients. If `donation` is false, all recipients must ACK the transfer
@@ -1357,7 +1361,9 @@ impl WasmWallet {
     }
 
     /// Send RGB assets (end): broadcast a signed PSBT. Returns an OperationResult JS object.
-    /// After a post error revokes the signed TX, a later call for the same send throws `SendCancelled`.
+    /// After a post error in a non-donation send, the sender proxy can revoke the signed TX. A
+    /// later call then throws `SendCancelled`, unless the send has failed since.
+    /// A send that already ended or failed throws `CannotEndTransfer`.
     #[wasm_bindgen(js_name = "sendEnd", unchecked_return_type = "OperationResult")]
     pub async fn send_end(
         &self,
@@ -1397,7 +1403,8 @@ impl WasmWallet {
     }
 
     /// Send BTC (begin): prepare a PSBT. Returns the unsigned PSBT string.
-    /// If `dryRun` is true, the wallet reserves no inputs and records no pending operation.
+    /// If `dryRun` is true, the wallet records no pending operation and reserves no inputs.
+    /// It does not change its backup info. `sendBtcEnd` refuses the PSBT with `UnknownTransfer`.
     #[wasm_bindgen(js_name = "sendBtcBegin")]
     #[allow(clippy::too_many_arguments)]
     pub async fn send_btc_begin(
@@ -1487,7 +1494,7 @@ impl WasmWallet {
     pub async fn provide_out_of_band_consignment(
         &self,
         #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
-        consignment: Vec<u8>,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array")] consignment: Vec<u8>,
         media: Vec<js_sys::Uint8Array>,
         signal: Option<JsAbortSignal>,
     ) -> Result<JsValue, JsValue> {
@@ -1587,7 +1594,8 @@ impl WasmWallet {
 
     /// Drain all wallet funds (begin): prepare a PSBT. Returns the unsigned PSBT string.
     /// It spends the colored UTXOs too and destroys their assets.
-    /// If `dryRun` is true, the wallet reserves no inputs and records no pending operation.
+    /// If `dryRun` is true, the wallet records no pending operation and reserves no inputs.
+    /// It does not change its backup info. `drainToEnd` refuses the PSBT with `UnknownTransfer`.
     #[wasm_bindgen(js_name = "drainToBegin")]
     pub async fn drain_to_begin(
         &self,
@@ -1666,8 +1674,9 @@ impl WasmWallet {
     }
 
     /// Inflate an IFA asset (begin): prepare a PSBT. Returns an InflateBeginResult JS object
-    /// `{ psbt, batchTransferIdx, details }`. If `dryRun` is true, the wallet does not save the
-    /// transfer as Initiated.
+    /// `{ psbt, batchTransferIdx, details }`.
+    /// If `dryRun` is true, the wallet saves no transfer and reserves no input, and `inflateEnd`
+    /// refuses the PSBT with `UnknownTransfer`.
     ///
     /// `inflationAmounts` is a JS array of u64 values.
     #[allow(clippy::too_many_arguments)]
@@ -1766,6 +1775,8 @@ impl WasmWallet {
     }
 
     /// Burn RGB assets (begin): prepare a PSBT. Returns a BurnBeginResult JS object.
+    /// If `dryRun` is true, the wallet saves no transfer and reserves no input, and `burnEnd`
+    /// refuses the PSBT with `UnknownTransfer`.
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = "burnBegin", unchecked_return_type = "BurnBeginResult")]
     pub async fn burn_begin(
@@ -1877,6 +1888,8 @@ impl WasmWallet {
 
     /// Link an IFA or BFA asset to another contract (begin): prepare a PSBT. Returns a
     /// LinkBeginResult JS object.
+    /// If `dryRun` is true, the wallet saves no transfer and reserves no input, and `linkEnd`
+    /// refuses the PSBT with `UnknownTransfer`.
     #[wasm_bindgen(js_name = "linkBegin", unchecked_return_type = "LinkBeginResult")]
     #[allow(clippy::too_many_arguments)]
     pub async fn link_begin(
@@ -2026,7 +2039,8 @@ impl WasmWallet {
         &self,
         #[wasm_bindgen(js_name = "serverUrl")] server_url: &str,
         #[wasm_bindgen(js_name = "storeId")] store_id: &str,
-        #[wasm_bindgen(js_name = "signingKey")] signing_key: &[u8],
+        #[wasm_bindgen(js_name = "signingKey", unchecked_param_type = "Uint8Array")]
+        signing_key: &[u8],
     ) -> Result<(), JsValue> {
         let signing_key = parse_key(signing_key)?;
         let config = rgb_lib_wasm::wallet::vss::VssBackupConfig::new(
@@ -2052,7 +2066,8 @@ impl WasmWallet {
         &self,
         store: JsBackupStore,
         #[wasm_bindgen(js_name = "storeId")] store_id: &str,
-        #[wasm_bindgen(js_name = "encryptionKey")] encryption_key: &[u8],
+        #[wasm_bindgen(js_name = "encryptionKey", unchecked_param_type = "Uint8Array")]
+        encryption_key: &[u8],
     ) -> Result<(), JsValue> {
         let key = parse_key(encryption_key)?;
         let store =
@@ -2258,7 +2273,8 @@ pub async fn check_indexer_url(
 /// Returns { withoutProof: [{ txid, details }], rewritten, consignment: Uint8Array | null }.
 #[wasm_bindgen(js_name = "fillSpvProofs", unchecked_return_type = "SpvProofFill")]
 pub async fn fill_spv_proofs(
-    #[wasm_bindgen(js_name = "consignmentBytes")] consignment_bytes: &[u8],
+    #[wasm_bindgen(js_name = "consignmentBytes", unchecked_param_type = "Uint8Array")]
+    consignment_bytes: &[u8],
     #[wasm_bindgen(js_name = "indexerConfig", unchecked_param_type = "IndexerConfig")]
     indexer_config: JsValue,
     signal: Option<JsAbortSignal>,
@@ -2284,7 +2300,8 @@ pub async fn fill_spv_proofs(
     unchecked_return_type = "ConsignmentValidation"
 )]
 pub async fn validate_consignment(
-    #[wasm_bindgen(js_name = "consignmentBytes")] consignment_bytes: &[u8],
+    #[wasm_bindgen(js_name = "consignmentBytes", unchecked_param_type = "Uint8Array")]
+    consignment_bytes: &[u8],
     #[wasm_bindgen(js_name = "indexerConfig", unchecked_param_type = "IndexerConfig")]
     indexer_config: JsValue,
     #[wasm_bindgen(
@@ -2335,7 +2352,8 @@ pub async fn validate_consignment(
     unchecked_return_type = "ConsignmentInspection"
 )]
 pub fn inspect_consignment(
-    #[wasm_bindgen(js_name = "consignmentBytes")] consignment_bytes: &[u8],
+    #[wasm_bindgen(js_name = "consignmentBytes", unchecked_param_type = "Uint8Array")]
+    consignment_bytes: &[u8],
     #[wasm_bindgen(js_name = "bundleFilter", unchecked_param_type = "BundleFilter")] bundle_filter: JsValue,
 ) -> Result<JsValue, JsValue> {
     let bundle_filter: rgb_lib_wasm::no_wallet::BundleFilter =
@@ -2356,7 +2374,7 @@ pub fn inspect_consignment(
 #[wasm_bindgen(js_name = "inspectFascia", unchecked_return_type = "RgbInspection")]
 pub fn inspect_fascia(
     psbt: &str,
-    fascia: &[u8],
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array")] fascia: &[u8],
     #[wasm_bindgen(unchecked_param_type = "bigint | number | null")] entropy: JsValue,
     #[wasm_bindgen(js_name = "maxFasciaSize", unchecked_param_type = "bigint | number")]
     max_fascia_size: JsValue,

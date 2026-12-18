@@ -1,12 +1,12 @@
 {
-  "consignment_id": "rgb:csg:kC6XYPa0-rYsIeoA-MzBRaX_-~iMBDlK-3KF5KVt-WO5Cbxs#janet-concept-arena",
+  "consignment_id": "rgb:csg:dlkmq17N-tf7kmDB-yz3VHiH-~6n2_P9-x6Xz9oE-pWY5QmI#format-manila-atlanta",
   "version": 1,
   "is_transfer": true,
-  "asset_id": "rgb:ev2anaCK-j4pVp~W-WXcNVyA-~Y1h2QG-UZslJ2_-cIQQ9BQ",
+  "asset_id": "rgb:4RxWQXFp-GFcu29A-txDsn_y-YmdqK~a-fD5cMVI-BYIYGvI",
   "asset_schema": "Bfa",
   "genesis": {
     "chain_net": "bcrt",
-    "timestamp": 1795085559,
+    "timestamp": 1797521647,
     "issuer": "ssi:anonymous",
     "name": "asset name",
     "ticker": "TICKER",
@@ -25,9 +25,9 @@
     "media": [],
     "outputs": [
       {
-        "txid": "b40c2f0319b763ec833f05e7671aba24ccfc3c752f5f9d452ea9c6c24a463254",
+        "txid": "ad93991071ffbcab1534aecef758c08e3e8c7d6d31bc58cabafe5aaee6d4dbba",
         "vout": 7,
-        "blinding": 14281025154185868161,
+        "blinding": 2682581350391215293,
         "assignment": "MintRight",
         "is_concealed": false,
         "recipient_id": null,
@@ -35,9 +35,9 @@
         "is_terminal": false
       },
       {
-        "txid": "b40c2f0319b763ec833f05e7671aba24ccfc3c752f5f9d452ea9c6c24a463254",
-        "vout": 12,
-        "blinding": 9577321911312750723,
+        "txid": "ad93991071ffbcab1534aecef758c08e3e8c7d6d31bc58cabafe5aaee6d4dbba",
+        "vout": 8,
+        "blinding": 798383994824329878,
         "assignment": "MintRight",
         "is_concealed": false,
         "recipient_id": null,
@@ -45,9 +45,9 @@
         "is_terminal": false
       },
       {
-        "txid": "b40c2f0319b763ec833f05e7671aba24ccfc3c752f5f9d452ea9c6c24a463254",
-        "vout": 13,
-        "blinding": 17940380307790333182,
+        "txid": "ad93991071ffbcab1534aecef758c08e3e8c7d6d31bc58cabafe5aaee6d4dbba",
+        "vout": 9,
+        "blinding": 2935940632761524627,
         "assignment": "MintRight",
         "is_concealed": false,
         "recipient_id": null,
@@ -58,23 +58,22 @@
   },
   "witnesses": [
     {
-      "txid": "abbf8a49d741eb98a2396e6319dce2edea095eb0b90992f7662343ac85d82655",
+      "txid": "9984b19e2fd9d0fd9c203c4495f28e1fac65884593bdef7660ec5fb27016fb2f",
       "close_method": "opretFirst",
-      "commitment_hex": "b72de59480e61b2e5bb8885be02d8ad51ff0f4cbc622d514e4476bd80f94403d",
+      "commitment_hex": "7091b242110f261703691e55fa2d11837ae60bd4d53cbcd361fba48c54258746",
       "operations": [
         {
-          "asset_id": "rgb:ev2anaCK-j4pVp~W-WXcNVyA-~Y1h2QG-UZslJ2_-cIQQ9BQ",
+          "asset_id": "rgb:4RxWQXFp-GFcu29A-txDsn_y-YmdqK~a-fD5cMVI-BYIYGvI",
           "committed_transition_count": 1,
           "committed_input_count": 1,
-          "checked_schema": null,
           "transitions": [
             {
               "type": "Mint",
-              "opid": "0925fad14a64e1881db906a9267b8dd8ecdffdaaa8f88b5385ec4b7a784f439e",
+              "opid": "73fba04d96f7bd3f7d827b786383761453c5201cee390c836c1a501de0351f35",
               "inputs": [
                 {
                   "opout": {
-                    "opid": "7afd9a9da08a8f8a55a7f5965dc355c80fd8d61d9019466c949dbe708410f414",
+                    "opid": "e11c5641716918572edbd02dc43b27fb262676a2bf69f0f970c5480582181af2",
                     "assignment_type": "MintRight",
                     "index": 0
                   },
@@ -91,7 +90,7 @@
                     "Fungible": 666
                   },
                   "is_concealed": true,
-                  "recipient_id": "bcrt:utxob:J74sXLwu-suGSOH5-s5JdHNI-uZWk4Mo-RWYAnyu-YycoE8V-Ha2sk",
+                  "recipient_id": "bcrt:utxob:L~LjyclL-ByZpRxt-10WyDaM-K_~tng3-wUKfl33-sL2TEIz-VMzNb",
                   "is_ours": null,
                   "is_terminal": true
                 }
@@ -107,7 +106,8 @@
                 }
               ]
             }
-          ]
+          ],
+          "checked_schema": null
         }
       ]
     }

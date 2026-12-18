@@ -64,7 +64,10 @@ pub struct RgbOutputInfo {
     /// The recipient ID of the blinded receive the output is allocated to (if the seal is
     /// concealed)
     pub recipient_id: Option<String>,
-    /// Whether this output belongs to the wallet (`None` when inspecting without a wallet)
+    /// Whether this output belongs to the wallet (`None` when inspecting without a wallet).
+    /// An output on a spent outpoint is not the wallet's, also if the inspected PSBT spends it.
+    /// The wallet learns of spends from its own broadcasts and from outputs that a sync first
+    /// records. A spend made elsewhere of a known outpoint still reports it as the wallet's.
     pub is_ours: Option<bool>,
     /// Whether this output belongs to a terminal operation of the consignment, a transition
     /// nothing in the consignment builds on, so to what the consignment proves rather than to its
@@ -802,21 +805,20 @@ fn genesis_info(
     };
 
     let (name, ticker, details, precision) = match asset_schema {
-        AssetSchema::Nia | AssetSchema::Uda | AssetSchema::Ifa => {
+        AssetSchema::Nia | AssetSchema::Uda => {
             let spec: AssetSpec =
                 global(contract_id, genesis, GS_NOMINAL)?.ok_or(missing(GS_NOMINAL))?;
             let ticker = spec.ticker.to_string();
             (spec.name, Some(ticker), spec.details, spec.precision)
         }
-        AssetSchema::Bfa | AssetSchema::Cfa => {
-            // only BFA has a ticker
-            let ticker: Option<String> = if matches!(asset_schema, AssetSchema::Bfa) {
-                let t: UnicodeTicker =
-                    global(contract_id, genesis, GS_TICKER)?.ok_or(missing(GS_TICKER))?;
-                Some(t.to_string())
-            } else {
+        AssetSchema::Ifa | AssetSchema::Bfa | AssetSchema::Cfa => {
+            // CFA has no ticker
+            let ticker: Option<UnicodeTicker> = if matches!(asset_schema, AssetSchema::Cfa) {
                 None
+            } else {
+                global(contract_id, genesis, GS_TICKER)?
             };
+            let ticker = ticker.map(|t| t.to_string());
             let name: Name = global(contract_id, genesis, GS_NAME)?.ok_or(missing(GS_NAME))?;
             let details: Option<Details> = global(contract_id, genesis, GS_DETAILS)?;
             let precision: Precision =
@@ -1378,8 +1380,9 @@ where
 
 #[cfg(test)]
 pub(crate) mod tests {
-    //! Expected values come from rgb-lib inspect_consignment at 6236d7e9 and inspect_fascia at
-    //! 4d87b372. The checked_schema fields come from rgb-lib 5af0661f.
+    //! Expected values for IFA, BFA, mint, link, burn and inflate come from rgb-lib d8ec1b3b.
+    //! The other consignments use 6236d7e9, and inspect_fascia uses 4d87b372.
+    //! The checked_schema fields come from rgb-lib 5af0661f.
 
     use super::*;
     use bdk_wallet::bitcoin::absolute::LockTime;
@@ -1573,6 +1576,45 @@ pub(crate) mod tests {
         })
     }
 
+    /// Recommit the PSBT to `bundles`. Return it with the updated fascia bytes.
+    pub(crate) fn commit_to_bundles(
+        psbt: &str,
+        fascia: &Fascia,
+        entropy: u64,
+        bundles: BTreeMap<ContractId, TransitionBundle>,
+    ) -> (String, Vec<u8>) {
+        let mut source = MultiSource::with_static_entropy(entropy);
+        source.messages = MediumOrdMap::from_checked(
+            bundles
+                .iter()
+                .map(|(contract_id, bundle)| {
+                    (
+                        ProtocolId::from(*contract_id),
+                        Message::from(bundle.bundle_id()),
+                    )
+                })
+                .collect(),
+        );
+        let tree = MerkleTree::try_commit(&source).unwrap();
+        let mut psbt = Psbt::from_str(psbt).unwrap();
+        let opret_output = psbt
+            .unsigned_tx
+            .output
+            .iter_mut()
+            .find(|o| o.script_pubkey.is_op_return())
+            .unwrap();
+        opret_output.script_pubkey = ScriptBuf::new_op_return(tree.commit_id().to_byte_array());
+        let mut seal_witness = fascia.seal_witness().clone();
+        seal_witness.tx = psbt.unsigned_tx.clone();
+        seal_witness.mpc_merkle_block = MerkleBlock::from(&tree);
+        let fascia = Fascia::new(seal_witness, Confined::from_checked(bundles));
+        let bytes = fascia
+            .to_strict_serialized::<FILE_MAX_LEN>()
+            .unwrap()
+            .release();
+        (psbt.to_string(), bytes)
+    }
+
     /// Commit the only contract of a fascia to the given bundle again. Return the PSBT with the new
     /// commitment and the fascia with the new witness transaction and MPC proof.
     pub(crate) fn recommitted(
@@ -1583,32 +1625,12 @@ pub(crate) mod tests {
         let parsed = parse_fascia(fascia, u64::MAX).unwrap();
         assert_eq!(parsed.bundles().len(), 1);
         let contract_id = *parsed.bundles().keys().next().unwrap();
-        let mut source = MultiSource::with_static_entropy(entropy(fascia));
-        source.messages = MediumOrdMap::from_checked(BTreeMap::from([(
-            ProtocolId::from(contract_id),
-            Message::from(bundle.bundle_id()),
-        )]));
-        let tree = MerkleTree::try_commit(&source).unwrap();
-        let mut psbt = Psbt::from_str(psbt).unwrap();
-        let opret_output = psbt
-            .unsigned_tx
-            .output
-            .iter_mut()
-            .find(|o| o.script_pubkey.is_op_return())
-            .unwrap();
-        opret_output.script_pubkey = ScriptBuf::new_op_return(tree.commit_id().to_byte_array());
-        let mut seal_witness = parsed.seal_witness().clone();
-        seal_witness.tx = psbt.unsigned_tx.clone();
-        seal_witness.mpc_merkle_block = MerkleBlock::from(&tree);
-        let fascia = Fascia::new(
-            seal_witness,
-            Confined::from_checked(BTreeMap::from([(contract_id, bundle)])),
-        );
-        let bytes = fascia
-            .to_strict_serialized::<FILE_MAX_LEN>()
-            .unwrap()
-            .release();
-        (psbt.to_string(), bytes)
+        commit_to_bundles(
+            psbt,
+            &parsed,
+            entropy(fascia),
+            BTreeMap::from([(contract_id, bundle)]),
+        )
     }
 
     /// The only bundle of a fascia.
@@ -1717,6 +1739,16 @@ pub(crate) mod tests {
             fixture!("issuance_ifa_linked.all.json"),
         );
         matches_rgb_lib(bfa, BundleFilter::All, fixture!("issuance_bfa.all.json"));
+        matches_rgb_lib(
+            fixture!("issuance_ifa_no_ticker.rgbc"),
+            BundleFilter::All,
+            fixture!("issuance_ifa_no_ticker.all.json"),
+        );
+        matches_rgb_lib(
+            fixture!("issuance_bfa_no_ticker.rgbc"),
+            BundleFilter::All,
+            fixture!("issuance_bfa_no_ticker.all.json"),
+        );
         let uda = fixture!("issuance_uda.rgbc");
         matches_rgb_lib(uda, BundleFilter::All, fixture!("issuance_uda.all.json"));
         let cfa = fixture!("issuance_cfa.rgbc");
