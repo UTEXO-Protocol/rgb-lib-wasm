@@ -548,12 +548,13 @@ async fn bfa_burn_settles_and_keeps_send_receive() {
     assert_burn_split(&RgbTransfer::load(&bytes[..]).unwrap(), &res.txid);
 
     let begin = a
-        .burn_begin(a_online.clone(), asset_id.clone(), 20, None, 1, 1, true)
+        .burn_begin(a_online.clone(), asset_id.clone(), 20, None, 1, 1, false)
         .await
         .unwrap();
-    assert_eq!(begin.batch_transfer_idx, None);
+    let begun = begin.batch_transfer_idx.unwrap();
     let signed = a.sign_psbt(begin.psbt, None).unwrap();
     let ended = a.burn_end(a_online.clone(), signed).await.unwrap();
+    assert_eq!(ended.batch_transfer_idx, begun);
     // the second burn spends the change of the mined first burn and carries its proof
     assert!(proven(&saved_consignment(&a, &asset_id, &ended.txid))[&res.txid]);
     mine_and_refresh(&mut a, &a_online).await;
@@ -716,6 +717,63 @@ async fn burn_end_refuses_failed_ended_and_other_operations() {
         other.burn_end(other_online, signed).await,
         Err(Error::UnknownTransfer { .. })
     ));
+}
+
+#[wasm_bindgen_test]
+async fn burn_end_refuses_deleted_burn() {
+    // the burn spends the two UTXOs of the 600 and 400 units. Failing the burn releases their
+    // reservations and deletion removes only the burn's colorings, so the UTXOs keep their IFA
+    // allocations. The next issuance takes one of them.
+    let (mut wallet, online, asset_id, _) = ifa(3, None).await;
+    let begin = wallet
+        .burn_begin(online.clone(), asset_id.clone(), 700, None, 1, 1, false)
+        .await
+        .unwrap();
+    let idx = begin.batch_transfer_idx.unwrap();
+    let signed = wallet.sign_psbt(begin.psbt, None).unwrap();
+    let tx = Psbt::from_str(&signed).unwrap().extract_tx().unwrap();
+    let txid = tx.compute_txid().to_string();
+    let inputs: Vec<Outpoint> = tx.input.iter().map(|i| i.previous_output.into()).collect();
+    assert!(
+        wallet
+            .fail_transfers(online.clone(), Some(idx), false, false)
+            .await
+            .unwrap()
+    );
+    assert!(wallet.delete_transfers(Some(idx), false).unwrap());
+
+    let other = wallet
+        .issue_asset_ifa(
+            Some(s("OTH")),
+            s("Other"),
+            0,
+            vec![75],
+            vec![],
+            None,
+            false,
+            None,
+            false,
+        )
+        .unwrap()
+        .asset_id;
+    let unspents = wallet.list_unspents(None, false, true).await.unwrap();
+    assert!(unspents.iter().any(|u| {
+        inputs.contains(&u.utxo.outpoint)
+            && u.rgb_allocations
+                .iter()
+                .any(|a| a.asset_id.as_deref() == Some(&other))
+    }));
+
+    assert!(matches!(
+        wallet.burn_end(online.clone(), signed).await,
+        Err(Error::UnknownTransfer { txid: t }) if t == txid
+    ));
+    assert!(wallet.broadcast_txs.is_empty());
+    assert_eq!(
+        wallet.indexer().get_tx_confirmations(&txid).await.unwrap(),
+        None
+    );
+    assert_eq!(balance(&wallet, &other), (75, 75, 75));
 }
 
 #[wasm_bindgen_test]
@@ -1759,15 +1817,15 @@ async fn inflate_begin_end() {
 }
 
 #[wasm_bindgen_test]
-async fn inflate_dry_run_end_saves_transfer() {
+async fn inflate_end_has_no_expiration() {
     let (mut wallet, online, asset_id, _) = ifa(5, None).await;
     let begin = wallet
-        .inflate_begin(online.clone(), asset_id.clone(), vec![50], 1, 1, true)
+        .inflate_begin(online.clone(), asset_id.clone(), vec![50], 1, 1, false)
         .await
         .unwrap();
     let signed = wallet.sign_psbt(begin.psbt, None).unwrap();
 
-    // a dry run has no expiration
+    // an inflation has no expiration
     js_sys::eval("globalThis.realDateNow = Date.now; Date.now = () => realDateNow() + 7200000")
         .unwrap();
     let res = wallet.inflate_end(online.clone(), signed).await;
