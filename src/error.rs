@@ -907,8 +907,8 @@ pub enum Error {
         schema_id: String,
     },
 
-    /// The wallet began no operation for this PSBT. A vanilla dry-run begin saves nothing, so
-    /// its PSBT is unknown too.
+    /// The wallet began no operation for this PSBT. A dry-run begin saves nothing, so its PSBT is
+    /// unknown too.
     #[error("Unknown transfer: {txid}")]
     UnknownTransfer {
         /// Transfer TXID

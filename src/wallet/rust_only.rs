@@ -533,7 +533,8 @@ impl Wallet {
         Ok(())
     }
 
-    /// Create consignments for a PSBT created with the [`send_begin`](Wallet::send_begin) method.
+    /// Create consignments for a PSBT that [`send_begin`](Wallet::send_begin) prepared without a dry
+    /// run. A dry-run PSBT gives [`Error::UnknownTransfer`].
     ///
     /// <div class="warning">This method is meant for special usage and is normally not needed, use
     /// it only if you know what you're doing</div>
@@ -557,6 +558,8 @@ impl Wallet {
 
     /// Complete a donation send with a DB update only. This also broadcasts the transaction and
     /// updates BDK and the UTXOs.
+    ///
+    /// A PSBT from a dry-run begin gives [`Error::UnknownTransfer`].
     ///
     /// <div class="warning">This method is meant for special usage and is normally not needed, use
     /// it only if you know what you're doing</div>
