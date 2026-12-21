@@ -2010,7 +2010,6 @@ dependencies = [
  "idb",
  "js-sys",
  "mockito",
- "prost",
  "rand 0.10.5",
  "reqwest 0.13.5",
  "rgb-invoicing",
@@ -2028,6 +2027,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "vss-client-lib",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-bindgen-test",
@@ -2860,6 +2860,29 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vss-client-lib"
+version = "0.1.0"
+source = "git+https://github.com/UTEXO-Protocol/vss-client-lib?rev=9df2e1d39b989f158ce8ea8df31f7b2a9e1354b9#9df2e1d39b989f158ce8ea8df31f7b2a9e1354b9"
+dependencies = [
+ "chacha20poly1305",
+ "getrandom 0.2.17",
+ "gloo-net",
+ "hex",
+ "hkdf",
+ "js-sys",
+ "prost",
+ "secp256k1 0.29.100",
+ "serde",
+ "serde_json",
+ "sha2",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "zeroize",
+]
 
 [[package]]
 name = "walkdir"

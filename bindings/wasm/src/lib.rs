@@ -2031,9 +2031,12 @@ impl WasmWallet {
 
     /// Configure VSS (cloud) backup for this wallet.
     ///
-    /// `signingKey` is the 32-byte secret key as a `Uint8Array`.
+    /// `serverUrl` is `https`, or `http` on a loopback host.
+    /// `signingKey` signs the requests and `encryptionKey` encrypts the backup. Each one is a
+    /// 32-byte secret key as a `Uint8Array`. Derive them independently: with equal keys, each
+    /// backup call fails.
     ///
-    /// **Security note:** The call copies the key into wasm memory. Zero the array after the call.
+    /// **Security note:** The call copies the keys into wasm memory. Zero the arrays after the call.
     #[wasm_bindgen(js_name = "configureVssBackup")]
     pub fn configure_vss_backup(
         &self,
@@ -2041,12 +2044,16 @@ impl WasmWallet {
         #[wasm_bindgen(js_name = "storeId")] store_id: &str,
         #[wasm_bindgen(js_name = "signingKey", unchecked_param_type = "Uint8Array")]
         signing_key: &[u8],
+        #[wasm_bindgen(js_name = "encryptionKey", unchecked_param_type = "Uint8Array")]
+        encryption_key: &[u8],
     ) -> Result<(), JsValue> {
         let signing_key = parse_key(signing_key)?;
+        let encryption_key = parse_key(encryption_key)?;
         let config = rgb_lib_wasm::wallet::vss::VssBackupConfig::new(
             server_url.to_string(),
             store_id.to_string(),
             signing_key,
+            encryption_key,
         );
         self.inner.borrow_mut().configure_vss_backup(&config);
         Ok(())
@@ -2094,7 +2101,7 @@ impl WasmWallet {
         Ok(JsValue::from(version))
     }
 
-    /// Upload a backup when the wallet has changes not yet backed up.
+    /// Upload a backup when the wallet has changes not yet backed up or an upload that did not finish.
     /// Returns the server version, or null when no upload is needed.
     #[wasm_bindgen(
         js_name = "ensureInitialBackup",
