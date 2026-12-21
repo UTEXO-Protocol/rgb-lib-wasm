@@ -6396,7 +6396,8 @@ pub(crate) struct TransferArtifacts {
     pub(crate) batch_info: Option<InfoBatchTransfer>,
     pub(crate) asset_infos: BTreeMap<String, InfoAssetTransfer>,
     pub(crate) consignment_bytes: std::cell::RefCell<HashMap<String, Vec<u8>>>,
-    /// Signed TX of an outgoing transfer (consensus-encoded), saved to broadcast it once the transfer is accepted
+    /// Signed TX of an outgoing transfer (consensus-encoded), saved to broadcast it once the transfer is accepted.
+    /// On an initiated send it also marks that an attempt to end the send has built the consignments
     pub(crate) signed_tx: Option<Vec<u8>>,
     pub(crate) fascia: Option<Vec<u8>>,
     /// Whether a post error revoked the signed TX of this send, so it cannot end again
@@ -6475,7 +6476,7 @@ impl Wallet {
     }
 
     /// Build and store the consignments of a pending send, and return them with its fascia. Reuse
-    /// the stored ones only at a send end (`signed_tx`), and for a donation only with a signed TX.
+    /// the stored ones only after an attempt to end the send, because a proxy may have them.
     pub(crate) async fn _build_send_consignments(
         &self,
         txid: &str,
@@ -6492,22 +6493,12 @@ impl Wallet {
         if donation && let Some(tx) = signed_tx {
             fascia.update_witness_tx(tx.clone());
         }
-        let witness_id = fascia.witness_id();
-        let reusable = |bytes: &Vec<u8>| {
-            signed_tx.is_some()
-                && (!donation
-                    || RgbTransfer::load(&bytes[..]).is_ok_and(|c| {
-                        c.bundles.iter().any(|b| {
-                            b.witness_id() == witness_id
-                                && Self::donation_signed_tx(&b.tx).is_some()
-                        })
-                    }))
-        };
+        let keep = artifacts.signed_tx.is_some();
         let mut consignment_bytes = artifacts.consignment_bytes.borrow().clone();
         let missing: BTreeMap<String, InfoAssetTransfer> = artifacts
             .asset_infos
             .iter()
-            .filter(|(asset_id, _)| !consignment_bytes.get(*asset_id).is_some_and(reusable))
+            .filter(|(asset_id, _)| !(keep && consignment_bytes.contains_key(*asset_id)))
             .map(|(asset_id, ti)| (asset_id.clone(), ti.clone()))
             .collect();
         if missing.is_empty() {
