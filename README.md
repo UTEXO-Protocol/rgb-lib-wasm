@@ -408,9 +408,13 @@ const restored = await Wallet.load(dataDir, masterFingerprint, mnemonic);
 [VSS](https://github.com/lightningdevkit/vss-server) (Versioned Storage Service) provides cloud backup with optimistic locking.
 VSS backups are manual: nothing uploads on its own. The app checks `backupInfo()` and calls `backupToStore()`.
 
+- The signing key signs the requests. The encryption key encrypts the backup. Derive them independently: with equal keys, each backup call fails.
+- A restore needs both keys.
+- The server URL must be `https`, or `http` on a loopback host.
+
 ```javascript
-// Configure (signing key is a 32-byte secp256k1 secret key in a Uint8Array; zero it after the call)
-wallet.configureVssBackup('http://vss-server:8082/vss', 'my-store-id', signingKey);
+// Configure (each key is a 32-byte secp256k1 secret key in a Uint8Array; zero both after the call)
+wallet.configureVssBackup('https://vss.example.com/vss', 'my-store-id', signingKey, encryptionKey);
 
 // Upload the first backup, if the wallet has changes (returns null when none)
 await wallet.ensureInitialBackup();
@@ -441,7 +445,7 @@ wallet.configureBackupStore(store, 'my-store', encryptionKey); // a Uint8Array(3
 await wallet.backupToStore();
 ```
 
-- A version is a BigInt when the library passes it. The store returns a BigInt or a safe-integer Number.
+- A version is between 1 and 2^53-1. It is a BigInt when the library passes it. The store returns a BigInt or a safe-integer Number. The library refuses a larger version.
 - `read(namespace, key)` returns `{ value, version }`, or `null` when the key is absent.
 - `write(namespace, key, value, expectedVersion?)` returns the new version: greater than
   `expectedVersion`, or 1 or more for a create. Without
@@ -637,7 +641,7 @@ Network and witness version arguments take the exact names: `'Mainnet'`, `'Testn
 | `inspectFascia(psbt, fascia, entropy?, maxFasciaSize, maxBundles)` | no | Check that a PSBT commits to the fascia this wallet built and inspect the operation, with spent allocations and the wallet's outputs. Checks the transitions against the schema rules of their assets. `entropy` is a BigInt, a safe-integer Number or null. Refuses a fascia larger than `maxFasciaSize` bytes (`bigint \| number`) or with more than `maxBundles` bundles |
 | `backup(password)` | no | Create encrypted backup (returns bytes) |
 | `backupInfo()` | no | Check if backup is needed |
-| `configureVssBackup(url, storeId, key)` | no | Configure VSS cloud backup. `key` is a `Uint8Array(32)` |
+| `configureVssBackup(url, storeId, signingKey, encryptionKey)` | no | Configure VSS cloud backup. Each key is a `Uint8Array(32)`, and the two keys must differ |
 | `configureBackupStore(store, storeId, key)` | no | Configure an own backup store. `key` is a `Uint8Array(32)` |
 | `disableBackupStore()` | no | Disable the backup store |
 | `backupToStore(signal?)` | yes | Upload a backup to the backup store |

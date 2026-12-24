@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
-use super::vss::{
-    BACKUP_BUFFER_LEN_DECRYPT, BACKUP_NONCE_LENGTH, BACKUP_SALT_LENGTH, VssEncryptionMetadata,
-    decrypt_data, encrypt_data,
-};
+use vss_client_lib::{MAX_BLOB_LEN, MAX_KEY_LEN, MAX_LIST_KEYS, MAX_VERSION};
+
+pub use vss_client_lib::StoredValue;
+
 use crate::{BitcoinNetwork, Error};
 
 /// Info returned by `backup_store_info()`.
@@ -23,38 +23,15 @@ pub struct BackupStoreInfo {
     pub backup_exists: bool,
     /// Version of the stored backup
     pub server_version: Option<i64>,
-    /// Whether the wallet has changes not yet backed up
+    /// Whether the wallet has changes not yet backed up, or an upload that did not finish
     pub backup_required: bool,
     /// Error of the most recent failed backup upload, cleared on success
     pub last_backup_error: Option<Error>,
 }
 
-/// Namespace of the wallet backup.
-pub(crate) const BACKUP_NAMESPACE: &str = "backup";
-/// Maximum size, in bytes, of a backup blob.
-pub(crate) const MAX_BACKUP_LEN: usize = 256 * 1024 * 1024;
-/// Maximum number of keys that `list` accepts.
-pub(crate) const MAX_LIST_KEYS: usize = 10_000;
-/// Maximum number of pages that `list` reads.
-pub(crate) const MAX_LIST_PAGES: usize = 1_000;
-/// Maximum length, in bytes, of a key.
-pub(crate) const MAX_KEY_LEN: usize = 1024;
-
 /// Return the key of a wallet backup. It holds the fingerprint and the network, no secret and no xpub.
 pub(crate) fn backup_key(master_fingerprint: &str, bitcoin_network: BitcoinNetwork) -> String {
-    format!("wallet/{master_fingerprint}/{bitcoin_network}")
-}
-
-const BLOB_VERSION: u8 = 1;
-const BLOB_HEADER_LEN: usize = 1 + BACKUP_SALT_LENGTH + BACKUP_NONCE_LENGTH;
-
-/// A value and its version, as a store returns it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredValue {
-    /// The stored bytes.
-    pub value: Vec<u8>,
-    /// The version of the stored bytes.
-    pub version: i64,
+    vss_client_lib::backup::backup_key(master_fingerprint, &bitcoin_network.to_string())
 }
 
 /// The future that a [`KvStore`] method returns.
@@ -94,6 +71,15 @@ pub trait KvStore {
     ) -> StoreFuture<'a, ()>;
     /// List the keys of a namespace.
     fn list<'a>(&'a self, namespace: &'a str) -> StoreFuture<'a, Vec<String>>;
+    /// Read the version of a key. The default reads the value.
+    fn version<'a>(&'a self, namespace: &'a str, key: &'a str) -> StoreFuture<'a, Option<i64>> {
+        Box::pin(async move { Ok(self.read(namespace, key).await?.map(|v| v.version)) })
+    }
+    /// Return the SHA-256 of the key that signs the requests, or `None` when the store signs
+    /// nothing. A store that forwards to another store returns that store's answer.
+    fn signing_key_digest(&self) -> Option<[u8; 32]> {
+        None
+    }
 }
 
 /// Return a local label for a store. JSON quoting keeps different parts from colliding.
@@ -109,94 +95,71 @@ pub(crate) struct BackupTarget {
     pub(crate) lock: tokio::sync::Mutex<()>,
 }
 
-/// Accept a new version only when it is greater than the expected one.
-pub(crate) fn check_new_version(new: i64, expected: Option<i64>) -> Result<i64, Error> {
-    if new > expected.unwrap_or(0) {
-        Ok(new)
-    } else {
-        Err(Error::BackupStoreError {
-            details: "backup store returned no new version: versioned writes are required"
-                .to_string(),
+/// The wasm store as a store of the crate.
+pub(crate) struct CrateStore<'a>(pub(crate) &'a dyn KvStore);
+
+fn to_crate(e: Error) -> vss_client_lib::Error {
+    match e {
+        Error::BackupStoreVersionConflict { details } => {
+            vss_client_lib::Error::Conflict { details }
+        }
+        e => vss_client_lib::Error::Store(Box::new(e)),
+    }
+}
+
+impl vss_client_lib::KvStore for CrateStore<'_> {
+    fn read<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+    ) -> vss_client_lib::StoreFuture<'a, Option<vss_client_lib::StoredValue>> {
+        Box::pin(async move { self.0.read(namespace, key).await.map_err(to_crate) })
+    }
+
+    fn write<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+        value: Vec<u8>,
+        expected_version: Option<i64>,
+    ) -> vss_client_lib::StoreFuture<'a, i64> {
+        Box::pin(async move {
+            self.0
+                .write(namespace, key, value, expected_version)
+                .await
+                .map_err(to_crate)
         })
     }
-}
 
-fn fill_random(buf: &mut [u8]) -> Result<(), Error> {
-    getrandom::getrandom(buf).map_err(|e| Error::Internal {
-        details: format!("RNG unavailable: {e}"),
-    })
-}
+    fn remove<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+        version: Option<i64>,
+    ) -> vss_client_lib::StoreFuture<'a, ()> {
+        Box::pin(async move {
+            self.0
+                .remove(namespace, key, version)
+                .await
+                .map_err(to_crate)
+        })
+    }
 
-fn encryption_metadata(salt: &[u8], nonce: &[u8]) -> VssEncryptionMetadata {
-    VssEncryptionMetadata {
-        salt: hex::encode(salt),
-        nonce: hex::encode(nonce),
-        version: BLOB_VERSION,
+    fn list<'a>(&'a self, namespace: &'a str) -> vss_client_lib::StoreFuture<'a, Vec<String>> {
+        Box::pin(async move { self.0.list(namespace).await.map_err(to_crate) })
     }
-}
 
-/// Encrypt a backup payload into one blob. The fingerprint goes inside the ciphertext.
-pub(crate) fn encode_backup_blob(
-    payload: &[u8],
-    fingerprint: &str,
-    key: &SecretKey,
-) -> Result<Vec<u8>, Error> {
-    let fp_len = u8::try_from(fingerprint.len()).map_err(|_| Error::Internal {
-        details: "fingerprint is too long".to_string(),
-    })?;
-    let mut salt = [0u8; BACKUP_SALT_LENGTH];
-    let mut nonce = [0u8; BACKUP_NONCE_LENGTH];
-    fill_random(&mut salt)?;
-    fill_random(&mut nonce)?;
-    let mut plain = Vec::with_capacity(1 + fingerprint.len() + payload.len());
-    plain.push(fp_len);
-    plain.extend_from_slice(fingerprint.as_bytes());
-    plain.extend_from_slice(payload);
-    let mut blob = vec![BLOB_VERSION];
-    blob.extend_from_slice(&salt);
-    blob.extend_from_slice(&nonce);
-    blob.extend(encrypt_data(
-        &plain,
-        key,
-        &encryption_metadata(&salt, &nonce),
-    )?);
-    if blob.len() > MAX_BACKUP_LEN {
-        return Err(Error::BackupStoreError {
-            details: format!("backup is larger than {MAX_BACKUP_LEN} bytes"),
-        });
+    fn version<'a>(
+        &'a self,
+        namespace: &'a str,
+        key: &'a str,
+    ) -> vss_client_lib::StoreFuture<'a, Option<i64>> {
+        Box::pin(async move { self.0.version(namespace, key).await.map_err(to_crate) })
     }
-    Ok(blob)
-}
 
-/// Check and decrypt a backup blob. Return the payload.
-pub(crate) fn decode_backup_blob(
-    blob: &[u8],
-    fingerprint: &str,
-    key: &SecretKey,
-) -> Result<Vec<u8>, Error> {
-    if blob.len() > MAX_BACKUP_LEN || blob.len() < BLOB_HEADER_LEN {
-        return Err(Error::InvalidBackup);
+    fn signing_key_digest(&self) -> Option<[u8; 32]> {
+        self.0.signing_key_digest()
     }
-    if blob[0] != BLOB_VERSION {
-        return Err(Error::UnsupportedBackupVersion {
-            version: blob[0].to_string(),
-        });
-    }
-    let (salt, rest) = blob[1..].split_at(BACKUP_SALT_LENGTH);
-    let (nonce, ciphertext) = rest.split_at(BACKUP_NONCE_LENGTH);
-    // A valid ciphertext ends with a short chunk.
-    if ciphertext.len() % BACKUP_BUFFER_LEN_DECRYPT == 0 {
-        return Err(Error::InvalidBackup);
-    }
-    let plain = decrypt_data(ciphertext, key, &encryption_metadata(salt, nonce))?;
-    let (&fp_len, rest) = plain.split_first().ok_or(Error::InvalidBackup)?;
-    let (fp, payload) = rest
-        .split_at_checked(fp_len as usize)
-        .ok_or(Error::InvalidBackup)?;
-    if fp != fingerprint.as_bytes() {
-        return Err(Error::FingerprintMismatch);
-    }
-    Ok(payload.to_vec())
 }
 
 /// A [`KvStore`] that calls a JS object with the methods `read`, `write`, `remove` and `list`.
@@ -235,7 +198,7 @@ fn js_version(v: &JsValue) -> Option<i64> {
             .filter(|_| js_sys::Number::is_safe_integer(v))
             .map(|n| n as i64)
     };
-    n.filter(|n| *n >= 1)
+    n.filter(|n| (1..=MAX_VERSION).contains(n))
 }
 
 fn js_opt_version(v: Option<i64>) -> JsValue {
@@ -304,7 +267,7 @@ impl KvStore for JsKvStore {
             let value = Reflect::get(&ret, &"value".into())
                 .ok()
                 .and_then(|v| v.dyn_into::<Uint8Array>().ok())
-                .filter(|v| v.length() as usize <= MAX_BACKUP_LEN)
+                .filter(|v| v.length() as usize <= MAX_BLOB_LEN)
                 .ok_or_else(invalid)?;
             let version = Reflect::get(&ret, &"version".into())
                 .ok()
@@ -325,6 +288,12 @@ impl KvStore for JsKvStore {
         expected_version: Option<i64>,
     ) -> StoreFuture<'a, i64> {
         Box::pin(async move {
+            let overflow = || Error::BackupStoreError {
+                details: "backup store version overflow".to_string(),
+            };
+            if expected_version.is_some_and(|v| v >= MAX_VERSION) {
+                return Err(overflow());
+            }
             let args = [
                 namespace.into(),
                 key.into(),
@@ -332,6 +301,9 @@ impl KvStore for JsKvStore {
                 js_opt_version(expected_version),
             ];
             let ret = self.call(&self.write, &args).await?;
+            if ret.is_bigint() && ret.gt(&MAX_VERSION.into()) {
+                return Err(overflow());
+            }
             js_version(&ret).ok_or_else(|| Error::BackupStoreError {
                 details:
                     "backup store does not support versioned writes: write returned no version"
@@ -375,92 +347,5 @@ impl KvStore for JsKvStore {
                 })
                 .collect()
         })
-    }
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::*;
-    use bdk_wallet::bitcoin::secp256k1::{Secp256k1, rand::rngs::OsRng};
-
-    fn key() -> SecretKey {
-        Secp256k1::new().generate_keypair(&mut OsRng).0
-    }
-
-    const FP: &str = "a1b2c3d4";
-
-    #[test]
-    fn blob_round_trip() {
-        let k = key();
-        let payload: Vec<u8> = (0..(3 * 239 + 5)).map(|i| i as u8).collect();
-        let blob = encode_backup_blob(&payload, FP, &k).unwrap();
-        assert_eq!(decode_backup_blob(&blob, FP, &k).unwrap(), payload);
-    }
-
-    #[test]
-    fn blob_refuses_short_header() {
-        for len in [0, BLOB_HEADER_LEN - 1] {
-            let res = decode_backup_blob(&vec![1; len], FP, &key());
-            assert!(matches!(res, Err(Error::InvalidBackup)), "{res:?}");
-        }
-    }
-
-    #[test]
-    fn blob_refuses_unknown_format() {
-        let k = key();
-        let mut blob = encode_backup_blob(b"{}", FP, &k).unwrap();
-        blob[0] = 2;
-        let res = decode_backup_blob(&blob, FP, &k);
-        assert!(
-            matches!(res, Err(Error::UnsupportedBackupVersion { .. })),
-            "{res:?}"
-        );
-    }
-
-    #[test]
-    fn blob_refuses_chunk_boundary_truncation() {
-        let k = key();
-        let blob = encode_backup_blob(&[7; 600], FP, &k).unwrap();
-        let res = decode_backup_blob(&blob[..BLOB_HEADER_LEN + BACKUP_BUFFER_LEN_DECRYPT], FP, &k);
-        assert!(matches!(res, Err(Error::InvalidBackup)), "{res:?}");
-        let res = decode_backup_blob(&blob[..blob.len() - 1], FP, &k);
-        assert!(
-            matches!(res, Err(Error::BackupStoreError { .. })),
-            "{res:?}"
-        );
-    }
-
-    #[test]
-    fn blob_refuses_other_fingerprint() {
-        let k = key();
-        let blob = encode_backup_blob(b"{}", FP, &k).unwrap();
-        let res = decode_backup_blob(&blob, "ffffffff", &k);
-        assert!(matches!(res, Err(Error::FingerprintMismatch)), "{res:?}");
-    }
-
-    #[test]
-    fn blob_refuses_bad_fingerprint_length() {
-        let k = key();
-        let mut salt = [0u8; BACKUP_SALT_LENGTH];
-        let mut nonce = [0u8; BACKUP_NONCE_LENGTH];
-        fill_random(&mut salt).unwrap();
-        fill_random(&mut nonce).unwrap();
-        let mut plain = vec![200];
-        plain.extend([0; 10]);
-        let mut blob = vec![BLOB_VERSION];
-        blob.extend(salt);
-        blob.extend(nonce);
-        blob.extend(encrypt_data(&plain, &k, &encryption_metadata(&salt, &nonce)).unwrap());
-        let res = decode_backup_blob(&blob, FP, &k);
-        assert!(matches!(res, Err(Error::InvalidBackup)), "{res:?}");
-    }
-
-    #[test]
-    fn check_new_version_cases() {
-        assert!(check_new_version(1, None).is_ok());
-        assert!(check_new_version(0, None).is_err());
-        assert!(check_new_version(3, Some(3)).is_err());
-        assert!(check_new_version(2, Some(3)).is_err());
-        assert!(check_new_version(4, Some(3)).is_ok());
     }
 }

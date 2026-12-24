@@ -454,7 +454,7 @@ async fn test_stalled_indexer_and_vss_time_out() {
         const fetch = g.fetch;
         g.fetch = function (input, init) {
             const url = input instanceof Request ? input.url : String(input);
-            if (!url.startsWith('http://stall.invalid/')) {
+            if (new URL(url).hostname !== 'stall.invalid') {
                 return fetch.call(this, input, init);
             }
             const signal = (init && init.signal) || input.signal;
@@ -477,9 +477,10 @@ async fn test_stalled_indexer_and_vss_time_out() {
     let online_ms = js_sys::Date::now() - start;
 
     wallet.configure_vss_backup(&VssBackupConfig::new(
-        "http://stall.invalid/vss".to_string(),
+        "https://stall.invalid/vss".to_string(),
         "stall".to_string(),
         SecretKey::from_slice(&[1; 32]).unwrap(),
+        SecretKey::from_slice(&[2; 32]).unwrap(),
     ));
     let start = js_sys::Date::now();
     let backup = within(15_000, wallet.backup_to_store()).await;

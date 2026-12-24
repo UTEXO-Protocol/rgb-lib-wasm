@@ -2950,15 +2950,19 @@ const HOLD: &str = "return new Promise(() => {});";
 struct Dest {
     memory: Option<JsValue>,
     store_id: String,
+    signing_key: SecretKey,
     key: SecretKey,
 }
 
 impl Dest {
     fn new(memory: bool) -> Self {
-        let (key, pubkey) = Secp256k1::new().generate_keypair(&mut OsRng);
+        let secp = Secp256k1::new();
+        let (signing_key, pubkey) = secp.generate_keypair(&mut OsRng);
+        let (key, _) = secp.generate_keypair(&mut OsRng);
         Self {
             memory: memory.then(memory_store),
             store_id: format!("kv-{pubkey}"),
+            signing_key,
             key,
         }
     }
@@ -2968,7 +2972,12 @@ impl Dest {
     }
 
     fn vss_config(&self) -> VssBackupConfig {
-        VssBackupConfig::new(VSS_SERVER_URL.to_string(), self.store_id.clone(), self.key)
+        VssBackupConfig::new(
+            VSS_SERVER_URL.to_string(),
+            self.store_id.clone(),
+            self.signing_key,
+            self.key,
+        )
     }
 
     fn configure(&self, wallet: &WasmWallet) {
@@ -2978,7 +2987,12 @@ impl Dest {
                 .configure_backup_store(store.clone().unchecked_into(), &self.store_id, &key)
                 .unwrap(),
             None => wallet
-                .configure_vss_backup(VSS_SERVER_URL, &self.store_id, &key)
+                .configure_vss_backup(
+                    VSS_SERVER_URL,
+                    &self.store_id,
+                    &self.signing_key.secret_bytes(),
+                    &key,
+                )
                 .unwrap(),
         }
     }
@@ -3247,6 +3261,10 @@ async fn backup_store_refuses_incomplete_store() {
         .configure_backup_store(store, "x", &[0x11; 31])
         .unwrap_err();
     assert_eq!(code(&e), "InvalidArgument");
+    let e = wallet
+        .configure_vss_backup(VSS_SERVER_URL, "x", &key, &[0x22; 31])
+        .unwrap_err();
+    assert_eq!(code(&e), "InvalidArgument");
 }
 
 #[wasm_bindgen_test]
@@ -3259,6 +3277,7 @@ async fn backup_store_read_is_untrusted() {
         "({value: new Uint8Array(100), version: 2 ** 53})",
         "({value: new Uint8Array(100), version: 0n})",
         "({value: new Uint8Array(100), version: '1'})",
+        "({value: new Uint8Array(100), version: 9007199254740992n})",
         "({value: new Uint8Array(100), version: 2n ** 63n})",
     ] {
         let store = js_sys::eval(&format!(
@@ -3268,24 +3287,28 @@ async fn backup_store_read_is_untrusted() {
         let store = JsKvStore::new(store).unwrap();
         assert!(store.read("backup", "wallet").await.is_err(), "{bad}");
     }
-    // 2 ** 53 + 1 is not a safe Number
-    const BIG: i64 = 9007199254740993;
+    // 2 ** 53 - 1 is the largest version. The store refuses a write at it and a result above it.
+    const MAX: i64 = 9007199254740991;
     let store = js_sys::eval(
-        "({seen: [], read() { return {value: new Uint8Array(1), version: 9007199254740993n}; }, \
-         write(n, k, v, e) { this.seen.push(e); return 9007199254740993n; }, \
+        "({seen: [], read() { return {value: new Uint8Array(1), version: 9007199254740991n}; }, \
+         write(n, k, v, e) { this.seen.push(e); return 9007199254740992n; }, \
          remove(n, k, v) { this.seen.push(v); }, list() {}})",
     )
     .unwrap();
     let kv = JsKvStore::new(store.clone()).unwrap();
-    assert_eq!(kv.read("backup", "w").await.unwrap().unwrap().version, BIG);
-    assert_eq!(
-        kv.write("backup", "w", vec![1], Some(BIG)).await.unwrap(),
-        BIG
-    );
-    kv.remove("backup", "w", Some(BIG)).await.unwrap();
+    assert_eq!(kv.read("backup", "w").await.unwrap().unwrap().version, MAX);
+    for expected in [MAX, 1] {
+        assert_eq!(
+            kv.write("backup", "w", vec![1], Some(expected)).await,
+            Err(rgb_lib_wasm::Error::BackupStoreError {
+                details: "backup store version overflow".to_string()
+            })
+        );
+    }
+    kv.remove("backup", "w", Some(MAX)).await.unwrap();
     assert_eq!(
         run_on(&store, "return s.seen.map(v => typeof v + ':' + v).join();"),
-        "bigint:9007199254740993,bigint:9007199254740993"
+        "bigint:1,bigint:9007199254740991"
     );
     for list in [
         "'a'",
@@ -3343,6 +3366,22 @@ async fn signal_stops_a_backup_store_read_not_an_upload() {
         .await
         .unwrap_err());
     assert!(e.starts_with("Backup store version conflict"), "{e}");
+    // the conflict leaves an attempt: the next upload reads the store before it writes
+    let writes = || {
+        run_on(
+            &store,
+            "return s.calls.filter(c => c[0] === 'write').length;",
+        )
+    };
+    let before = writes();
+    let e = wallet
+        .backup_to_store(signal_at(&store, "read", HOLD))
+        .await
+        .unwrap_err();
+    assert_eq!(err(e), "Aborted");
+    assert_eq!(writes(), before);
+    let info = wallet.backup_store_info(None).await.unwrap();
+    assert_eq!(version(prop(&info, "serverVersion")), 2);
 }
 
 #[wasm_bindgen_test]
@@ -3911,4 +3950,100 @@ async fn uda_cfa_validation_js() {
         .await
         .unwrap_err();
     assert_eq!(code(&e), "InvalidConsignment");
+}
+
+/// A VSS reply that does not decode, and a stored value over the blob limit, reach JS as
+/// `BackupStoreError`.
+#[wasm_bindgen_test]
+async fn vss_errors_reach_js_with_their_codes() {
+    let wallet = wallet().await;
+    wallet
+        .configure_vss_backup("https://fakevss.invalid/vss", "fake", &[2; 32], &[1; 32])
+        .unwrap();
+    let fp = prop(&wallet.get_keys().unwrap(), "masterFingerprint");
+    // The status reads the version, so only the list call gets the 401.
+    let saved = run_on(
+        &fp,
+        "const g = globalThis;
+        const saved = [g.fetch, g.__rgbLibNoStoreUrls];
+        delete g.__rgbLibNoStoreUrls;
+        const varint = (n) => {
+            const out = [];
+            while (n > 127) { out.push((n % 128) | 128); n = Math.floor(n / 128); }
+            out.push(n);
+            return out;
+        };
+        g.fetch = function (input, init) {
+            const url = input instanceof Request ? input.url : String(input);
+            if (!url.startsWith('https://fakevss.invalid/')) {
+                return saved[0].call(this, input, init);
+            }
+            if (url.endsWith('/listKeyVersions')) {
+                return Promise.resolve(new Response(new Uint8Array([0xff]), { status: 401 }));
+            }
+            const key = new TextEncoder().encode(`backup/wallet/${s}/Regtest`);
+            const len = 268435457;
+            const head = [0x0a, ...varint(key.length), ...key, 0x10, 0x01, 0x1a, ...varint(len)];
+            const kv = head.length + len;
+            const pre = [0x12, ...varint(kv)];
+            const body = new Uint8Array(pre.length + kv);
+            body.set(pre);
+            body.set(head, pre.length);
+            return Promise.resolve(new Response(body, { status: 200 }));
+        };
+        return saved;",
+    );
+    let unauthorized = wallet.backup_store_info(None).await;
+    let oversized = wallet.restore_from_store(None).await;
+    run_on(
+        &saved,
+        "const g = globalThis;
+        g.fetch = s[0];
+        if (s[1] === undefined) delete g.__rgbLibNoStoreUrls; else g.__rgbLibNoStoreUrls = s[1];",
+    );
+    let e = unauthorized.unwrap_err();
+    assert_eq!(code(&e), "BackupStoreError");
+    assert!(err(e).contains("HTTP 401, decode error"));
+    let e = oversized.unwrap_err();
+    assert_eq!(code(&e), "BackupStoreError");
+    assert!(err(e).contains("VSS returned an invalid object"));
+}
+
+/// A JS store that returns a value over the blob limit reaches JS as `BackupStoreError`.
+#[wasm_bindgen_test]
+async fn js_store_oversized_value_reaches_js_with_its_code() {
+    let wallet = wallet().await;
+    let store = js_sys::eval(
+        "({ read: () => ({ value: new Uint8Array(268435457), version: 1 }), \
+         write() {}, remove() {}, list: () => [] })",
+    )
+    .unwrap();
+    wallet
+        .configure_backup_store(store.unchecked_into(), "oversized", &[1; 32])
+        .unwrap();
+    let e = wallet.restore_from_store(None).await.unwrap_err();
+    assert_eq!(code(&e), "BackupStoreError");
+    assert!(err(e).contains("backup store returned an invalid read result"));
+}
+
+/// A backup over the blob limit reaches JS as `BackupStoreError`, and nothing is written.
+#[wasm_bindgen_test]
+async fn oversized_backup_reaches_js_with_its_code() {
+    let (wallet, _online) = funded_wallet(vec![AssetSchema::Nia, AssetSchema::Uda]).await;
+    // The payload holds each media byte as up to 4 JSON characters.
+    let media = js_sys::Uint8Array::new_with_length(72 * 1024 * 1024);
+    media.fill(0xff, 0, media.length());
+    wallet
+        .issue_asset_uda("UDA", "Unique", None, 0.into(), Some(media), vec![])
+        .unwrap();
+    let dest = Dest::new(true);
+    dest.configure(&wallet);
+    let e = wallet.backup_to_store(None).await.unwrap_err();
+    assert_eq!(code(&e), "BackupStoreError");
+    assert!(err(e).contains("backup is larger than 268435456 bytes"));
+    let writes = run_on(
+        dest.memory.as_ref().unwrap(),
+        "return s.calls.filter(c => c[0] === 'write').length;",
+    );
+    assert_eq!(writes.as_f64(), Some(0.0));
 }

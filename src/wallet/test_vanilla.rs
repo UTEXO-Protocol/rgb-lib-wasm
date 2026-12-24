@@ -500,6 +500,7 @@ async fn ensure_initial_backup_uploads_without_record() {
         "http://127.0.0.1:9/vss".to_string(),
         "store".to_string(),
         SecretKey::from_slice(&[1; 32]).unwrap(),
+        SecretKey::from_slice(&[2; 32]).unwrap(),
     ));
     assert!(w.database.get_backup_info().unwrap().is_none());
     assert!(w.ensure_initial_backup().await.is_err());

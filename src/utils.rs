@@ -19,6 +19,7 @@ pub(crate) const INDEXER_RETRIES: u8 = 3;
 pub(crate) const INDEXER_PARALLEL_REQUESTS: usize = 5;
 
 /// Read a response body up to one byte past `limit`, so a caller can refuse a longer body.
+#[cfg(target_arch = "wasm32")]
 pub(crate) async fn read_body_limited(
     body: Option<web_sys::ReadableStream>,
     limit: u64,
