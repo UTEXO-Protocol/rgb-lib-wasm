@@ -1315,6 +1315,8 @@ mod tests {
     #[derive(Clone, Default)]
     struct MemKvStore(
         Rc<std::cell::RefCell<std::collections::BTreeMap<(String, String), StoredValue>>>,
+        /// While true, a write stays pending.
+        Rc<std::cell::Cell<bool>>,
     );
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1340,6 +1342,11 @@ mod tests {
             expected_version: Option<i64>,
         ) -> StoreFuture<'a, i64> {
             Box::pin(async move {
+                std::future::poll_fn(|_| match self.1.get() {
+                    true => std::task::Poll::Pending,
+                    false => std::task::Poll::Ready(()),
+                })
+                .await;
                 let mut data = self.0.borrow_mut();
                 let k = (namespace.to_string(), key.to_string());
                 let cur = data.get(&k).map(|v| v.version);
@@ -1553,6 +1560,33 @@ mod tests {
         *w.rgb_stock.borrow_mut() = None;
         assert!(block_on(w.backup_to_store()).is_err());
         assert_eq!(w.database.get_backup_info().unwrap(), done);
+        assert!(!w.backup_info().unwrap());
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dropped_upload_needs_backup() {
+        use crate::BitcoinNetwork::Regtest;
+        use crate::block_on;
+        use std::task::{Context, Waker};
+
+        let keys = crate::keys::generate_keys(Regtest, crate::WitnessVersion::Taproot);
+        let store = MemKvStore::default();
+        let w = wallet_on(&keys, Regtest, &store);
+        w.update_backup_info(false).unwrap();
+
+        store.1.set(true);
+        let mut upload = Box::pin(w.backup_to_store());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(upload.as_mut().poll(&mut cx).is_pending());
+        let pending = w.backup_info().unwrap();
+        drop(upload);
+        let dropped = w.backup_info().unwrap();
+        assert!(store.0.borrow().is_empty());
+
+        store.1.set(false);
+        let uploaded = block_on(w.ensure_initial_backup()).unwrap();
+        assert_eq!((pending, dropped, uploaded), (true, true, Some(1)));
         assert!(!w.backup_info().unwrap());
     }
 }
