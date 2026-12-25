@@ -18790,6 +18790,39 @@ pub(crate) mod send_end_tests {
         assert!(wallet.backup_info().unwrap());
     }
 
+    // An esplora that never answers a broadcast. The flag is set when it receives one.
+    fn silent_broadcast_esplora() -> (String, Arc<AtomicBool>) {
+        let broadcast = Arc::new(AtomicBool::new(false));
+        let b = broadcast.clone();
+        let url = fake_esplora(move |path| match path {
+            "/tx" => {
+                b.store(true, Ordering::SeqCst);
+                loop {
+                    std::thread::park();
+                }
+            }
+            _ => ("404 Not Found", vec![]),
+        });
+        (url, broadcast)
+    }
+
+    // Poll `call` until the esplora receives its broadcast, then drop it.
+    async fn drop_in_broadcast<T: std::fmt::Debug>(
+        mut call: Pin<Box<dyn Future<Output = Result<T, Error>> + '_>>,
+        broadcast: &AtomicBool,
+    ) {
+        poll_fn(|cx| {
+            if broadcast.load(Ordering::SeqCst) {
+                return Poll::Ready(());
+            }
+            let res = call.as_mut().poll(cx);
+            assert!(res.is_pending(), "{res:?}");
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await;
+    }
+
     // The caller drops a one-step call while it broadcasts: the wallet keeps the transfer, so a
     // refresh can settle it.
     #[test]
@@ -18801,24 +18834,14 @@ pub(crate) mod send_end_tests {
             let mut proxy = mockito::Server::new();
             let (recipient, endpoint, expiration) = send_recipient(&mut wallet, true, &mut proxy);
             rpc_mock(&mut proxy, "consignment.post", TRUE_BODY);
-            let broadcast = Arc::new(AtomicBool::new(false));
-            let b = broadcast.clone();
-            let url = fake_esplora(move |path| match path {
-                "/tx" => {
-                    b.store(true, Ordering::SeqCst);
-                    loop {
-                        std::thread::park();
-                    }
-                }
-                _ => ("404 Not Found", vec![]),
-            });
+            let (url, broadcast) = silent_broadcast_esplora();
             let online = use_esplora(&mut wallet, url);
             let batches = |w: &Wallet| w.database.iter_batch_transfers().unwrap();
             let before = batches(&wallet).len();
             block_on(async {
                 let w = &mut wallet;
                 let id = asset_id.clone();
-                let mut fut: Pin<Box<dyn Future<Output = Result<(), Error>> + '_>> = match call {
+                let fut: Pin<Box<dyn Future<Output = Result<(), Error>> + '_>> = match call {
                     "send" => Box::pin(async {
                         let map = HashMap::from([(id, vec![recipient])]);
                         w.send(online, map, true, 1, 1, expiration, Some(endpoint))
@@ -18835,16 +18858,7 @@ pub(crate) mod send_end_tests {
                         w.link(online, id, linked_to, 1, 1, false).await.map(|_| ())
                     }),
                 };
-                poll_fn(|cx| {
-                    if broadcast.load(Ordering::SeqCst) {
-                        return Poll::Ready(());
-                    }
-                    let res = fut.as_mut().poll(cx);
-                    assert!(res.is_pending(), "{call}: {res:?}");
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                })
-                .await;
+                drop_in_broadcast(fut, &broadcast).await;
             });
             let after = batches(&wallet);
             assert_eq!(after.len(), before + 1, "{call}");
@@ -18852,6 +18866,107 @@ pub(crate) mod send_end_tests {
             assert_eq!(batch.status, TransferStatus::WaitingConfirmations, "{call}");
             assert!(batch.txid.is_some(), "{call}");
         }
+    }
+
+    // The caller drops an end while it broadcasts, then saves and reloads the wallet: the end runs
+    // again, whether or not the TX reached the network.
+    #[test]
+    fn dropped_rgb_ends_run_again() {
+        async fn end(
+            w: &mut Wallet,
+            online: Online,
+            call: &str,
+            psbt: String,
+        ) -> Result<(), Error> {
+            match call {
+                "inflate" => w.inflate_end(online, psbt).await,
+                "burn" => w.burn_end(online, psbt).await,
+                "link" => w.link_end(online, psbt).await,
+                _ => w.send_end(online, psbt).await,
+            }
+            .map(|_| ())
+        }
+        let rows = ["inflate", "burn", "link", "donation"]
+            .into_iter()
+            .flat_map(|call| [(call, false), (call, true)]);
+        let mut results = vec![];
+        for (call, sent) in rows.clone() {
+            let (mut wallet, online) = rgb_op_setup(4);
+            let id = issue_ifa(&wallet, vec![50], call == "link", None);
+            let linked_to = issue_ifa(&wallet, vec![], false, Some(id.clone()));
+            let mut proxy = mockito::Server::new();
+            let (recipient, endpoint, expiration) = send_recipient(&mut wallet, true, &mut proxy);
+            rpc_mock(&mut proxy, "consignment.post", TRUE_BODY);
+            let w = &mut wallet;
+            let psbt = block_on(async {
+                match call {
+                    "inflate" => w
+                        .inflate_begin(online, id, vec![20], 1, 1, false)
+                        .await
+                        .map(|r| r.psbt),
+                    "burn" => w
+                        .burn_begin(online, id, 10, None, 1, 1, false)
+                        .await
+                        .map(|r| r.psbt),
+                    "link" => w
+                        .link_begin(online, id, linked_to, 1, 1, false, false)
+                        .await
+                        .map(|r| r.psbt),
+                    _ => {
+                        let map = HashMap::from([(id, vec![recipient])]);
+                        let via = Some(endpoint);
+                        w.send_begin(online, map, true, 1, 1, expiration, via, None, false)
+                            .await
+                            .map(|r| r.psbt)
+                    }
+                }
+            })
+            .unwrap();
+            let signed = wallet.sign_psbt(psbt, None).unwrap();
+
+            let (url, broadcast) = silent_broadcast_esplora();
+            let online = use_esplora(&mut wallet, url);
+            block_on(drop_in_broadcast(
+                Box::pin(end(&mut wallet, online, call, signed.clone())),
+                &broadcast,
+            ));
+
+            let saved = serde_json::to_string(&wallet.snapshot().unwrap()).unwrap();
+            wallet
+                .restore_from_snapshot(serde_json::from_str(&saved).unwrap())
+                .unwrap();
+            if sent {
+                let tx = Psbt::from_str(&signed).unwrap().extract_tx().unwrap();
+                wallet.bdk_wallet.apply_unconfirmed_txs([(tx, 1)]);
+            }
+            let url = fake_esplora(move |path| match path {
+                "/tx" if sent => (
+                    "400 Bad Request",
+                    b"Transaction already in block chain".to_vec(),
+                ),
+                "/tx" => ("200 OK", vec![]),
+                p if p.ends_with("/status") && sent => (
+                    "200 OK",
+                    b"{\"confirmed\":true,\"block_height\":1}".to_vec(),
+                ),
+                p if p.ends_with("/status") => ("200 OK", b"{\"confirmed\":false}".to_vec()),
+                "/blocks" => ("200 OK", REGTEST_GENESIS_INFO.to_vec()),
+                "/blocks/tip/height" => ("200 OK", b"1".to_vec()),
+                p if p.starts_with("/scripthash/") => ("200 OK", b"[]".to_vec()),
+                _ => ("200 OK", GENESIS_HASH.to_vec()),
+            });
+            let options = OnlineOptions {
+                skip_consistency_check: false,
+                ..super::go_online_tests::options(&url, &[])
+            };
+            let result = block_on(async {
+                let online = wallet.go_online(options).await?;
+                end(&mut wallet, online, call, signed).await
+            });
+            results.push((call, sent, result));
+        }
+        let expected: Vec<_> = rows.map(|(call, sent)| (call, sent, Ok(()))).collect();
+        assert_eq!(results, expected);
     }
 
     // A send cancelled when it was ended, after every recipient ACKed.
