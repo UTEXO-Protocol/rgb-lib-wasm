@@ -1008,10 +1008,14 @@ mod tests {
         use crate::database::memory_db::{ActiveValue, DbBatchTransferActMod};
         use crate::wallet::offline::TransferArtifacts;
         use crate::wallet::offline::test_wallet::make_test_wallet;
-        use crate::wallet::online::{OnlineData, RefreshFilter, RefreshTransferStatus};
+        use crate::wallet::online::send_end_tests::esplora_route;
+        use crate::wallet::online::{
+            OnlineData, RefreshFilter, RefreshTransferStatus, fake_esplora,
+        };
         use crate::wallet::{Online, Outpoint};
 
-        let indexer_url = "http://127.0.0.1:1";
+        // the indexer does not know the TXs
+        let indexer_url = fake_esplora(esplora_route(None));
         let mut wallet = make_test_wallet();
         let (proxy, _mock) = ack_proxy();
         let mut seeded = vec![];
@@ -1046,9 +1050,10 @@ mod tests {
         }
         let [(expired_idx, _), (pending_idx, pending_input)] = <[_; 2]>::try_from(seeded).unwrap();
 
-        wallet.online_data = Some(OnlineData::for_test(indexer_url));
+        wallet.online_data = Some(OnlineData::for_test(&indexer_url));
         let online = Online { id: 1 };
         let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
             .unwrap();
         let filter = vec![RefreshFilter {
