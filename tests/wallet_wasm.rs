@@ -780,12 +780,8 @@ async fn create_and_restore_report_failed_save() {
 
 #[wasm_bindgen_test]
 async fn aborted_save_keeps_previous_state() {
-    let keys = generate_keys(Regtest, WitnessVersion::Taproot);
-    let wd = config_data("aborted-save", Regtest);
-    let mut w = Wallet::new(wd.clone(), SinglesigKeys::from_keys(&keys, None))
-        .await
-        .unwrap();
-    w.flush().await.unwrap();
+    let (wd, keys) = test_wallet_data(vec![Nia]);
+    let mut w = Wallet::new(wd.clone(), keys.clone()).await.unwrap();
     let key = format!("{}/{}", wd.data_dir, keys.master_fingerprint);
     let before = raw_value(&key).await;
 
