@@ -361,10 +361,13 @@ impl super::Wallet {
 
         crate::abort::check()?;
         let prev = self.database.get_backup_info()?;
-        self.update_backup_info(true)?;
+        let done = self.update_backup_info(true)?;
+        let payload = self.serialize_backup_payload();
+        // Only the payload holds the new time until the store accepts it.
+        self.database.replace_backup_info(prev.clone());
         // an upload that started runs to its end
         let res = crate::abort::end(async {
-            let payload_json = self.serialize_backup_payload()?;
+            let payload_json = payload?;
             let blob =
                 encode_backup_blob(&payload_json, &self.keys.master_fingerprint, &target.key)?;
             let expected = self.backup_versions.borrow().get(&target.id).copied();
@@ -396,10 +399,13 @@ impl super::Wallet {
                     .borrow_mut()
                     .insert(target.id.clone(), *version);
                 *self.last_vss_backup_error.borrow_mut() = None;
+                // A change made during the upload still needs a backup.
+                if self.database.get_backup_info()? == prev {
+                    self.database.replace_backup_info(done);
+                }
             }
             Err(e) => {
                 *self.last_vss_backup_error.borrow_mut() = Some(e.clone());
-                self.database.replace_backup_info(prev);
             }
         }
         self.flush().await?;
@@ -1315,6 +1321,8 @@ mod tests {
     #[derive(Clone, Default)]
     struct MemKvStore(
         Rc<std::cell::RefCell<std::collections::BTreeMap<(String, String), StoredValue>>>,
+        /// While true, a write stays pending.
+        Rc<std::cell::Cell<bool>>,
     );
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1340,6 +1348,11 @@ mod tests {
             expected_version: Option<i64>,
         ) -> StoreFuture<'a, i64> {
             Box::pin(async move {
+                std::future::poll_fn(|_| match self.1.get() {
+                    true => std::task::Poll::Pending,
+                    false => std::task::Poll::Ready(()),
+                })
+                .await;
                 let mut data = self.0.borrow_mut();
                 let k = (namespace.to_string(), key.to_string());
                 let cur = data.get(&k).map(|v| v.version);
@@ -1554,5 +1567,57 @@ mod tests {
         assert!(block_on(w.backup_to_store()).is_err());
         assert_eq!(w.database.get_backup_info().unwrap(), done);
         assert!(!w.backup_info().unwrap());
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dropped_upload_needs_backup() {
+        use crate::BitcoinNetwork::Regtest;
+        use crate::block_on;
+        use std::task::{Context, Waker};
+
+        let keys = crate::keys::generate_keys(Regtest, crate::WitnessVersion::Taproot);
+        let store = MemKvStore::default();
+        let w = wallet_on(&keys, Regtest, &store);
+        w.update_backup_info(false).unwrap();
+
+        store.1.set(true);
+        let mut upload = Box::pin(w.backup_to_store());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(upload.as_mut().poll(&mut cx).is_pending());
+        let pending = w.backup_info().unwrap();
+        drop(upload);
+        let dropped = w.backup_info().unwrap();
+        assert!(store.0.borrow().is_empty());
+
+        store.1.set(false);
+        let uploaded = block_on(w.ensure_initial_backup()).unwrap();
+        assert_eq!((pending, dropped, uploaded), (true, true, Some(1)));
+        assert!(!w.backup_info().unwrap());
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn change_during_upload_needs_backup() {
+        use crate::BitcoinNetwork::Regtest;
+        use crate::block_on;
+        use std::task::{Context, Waker};
+
+        let keys = crate::keys::generate_keys(Regtest, crate::WitnessVersion::Taproot);
+        for accepted in [true, false] {
+            let store = MemKvStore::default();
+            let w = wallet_on(&keys, Regtest, &store);
+            store.1.set(true);
+            let mut upload = Box::pin(w.backup_to_store());
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(upload.as_mut().poll(&mut cx).is_pending());
+            w.update_backup_info(false).unwrap();
+            store.1.set(false);
+            if !accepted {
+                block_on(store.write(BACKUP_NAMESPACE, &w.store_key(), vec![], None)).unwrap();
+            }
+            assert_eq!(block_on(upload).is_ok(), accepted);
+            assert!(w.backup_info().unwrap(), "accepted: {accepted}");
+        }
     }
 }
