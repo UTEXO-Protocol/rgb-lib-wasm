@@ -199,6 +199,42 @@ async fn check_persisted(wallet: &Wallet) -> Wallet {
     copy
 }
 
+/// The app drops `mint_end` while it broadcasts. The end runs again, whether or not the TX reached
+/// the network.
+#[wasm_bindgen_test]
+async fn dropped_mint_end_runs_again() {
+    let (mut a, a_online, mut b, b_online, bridge, asset_id) =
+        minter_and_receiver(3, 3, None).await;
+    for sent in [false, true] {
+        let before_block = evm_block_number().await + 1000;
+        let (res, _) = begin_checked_mint(
+            &mut a,
+            &a_online,
+            &mut b,
+            &b_online,
+            &asset_id,
+            before_block,
+        )
+        .await;
+        lock_mint(&bridge, &res, MINT_AMOUNT).await;
+        let signed = a.sign_psbt(res.psbt, None).unwrap();
+        let tx = Psbt::from_str(&signed).unwrap().extract_tx().unwrap();
+        let txid = tx.compute_txid().to_string();
+        let indexer = cut_indexer(&mut a);
+        drop_at_broadcast(a.mint_end(a_online.clone(), signed.clone())).await;
+        assert_eq!(indexer.get_tx_confirmations(&txid).await, Ok(None));
+        if sent {
+            indexer.broadcast(&tx).await.unwrap();
+        }
+        a.online_data.as_mut().unwrap().indexer = indexer;
+        let snapshot = a.snapshot().unwrap();
+        a.restore_from_snapshot(snapshot).unwrap();
+        a.mint_end(a_online.clone(), signed).await.unwrap();
+        let statuses = settle_both(&mut a, &a_online, &mut b, &b_online).await;
+        assert_eq!(statuses.last(), Some(&TransferStatus::Settled));
+    }
+}
+
 /// Two mints to a reusable blind invoice with quota 2 both settle.
 #[wasm_bindgen_test]
 async fn bfa_mint_reused_invoice() {

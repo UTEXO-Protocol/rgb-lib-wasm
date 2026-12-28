@@ -1168,3 +1168,24 @@ async fn bfa_reject_list_rpc_config() {
 pub(super) fn s(value: &str) -> String {
     value.to_string()
 }
+
+/// Send the indexer requests of `wallet` to a closed port. Return the real indexer.
+pub(super) fn cut_indexer(wallet: &mut Wallet) -> crate::wallet::online::Indexer {
+    let closed = crate::utils::build_indexer("http://127.0.0.1:1").unwrap();
+    std::mem::replace(&mut wallet.online_data.as_mut().unwrap().indexer, closed)
+}
+
+/// Drop `call` when its broadcast has started.
+pub(super) async fn drop_at_broadcast<T>(call: impl Future<Output = T>) {
+    crate::utils::CHECK_AT.with_borrow_mut(|c| *c = Some(("broadcast", Box::new(|| ()))));
+    let mut call = std::pin::pin!(call);
+    std::future::poll_fn(|cx| {
+        assert!(call.as_mut().poll(cx).is_pending());
+        if crate::utils::CHECK_AT.with_borrow(Option::is_none) {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}

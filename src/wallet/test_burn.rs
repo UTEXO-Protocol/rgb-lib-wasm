@@ -1816,6 +1816,48 @@ async fn inflate_begin_end() {
     assert_eq!(balance(&wallet, &asset_id), (1050, 1050, 1050));
 }
 
+// The app drops `inflate_end` while it broadcasts. After a save and a reload the end runs again,
+// whether or not the TX reached the network.
+#[wasm_bindgen_test]
+async fn dropped_inflate_end_runs_again_after_a_reload() {
+    for sent in [false, true] {
+        let (mut wallet, online, asset_id, _) = ifa(5, None).await;
+        let begin = wallet
+            .inflate_begin(online.clone(), asset_id.clone(), vec![50], 1, 1, false)
+            .await
+            .unwrap();
+        let idx = begin.batch_transfer_idx.unwrap();
+        let signed = wallet.sign_psbt(begin.psbt, None).unwrap();
+        let tx = Psbt::from_str(&signed).unwrap().extract_tx().unwrap();
+        let txid = tx.compute_txid().to_string();
+        let indexer = cut_indexer(&mut wallet);
+        drop_at_broadcast(wallet.inflate_end(online, signed.clone())).await;
+        assert_eq!(indexer.get_tx_confirmations(&txid).await, Ok(None));
+        if sent {
+            indexer.broadcast(&tx).await.unwrap();
+        }
+        let (mut wallet, online) = reopened_checked(wallet).await;
+        assert_eq!(
+            transfer(&wallet, &asset_id, idx).status,
+            TransferStatus::Initiated
+        );
+        if sent {
+            let res = wallet
+                .fail_transfers(online.clone(), Some(idx), false, false)
+                .await;
+            assert_eq!(res, Err(Error::CannotFailBatchTransfer));
+        }
+        let res = wallet.inflate_end(online.clone(), signed).await.unwrap();
+        assert_eq!(res.batch_transfer_idx, idx);
+        mine_and_refresh(&mut wallet, &online).await;
+        assert_eq!(
+            transfer(&wallet, &asset_id, idx).status,
+            TransferStatus::Settled
+        );
+        assert_eq!(balance(&wallet, &asset_id), (1050, 1050, 1050));
+    }
+}
+
 #[wasm_bindgen_test]
 async fn inflate_end_has_no_expiration() {
     let (mut wallet, online, asset_id, _) = ifa(5, None).await;
