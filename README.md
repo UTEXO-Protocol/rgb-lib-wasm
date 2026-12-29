@@ -588,6 +588,7 @@ Network and witness version arguments take the exact names: `'Mainnet'`, `'Testn
 | `listAssets(schemas)` | no | List known RGB assets |
 | `listTransfers(assetFilter, scope)` | no | List RGB transfers by asset filter and scope |
 | `listUnspents(online?, settledOnly, skipSync, signal?)` | yes | List unspent outputs with RGB allocations, after a sync unless `skipSync` |
+| `listRejectedAllocations(online, assetId, signal?)` | yes | List the settled allocations of an asset that its reject list rejects, as `{outpoint, assignment}`; empty when the asset has no reject list. It fails when the list cannot be read. Balances still count rejected allocations. It does not sync |
 | `listTransactions(online?, skipSync, signal?)` | yes | List Bitcoin transactions, newest first, after a sync unless `skipSync` |
 | `listPendingVanillaTxs()` | no | List begun vanilla operations that are not ended or aborted |
 | `abortPendingVanillaTx(txid)` | yes | Abort a begun vanilla operation: delete it and release its inputs |

@@ -10734,6 +10734,114 @@ impl Wallet {
         Ok(tx.compute_txid().to_string())
     }
 
+    /// List the settled allocations of an asset, on unspent UTXOs, that its reject list rejects.
+    ///
+    /// The result is empty for an asset with no reject list. A reject list that cannot be read is
+    /// an error. Balances still count the rejected allocations. This does not sync the wallet.
+    pub async fn list_rejected_allocations(
+        &self,
+        online: Online,
+        asset_id: String,
+    ) -> Result<Vec<RejectedAllocation>, Error> {
+        info!(
+            self.logger,
+            "Listing rejected allocations of asset '{asset_id}'..."
+        );
+        self.check_online(online)?;
+        let asset = self.database.check_asset_exists(asset_id.clone())?;
+        let contract_id = ContractId::from_str(&asset_id).expect("invalid contract ID");
+        let genesis = self.rgb_runtime()?.genesis(contract_id)?;
+        let Some(source) = genesis_reject_list_source_validated(asset.schema, &genesis)? else {
+            return Ok(vec![]);
+        };
+        let (reject_opouts, allow_opouts) = self._get_reject_list_async(&source).await?;
+
+        // The stash also holds pending allocations, on the same UTXOs and from the same TXs. The TX
+        // of an allocation and the seal of a blind receive tell its transfer.
+        let db_data = self.database.get_db_data(false)?;
+        let mut blind_seals = HashMap::new();
+        for t in &db_data.transfers {
+            if matches!(t.recipient_type, Some(RecipientTypeFull::Blind { .. }))
+                && let ReceiveMatcher::Blind(seal) = t.receive_matcher(None)?
+            {
+                blind_seals.insert(t.asset_transfer_idx, seal);
+            }
+        }
+        let mut settled = vec![];
+        for c in db_data.colorings.iter().filter(|c| c.incoming()) {
+            let find_txo = |t: &&DbTxo| t.idx == c.txo_idx && !t.spent;
+            let Some(txo) = db_data.txos.iter().find(find_txo) else {
+                continue;
+            };
+            let asset_transfer = db_data
+                .asset_transfers
+                .iter()
+                .find(|t| t.idx == c.asset_transfer_idx)
+                .ok_or(InternalError::Unexpected)?;
+            let batch_transfer = db_data
+                .batch_transfers
+                .iter()
+                .find(|t| t.idx == asset_transfer.batch_transfer_idx)
+                .ok_or(InternalError::Unexpected)?;
+            if asset_transfer.asset_id.as_ref() == Some(&asset_id)
+                && batch_transfer.status.settled()
+            {
+                settled.push((
+                    txo.outpoint(),
+                    c.assignment.clone(),
+                    batch_transfer.txid.clone(),
+                    blind_seals.get(&asset_transfer.idx).copied(),
+                ));
+            }
+        }
+        let blind_seals: HashSet<_> = blind_seals.into_values().collect();
+
+        let runtime = self.rgb_runtime()?;
+        let mut held = HashMap::new();
+        let outpoints = settled.iter().map(|s| s.0.clone());
+        for (seal, states) in runtime.contract_assignments_for(contract_id, outpoints)? {
+            for (opout, state) in states {
+                held.insert(opout, (Outpoint::from(seal.to_outpoint()), state));
+            }
+        }
+        let (history, ops_dag) =
+            runtime.transfer_with_dag(contract_id, held.keys().map(|o| o.op))?;
+        // the genesis has no TX
+        let mut transitions = HashMap::new();
+        for wb in &history.bundles {
+            for kt in wb.bundle.known_transitions.iter() {
+                transitions.insert(kt.opid, (wb.witness_id().to_string(), &kt.transition));
+            }
+        }
+
+        let mut rejected = vec![];
+        for opout in rejected_opouts(
+            &ops_dag,
+            &reject_opouts,
+            &allow_opouts,
+            &held.keys().copied().collect(),
+        )? {
+            let (outpoint, state) = &held[&opout];
+            let assignment = Assignment::from_opout_and_state(opout, state);
+            let transition = transitions.get(&opout.op);
+            let blind_seal = transition
+                .and_then(|(_, t)| t.assignments.get(&opout.ty))
+                .and_then(|a| a.confidential_seal_at(opout.no).ok())
+                .filter(|s| blind_seals.contains(s));
+            let txid = transition.map(|(txid, _)| txid.clone());
+            let allocation = (outpoint.clone(), assignment, txid, blind_seal);
+            if settled.contains(&allocation) {
+                let (outpoint, assignment, ..) = allocation;
+                rejected.push(RejectedAllocation {
+                    outpoint,
+                    assignment,
+                });
+            }
+        }
+        info!(self.logger, "List rejected allocations completed");
+        Ok(rejected)
+    }
+
     /// Get a fee estimation for the given number of blocks.
     pub async fn get_fee_estimation(&self, online: Online, blocks: u16) -> Result<f64, Error> {
         info!(self.logger, "Getting fee estimation...");
