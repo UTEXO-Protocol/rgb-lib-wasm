@@ -14,12 +14,13 @@ use crate::utils::INDEXER_SYNCS;
 use crate::wallet::offline::test_wallet::assert_no_partial_change;
 use crate::wallet::online::assert_abort_restores;
 use crate::wallet::{
-    AssetFilter, Online, Outpoint, Recipient, SinglesigKeys, Transfer, TransferScope, Wallet,
-    WalletData,
+    AssetFilter, Online, Outpoint, Recipient, RejectedAllocation, SinglesigKeys, Transfer,
+    TransferScope, Wallet, WalletData,
 };
 use crate::{
-    AssetSchema, Assignment, AssignmentsCollection, BitcoinNetwork, Error, Fascia, FileContent,
-    OS_ASSET, RgbTransfer, TS_BURN, TransferKind, TransferStatus, TypeOfTransition,
+    AssetSchema, Assignment, AssignmentsCollection, BitcoinNetwork, Encryption, Error, Fascia,
+    FileContent, OS_ASSET, OS_INFLATION, ReceiveAmountPolicy, RgbTransfer, TS_BURN, TransferKind,
+    TransferStatus, TypeOfTransition,
     no_wallet::{ValidationOptions, validate_consignment},
 };
 use amplify::confinement::{Confined, U32};
@@ -1045,6 +1046,13 @@ async fn ifa_send_moves_inflation_rights() {
             .contains(&Assignment::InflationRight(70))
     );
 
+    let r70 = opouts_holding(&mut a, &asset_id, &Assignment::InflationRight(70))
+        .await
+        .concat()
+        .into_iter()
+        .find(|o| o.ty == OS_INFLATION)
+        .unwrap();
+
     // a send of rights only has no main transfer
     let (types, inspection) = send_to_b(&mut a, &mut b, vec![Assignment::InflationRight(20)]).await;
     assert_eq!(types, vec![TS_TRANSFER_INFLATION]);
@@ -1083,6 +1091,44 @@ async fn ifa_send_moves_inflation_rights() {
         .await
         .concat();
     assert_eq!(r20.len(), 1);
+
+    // a listed ancestor rejects only the right that comes from it
+    let r20_unspent = b
+        .list_unspents(None, true, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|u| {
+            u.rgb_allocations
+                .iter()
+                .any(|a| a.assignment == Assignment::InflationRight(20))
+        })
+        .unwrap();
+    let r20_rejected = vec![RejectedAllocation {
+        outpoint: r20_unspent.utxo.outpoint,
+        assignment: Assignment::InflationRight(20),
+    }];
+    let shielded = format!("{r70}\n!{}", r20[0]);
+    for (list, expected) in [
+        (r70.to_string(), r20_rejected),
+        (s(""), vec![]),
+        (shielded, vec![]),
+    ] {
+        serve_reject_list(&url, &list);
+        let rejected = b
+            .list_rejected_allocations(b_online.clone(), asset_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(rejected, expected, "{list}");
+    }
+    // a list that cannot be read is an error
+    serve_reject_list(&url, &"a".repeat(7_900_001));
+    assert!(matches!(
+        b.list_rejected_allocations(b_online.clone(), asset_id.clone())
+            .await,
+        Err(Error::RejectListService { .. })
+    ));
+
     serve_reject_list(&url, &r20[0].to_string());
     forget_reject_list_url(&a, &asset_id);
     forget_reject_list_url(&b, &asset_id);
@@ -1094,6 +1140,80 @@ async fn ifa_send_moves_inflation_rights() {
     // The recipient also reads the list from the genesis.
     assert_eq!(reject_list_fetches(&url) - fetches, 2);
     assert_eq!(inflation_rights(&mut b, &asset_id).await, vec![20, 20]);
+
+    // One UTXO of C gets two settled receives, a pending receive and a pending change, all of 8.
+    // A UTXO of 400 sat leaves no BTC change, so the RGB change goes to the other UTXO.
+    let wd = wallet_data(vec![AssetSchema::Nia, AssetSchema::Ifa]);
+    let (mut c, c_online) = funded_wallet_with(wd, 2, Some(400), 2, 1_000_000).await;
+    let mut recipients = vec![];
+    // the receives alternate between the two UTXOs
+    for (amount, min_confirmations) in [(10, 1), (8, 1), (1, 1), (8, 1), (1, 1), (8, 6)] {
+        let receive = c
+            .blind_receive(
+                Some(c_online.clone()),
+                None,
+                Assignment::Any,
+                ReceiveAmountPolicy::Whatever,
+                default_rcv_expiration(),
+                vec![transport_endpoint(PROXY_URL)],
+                min_confirmations,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        register_receive(&receive, Encryption::Required);
+        recipients.push(recipient(&receive.recipient_id, amount, None, PROXY_URL));
+    }
+    serve_reject_list(&url, "");
+    a.send(
+        a_online.clone(),
+        HashMap::from([(asset_id.clone(), recipients)]),
+        false,
+        1,
+        1,
+        default_send_expiration(),
+        Some(transport_endpoint(PROXY_URL)),
+    )
+    .await
+    .unwrap();
+    settle_both(&mut a, &a_online, &mut c, &c_online).await;
+    let opouts = async |c: &mut Wallet, amount| {
+        let amount = Assignment::Fungible(amount);
+        let mut holding = opouts_holding(c, &asset_id, &amount).await;
+        assert_eq!(holding.len(), 1);
+        holding.remove(0)
+    };
+    let spent = opouts(&mut c, 10).await;
+    let kept = opouts(&mut c, 8).await;
+    assert_eq!((spent.len(), kept.len()), (3, 3));
+    let four = Assignment::Fungible(4);
+    send(&mut c, &c_online, &mut a, &a_online, &asset_id, four).await;
+    // A gets the consignment, C broadcasts
+    for (wallet, online) in [(&mut a, &a_online), (&mut c, &c_online)] {
+        wallet
+            .refresh(online.clone(), None, vec![], false)
+            .await
+            .unwrap();
+    }
+    assert_eq!(opouts(&mut c, 8).await.len(), 4);
+    let listed = async |list: String| {
+        serve_reject_list(&url, &list);
+        c.list_rejected_allocations(c_online.clone(), asset_id.clone())
+            .await
+            .unwrap()
+            .len()
+    };
+    // the ancestors of the change reject no settled allocation
+    let spent: Vec<_> = spent.iter().map(|o| o.to_string()).collect();
+    assert_eq!(listed(spent.join("\n")).await, 0);
+    // each settled receive is listed, the pending one is not
+    let mut counts = vec![];
+    for opout in kept {
+        counts.push(listed(opout.to_string()).await);
+    }
+    counts.sort();
+    assert_eq!(counts, vec![0, 1, 1]);
 }
 
 #[wasm_bindgen_test]
