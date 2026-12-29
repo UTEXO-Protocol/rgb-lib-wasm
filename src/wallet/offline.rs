@@ -1025,6 +1025,17 @@ pub struct RgbAllocation {
     pub settled: bool,
 }
 
+/// A settled allocation that the reject list of its asset rejects.
+#[cfg(feature = "esplora")]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
+pub struct RejectedAllocation {
+    /// Outpoint that holds the allocation
+    pub outpoint: Outpoint,
+    /// RGB assignment
+    pub assignment: Assignment,
+}
+
 impl From<LocalRgbAllocation> for RgbAllocation {
     fn from(x: LocalRgbAllocation) -> RgbAllocation {
         RgbAllocation {

@@ -862,6 +862,18 @@ impl RgbRuntime {
             .map_err(Error::from)
     }
 
+    #[cfg(feature = "esplora")]
+    pub(crate) fn transfer_with_dag(
+        &self,
+        contract_id: ContractId,
+        opids: impl IntoIterator<Item = OpId>,
+    ) -> Result<(RgbTransfer, OpsDag), Error> {
+        self.stock
+            .transfer_with_dag(contract_id, [], [], opids, None, None)
+            .map(|(consignment, dag, _)| (consignment, dag))
+            .map_err(Error::from)
+    }
+
     pub(crate) fn transfer_from_fascia(
         &self,
         contract_id: ContractId,
