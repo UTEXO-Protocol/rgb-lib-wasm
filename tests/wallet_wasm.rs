@@ -779,6 +779,39 @@ async fn create_and_restore_report_failed_save() {
 }
 
 #[wasm_bindgen_test]
+async fn aborted_save_keeps_previous_state() {
+    let (wd, keys) = test_wallet_data(vec![Nia]);
+    let mut w = Wallet::new(wd.clone(), keys.clone()).await.unwrap();
+    let key = format!("{}/{}", wd.data_dir, keys.master_fingerprint);
+    let before = raw_value(&key).await;
+
+    // the browser aborts each save after its put succeeds
+    run_js(
+        "globalThis.__put = IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put = function (...args) {
+            const request = globalThis.__put.apply(this, args);
+            request.addEventListener('success', () => this.transaction.abort());
+            return request;
+        };",
+    );
+    let address = w.get_address().unwrap();
+    // the second flush ends after the save that get_address queued
+    let _ = w.flush().await;
+    let res = w.flush().await;
+    run_js("IDBObjectStore.prototype.put = globalThis.__put;");
+    assert_eq!(raw_value(&key).await, before);
+    assert!(matches!(res, Err(Error::Database { .. })), "{res:?}");
+    assert!(w.last_save_error().is_some());
+
+    w.flush().await.unwrap();
+    assert_eq!(w.last_save_error(), None);
+    let mut loaded = Wallet::load(&wd.data_dir, &keys.master_fingerprint, None)
+        .await
+        .unwrap();
+    assert_ne!(loaded.get_address().unwrap(), address);
+}
+
+#[wasm_bindgen_test]
 async fn restore_over_stored_wallet_refuses() {
     let keys = generate_keys(Regtest, WitnessVersion::Taproot);
     let wd = config_data("over", Regtest);

@@ -6268,7 +6268,8 @@ impl Wallet {
 
     /// Find new transfers of live reusable invoices (of `asset_id`, if given) on their proxies.
     /// A transfer is stored only after its consignment is downloaded, checked and saved.
-    /// Delete rejected and failed transfers from the proxy. A later call retries a failed deletion.
+    /// Delete rejected and failed transfers from the proxy after the save. A later call retries a
+    /// failed deletion.
     async fn discover_invoice_transfers(&mut self, asset_id: Option<&str>) -> Result<(), Error> {
         let now = now().unix_timestamp();
         let invoices: Vec<DbInvoice> = self
@@ -6363,13 +6364,12 @@ impl Wallet {
                             self.logger,
                             "Deleting transfer {transfer_id}, which does not match its sender pubkey"
                         );
-                        self.release_transfer_data(
+                        self.release_transfer_data_on_commit(
                             &te.endpoint,
                             &transfer_id,
                             &recipient_seed,
                             true,
-                        )
-                        .await;
+                        );
                         continue;
                     }
                     debug!(
@@ -6443,13 +6443,12 @@ impl Wallet {
                             {
                                 warn!(self.logger, "Failed to post NACK: {e}");
                             }
-                            self.release_transfer_data(
+                            self.release_transfer_data_on_commit(
                                 &te.endpoint,
                                 &transfer_id,
                                 &recipient_seed,
                                 true,
-                            )
-                            .await;
+                            );
                         }
                         Err(e) => {
                             warn!(
@@ -17709,35 +17708,43 @@ pub(crate) mod send_end_tests {
                 .expect(hits)
                 .create()
         };
-        let list = mock(
-            &mut server,
-            "transfer.list",
-            &list_body(&valid_tid(&rid)),
-            2,
+        // one transfer cannot pay the invoice, the other does not match its sender pubkey
+        let (tid, unposted) = (valid_tid(&rid), "00".repeat(32));
+        let listed = format!(
+            r#"{{"jsonrpc":"2.0","id":null,"result":{{"{tid}":"pending","{unposted}":"pending"}}}}"#
         );
+        let list = mock(&mut server, "transfer.list", &listed, 2);
         let body = consignment_body(&server);
         // Only discovery downloads a reusable transfer with no ID.
-        let consignment = mock(&mut server, "consignment.get", &body, 2);
-        // The first deletion fails.
-        let failed_delete = mock(&mut server, "transfer.delete", INTERNAL_ERROR, 1);
-        let delete = mock(&mut server, "transfer.delete", TRUE_BODY, 1);
+        let consignment = mock(&mut server, "consignment.get", &body, 4);
         let nack = nack_mock(&mut server).expect(2);
-        for _ in 0..2 {
-            let res = block_on(wallet.refresh(online.clone(), None, vec![], true)).unwrap();
-            assert_eq!(wallet.database.iter_transfers().unwrap().len(), 1);
-            assert_pending(&wallet, idx, &res);
-            assert_eq!(batch_transfer_row(&wallet, idx).proxy_transfer_id, None);
-            assert!(!wallet.received_consignments.contains_key(&receive_dir));
-        }
-        // A filter without incoming WaitingCounterparty skips discovery.
+        // a failed save keeps the proxy data
+        let no_delete = mock(&mut server, "transfer.delete", TRUE_BODY, 0);
+        crate::utils::FAULT.with(|f| f.set(Some("flush")));
+        let res = block_on(wallet.refresh(online, None, vec![], true));
+        crate::utils::FAULT.with(|f| f.set(None));
+        assert!(res.is_err());
+        no_delete.assert();
+        no_delete.remove();
+        // A filter without incoming WaitingCounterparty skips discovery. Its save runs both
+        // deletions, which fail.
+        let failed_delete = mock(&mut server, "transfer.delete", INTERNAL_ERROR, 2);
         let filter = vec![RefreshFilter {
             status: RefreshTransferStatus::WaitingConfirmations,
             incoming: true,
         }];
         block_on(wallet.refresh(online, None, filter, true)).unwrap();
+        failed_delete.assert();
+        failed_delete.remove();
+        // The next discovery retries both.
+        let delete = mock(&mut server, "transfer.delete", TRUE_BODY, 2);
+        let res = block_on(wallet.refresh(online, None, vec![], true)).unwrap();
+        assert_eq!(wallet.database.iter_transfers().unwrap().len(), 1);
+        assert_pending(&wallet, idx, &res);
+        assert_eq!(batch_transfer_row(&wallet, idx).proxy_transfer_id, None);
+        assert!(!wallet.received_consignments.contains_key(&receive_dir));
         list.assert();
         consignment.assert();
-        failed_delete.assert();
         delete.assert();
         nack.assert();
     }
