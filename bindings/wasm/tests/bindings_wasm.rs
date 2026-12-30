@@ -2714,6 +2714,10 @@ async fn signal_already_aborted_stops_every_call() {
             .err(),
         wallet.get_btc_balance(o(), false, fired()).await.err(),
         wallet.list_unspents(o(), false, false, fired()).await.err(),
+        wallet
+            .list_rejected_allocations(o(), "id".to_string(), fired())
+            .await
+            .err(),
         wallet.list_transactions(o(), false, fired()).await.err(),
         wallet
             .blind_receive(

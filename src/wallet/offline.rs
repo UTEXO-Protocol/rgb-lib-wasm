@@ -1025,6 +1025,17 @@ pub struct RgbAllocation {
     pub settled: bool,
 }
 
+/// A settled allocation that the reject list of its asset rejects.
+#[cfg(feature = "esplora")]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
+pub struct RejectedAllocation {
+    /// Outpoint that holds the allocation
+    pub outpoint: Outpoint,
+    /// RGB assignment
+    pub assignment: Assignment,
+}
+
 impl From<LocalRgbAllocation> for RgbAllocation {
     fn from(x: LocalRgbAllocation) -> RgbAllocation {
         RgbAllocation {
@@ -1394,8 +1405,8 @@ pub struct WalletData {
     /// The max number of RGB allocations allowed per UTXO
     #[serde(deserialize_with = "from_str_or_number_mandatory")]
     pub max_allocations_per_utxo: u32,
-    /// List of schemas the wallet should support (when issuing, sending and receiving). Empty list
-    /// means the wallet should support all the schemas rgb-lib supports.
+    /// List of schemas the wallet should support (when issuing, sending and receiving). The list
+    /// cannot be empty.
     pub supported_schemas: Vec<AssetSchema>,
     /// When `false`, a mainnet wallet that supports IFA or BFA fails with
     /// [`crate::Error::CannotUseSchemaOnMainnet`]. When `true`, it is created and a warning is logged.
@@ -6396,7 +6407,8 @@ pub(crate) struct TransferArtifacts {
     pub(crate) batch_info: Option<InfoBatchTransfer>,
     pub(crate) asset_infos: BTreeMap<String, InfoAssetTransfer>,
     pub(crate) consignment_bytes: std::cell::RefCell<HashMap<String, Vec<u8>>>,
-    /// Signed TX of an outgoing transfer (consensus-encoded), saved to broadcast it once the transfer is accepted
+    /// Signed TX of an outgoing transfer (consensus-encoded), saved to broadcast it once the transfer is accepted.
+    /// On an initiated send it also marks that an attempt to end the send has built the consignments
     pub(crate) signed_tx: Option<Vec<u8>>,
     pub(crate) fascia: Option<Vec<u8>>,
     /// Whether a post error revoked the signed TX of this send, so it cannot end again
@@ -6475,7 +6487,7 @@ impl Wallet {
     }
 
     /// Build and store the consignments of a pending send, and return them with its fascia. Reuse
-    /// the stored ones only at a send end (`signed_tx`), and for a donation only with a signed TX.
+    /// the stored ones only after an attempt to end the send, because a proxy may have them.
     pub(crate) async fn _build_send_consignments(
         &self,
         txid: &str,
@@ -6492,22 +6504,12 @@ impl Wallet {
         if donation && let Some(tx) = signed_tx {
             fascia.update_witness_tx(tx.clone());
         }
-        let witness_id = fascia.witness_id();
-        let reusable = |bytes: &Vec<u8>| {
-            signed_tx.is_some()
-                && (!donation
-                    || RgbTransfer::load(&bytes[..]).is_ok_and(|c| {
-                        c.bundles.iter().any(|b| {
-                            b.witness_id() == witness_id
-                                && Self::donation_signed_tx(&b.tx).is_some()
-                        })
-                    }))
-        };
+        let keep = artifacts.signed_tx.is_some();
         let mut consignment_bytes = artifacts.consignment_bytes.borrow().clone();
         let missing: BTreeMap<String, InfoAssetTransfer> = artifacts
             .asset_infos
             .iter()
-            .filter(|(asset_id, _)| !consignment_bytes.get(*asset_id).is_some_and(reusable))
+            .filter(|(asset_id, _)| !(keep && consignment_bytes.contains_key(*asset_id)))
             .map(|(asset_id, ti)| (asset_id.clone(), ti.clone()))
             .collect();
         if missing.is_empty() {

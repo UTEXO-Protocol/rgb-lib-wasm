@@ -534,7 +534,7 @@ pub fn spy_rpc() {
                 }
                 const res = await orig();
                 const json = await res.clone().json();
-                const out = hook.fn(params, json);
+                const out = await hook.fn(params, json);
                 const resp = new Response(JSON.stringify(out), {
                     status: res.status,
                     headers: { 'content-type': 'application/json' },
@@ -607,6 +607,35 @@ fn rpc_hook_impl(url_part: &str, method: &str, js: &str, before: bool) {
 #[allow(dead_code)]
 pub fn rpc_hook(url_part: &str, method: &str, js: &str) {
     rpc_hook_impl(url_part, method, js, false);
+}
+
+/// Hold the answer of the next `method` call that the proxy at `url_part` accepts, until
+/// [`release_rpc`]. The promise resolves with the params of that call.
+#[allow(dead_code)]
+pub fn hold_rpc(url_part: &str, method: &str) -> js_sys::Promise {
+    let held = js_sys::Promise::new(&mut |resolve, _| {
+        js_sys::Reflect::set(&js_sys::global(), &"__rgbHeld".into(), &resolve).unwrap();
+    });
+    rpc_hook(
+        url_part,
+        method,
+        "if (res.result !== true) return res;
+        const hooks = globalThis.__rgbHooks;
+        hooks.splice(hooks.indexOf(this), 1);
+        return new Promise((resolve) => {
+            globalThis.__rgbRelease = () => resolve(res);
+            globalThis.__rgbHeld(req);
+        });",
+    );
+    held
+}
+
+/// Let the call that [`hold_rpc`] holds get its answer.
+#[allow(dead_code)]
+pub fn release_rpc() {
+    js_sys::Function::new_no_args("globalThis.__rgbRelease();")
+        .call0(&JsValue::NULL)
+        .unwrap();
 }
 
 /// Make the `method` calls to the proxy at `url_part` fail with a network error before they reach

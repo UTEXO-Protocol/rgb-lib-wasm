@@ -817,6 +817,24 @@ impl WasmWallet {
         to_js(&unspents)
     }
 
+    /// List the settled allocations of an asset that its reject list rejects. Does not sync.
+    #[wasm_bindgen(
+        js_name = "listRejectedAllocations",
+        unchecked_return_type = "RejectedAllocation[]"
+    )]
+    pub async fn list_rejected_allocations(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Online")] online: JsValue,
+        #[wasm_bindgen(js_name = "assetId")] asset_id: String,
+        signal: Option<JsAbortSignal>,
+    ) -> Result<JsValue, JsValue> {
+        let online: Online = from_js(online, "Online object")?;
+        let wallet = self.inner.borrow();
+        let rejected =
+            abortable(signal, wallet.list_rejected_allocations(online, asset_id)).await?;
+        to_js(&rejected)
+    }
+
     /// List Bitcoin transactions. Syncs first unless `skipSync` is true.
     #[wasm_bindgen(js_name = "listTransactions", unchecked_return_type = "Transaction[]")]
     pub async fn list_transactions(

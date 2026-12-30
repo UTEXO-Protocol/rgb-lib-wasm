@@ -131,8 +131,12 @@ pub(crate) async fn save_snapshot(
         .map_err(|e| format!("IndexedDB put error: {e:?}"))?
         .await
         .map_err(|e| format!("IndexedDB put error: {e:?}"))?;
-    tx.await
+    let result = tx
+        .await
         .map_err(|e| format!("IndexedDB commit error: {e:?}"))?;
+    if !result.is_committed() {
+        return Err("IndexedDB commit error: the transaction was aborted".to_string());
+    }
     Ok(())
 }
 

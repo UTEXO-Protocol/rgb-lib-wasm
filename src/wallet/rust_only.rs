@@ -522,19 +522,27 @@ impl Wallet {
         asset_id: &str,
         bytes: Vec<u8>,
     ) -> Result<(), Error> {
-        self.transfer_artifacts
-            .get_mut(txid)
-            .ok_or_else(|| Error::UnknownTransfer {
-                txid: txid.to_string(),
-            })?
+        let artifacts =
+            self.transfer_artifacts
+                .get_mut(txid)
+                .ok_or_else(|| Error::UnknownTransfer {
+                    txid: txid.to_string(),
+                })?;
+        artifacts
             .consignment_bytes
             .get_mut()
             .insert(asset_id.to_string(), bytes);
+        // a send end keeps these bytes
+        artifacts.signed_tx = Some(vec![]);
         Ok(())
     }
 
     /// Create consignments for a PSBT that [`send_begin`](Wallet::send_begin) prepared without a dry
     /// run. A dry-run PSBT gives [`Error::UnknownTransfer`].
+    ///
+    /// The consignments are built from the unsigned PSBT, so those of a donation lack the signed
+    /// transaction. [`send_end`](Wallet::send_end) builds them again. Once an attempt to end the
+    /// send has built them they are final: this method leaves them as they are.
     ///
     /// <div class="warning">This method is meant for special usage and is normally not needed, use
     /// it only if you know what you're doing</div>
@@ -546,6 +554,14 @@ impl Wallet {
             .map_err(InternalError::from)?
             .compute_txid()
             .to_string();
+        // a finished send keeps only its consignments
+        if self
+            .transfer_artifacts
+            .get(&txid)
+            .is_some_and(|a| a.fascia.is_none() && a.signed_tx.is_none())
+        {
+            return Ok(());
+        }
         let cp = self.shared_checkpoint("create_consignments");
         if let Err(e) = self._build_send_consignments(&txid, None).await {
             self.rollback_shared(cp);

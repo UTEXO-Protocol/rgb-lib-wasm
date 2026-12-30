@@ -53,9 +53,12 @@ use rgbstd::persistence::RgbStore;
 use rgbstd::validation::{ResolveWitness, WitnessStatus};
 use rgbstd::vm::WitnessOrd;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::num::NonZeroU32;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::str::FromStr;
+use wasm_bindgen_futures::JsFuture;
 
 const AMOUNT: u64 = 1000;
 
@@ -197,6 +200,27 @@ async fn send_to(
     let (signed, txid) = begin(wallet, online, asset_id, rid, amount, url, donation).await;
     end(wallet, online, signed).await;
     txid
+}
+
+/// Poll `call` until the proxy accepts its consignment, and hold the answer until [`release_rpc`].
+/// Return the posted consignment hash.
+async fn run_until_posted<F: Future>(mut call: Pin<&mut F>) -> String {
+    spy_rpc();
+    clear_rpc_hooks();
+    let mut held = pin!(JsFuture::from(hold_rpc(PROXY_URL, "consignment.post")));
+    let params = std::future::poll_fn(|cx| {
+        let held = held.as_mut().poll(cx);
+        if held.is_pending() {
+            assert!(call.as_mut().poll(cx).is_pending(), "no accepted post");
+        }
+        held
+    })
+    .await
+    .unwrap();
+    js_sys::Reflect::get(&params, &"consignment_hash".into())
+        .unwrap()
+        .as_string()
+        .unwrap()
 }
 
 fn sent(wallet: &Wallet, txid: &str) -> Transfer {
@@ -488,7 +512,7 @@ async fn color_psbt_uda_cfa() {
 // a call dropped in its save keeps the consumed fascia, and the next save stores it
 #[wasm_bindgen_test]
 async fn dropped_color_psbt_and_consume_keeps_the_saved_stock() {
-    use std::{future::Future, pin::pin, task::Poll};
+    use std::task::Poll;
     let _reset = ResetMocks;
     let (mut a, _a_on) = nia_wallet(1).await;
     let asset_id = issue(&a, vec![AMOUNT]);
@@ -710,6 +734,32 @@ async fn donation_send_end_reports_a_failed_save() {
     let asset_id = issue(&a, vec![AMOUNT]);
     let rid = invoice(&mut r, &r_on, Assignment::Fungible(50), &[PROXY_URL]).await;
     let (signed, _) = begin(&mut a, &a_on, &asset_id, &rid, 50, PROXY_URL, true).await;
+    let (data, keys) = (a.get_wallet_data(), a.get_keys());
+    crate::utils::FAULT.with(|f| f.set(Some("after_broadcast")));
+    let mut call = Box::pin(a.send_end(a_on.clone(), signed));
+    run_until_posted(call.as_mut()).await;
+    // another wallet saves, so IndexedDB refuses the next writes of `a`
+    let other = Wallet::new(data, keys).await.unwrap();
+    other.flush().await.unwrap();
+    release_rpc();
+    let res = call.await;
+    crate::utils::FAULT.with(|f| f.set(None));
+    assert!(
+        matches!(res, Err(Error::Database { ref details })
+            if details.contains("IndexedDB keeps snapshot")
+                && details.contains("fault injected in after_broadcast")),
+        "{res:?}"
+    );
+}
+
+// the DB-only end with no consignments reports the failed save with its own error
+#[wasm_bindgen_test]
+async fn send_end_db_update_only_reports_a_failed_save() {
+    let (mut a, a_on) = nia_wallet(2).await;
+    let (mut r, r_on) = nia_wallet(1).await;
+    let asset_id = issue(&a, vec![AMOUNT]);
+    let rid = invoice(&mut r, &r_on, Assignment::Fungible(50), &[PROXY_URL]).await;
+    let (signed, _) = begin(&mut a, &a_on, &asset_id, &rid, 50, PROXY_URL, true).await;
     // another wallet saves, so IndexedDB refuses the writes of `a`
     Wallet::new(a.get_wallet_data(), a.get_keys())
         .await
@@ -717,23 +767,11 @@ async fn donation_send_end_reports_a_failed_save() {
         .flush()
         .await
         .unwrap();
-    // the DB-only end with no consignments reports the failed save with its own error
-    let res = a
-        .send_end_db_update_only(a_on.clone(), signed.clone())
-        .await;
+    let res = a.send_end_db_update_only(a_on.clone(), signed).await;
     assert!(
         matches!(res, Err(Error::Database { ref details })
             if details.contains("IndexedDB keeps snapshot")
                 && details.contains("consignment for asset")),
-        "{res:?}"
-    );
-    crate::utils::FAULT.with(|f| f.set(Some("after_broadcast")));
-    let res = a.send_end(a_on.clone(), signed).await;
-    crate::utils::FAULT.with(|f| f.set(None));
-    assert!(
-        matches!(res, Err(Error::Database { ref details })
-            if details.contains("IndexedDB keeps snapshot")
-                && details.contains("fault injected in after_broadcast")),
         "{res:?}"
     );
 }
@@ -2618,12 +2656,14 @@ async fn send_and_refresh_are_atomic() {
             details: s("fault injected in send_end")
         })
     );
-    // the call keeps only the posted consignment and the used flags, and needs a new backup
+    // the call keeps only the posted consignment, the signed TX and the used flags, and needs a
+    // new backup
     let mut after = state(&a);
     for state in [&mut before, &mut after] {
         state["db"]["backup_info"]["last_operation_timestamp"].take();
         let kept = &mut state["transfer_artifacts"][txid.as_str()];
         kept["consignment_bytes"].take();
+        kept["signed_tx"].take();
         for info in kept["asset_infos"].as_object_mut().unwrap().values_mut() {
             for recipient in info["recipients"].as_array_mut().unwrap() {
                 for endpoint in recipient["transport_endpoints"].as_array_mut().unwrap() {
@@ -2634,7 +2674,11 @@ async fn send_and_refresh_are_atomic() {
     }
     assert_eq!(after, before);
     assert!(a.backup_info().unwrap());
-    assert!(a.transfer_artifacts[&txid].signed_tx.is_none());
+    let tx = psbt.extract_tx().unwrap();
+    assert_eq!(
+        a.transfer_artifacts[&txid].signed_tx,
+        Some(bdk_wallet::bitcoin::consensus::serialize(&tx))
+    );
 
     // the proxy registered the operation before the failed commit, and the call keeps the
     // consignment it posted
@@ -2667,6 +2711,126 @@ async fn send_and_refresh_are_atomic() {
     assert_eq!(sent(&a, &txid).status, TransferStatus::WaitingCounterparty);
     settle_both(&mut a, &a_on, &mut b, &b_on).await;
     assert_eq!(transfer_of(&b, &witness).status, TransferStatus::Settled);
+}
+
+// a send interrupted after its post is ended again after a reload, with the same consignment
+#[wasm_bindgen_test]
+async fn send_end_again_same_consignment() {
+    let _allow = AllowTxLookups;
+    let (mut a, a_on) = nia_wallet(3).await;
+    let (mut r, r_on) = nia_wallet(2).await;
+    let asset_id = issue(&a, vec![AMOUNT]);
+    let rid = invoice(&mut r, &r_on, Assignment::Fungible(100), &[PROXY_URL]).await;
+    let history = send_to(&mut a, &a_on, &asset_id, &rid, 100, PROXY_URL, false).await;
+    settle_both(&mut a, &a_on, &mut r, &r_on).await;
+    assert!(!stored_proof(&a, &history));
+
+    let rid = invoice(&mut r, &r_on, Assignment::Fungible(66), &[PROXY_URL]).await;
+    let (signed, txid) = begin(&mut a, &a_on, &asset_id, &rid, 66, PROXY_URL, false).await;
+    // the first end gets no SPV proof of the history witness
+    refuse_tx_lookups(&[&history]);
+    let hash = {
+        let mut call = Box::pin(a.send_end(a_on, signed.clone()));
+        run_until_posted(call.as_mut()).await
+    };
+    release_rpc();
+
+    refuse_tx_lookups(&[]);
+    let (mut a, a_on) = saved_wallet(&a).await;
+    let proof = a.indexer().get_spv_proof(&history.parse().unwrap()).await;
+    assert!(proof.unwrap().is_some());
+    let begun = sent(&a, &txid);
+    assert_eq!(begun.status, TransferStatus::Initiated);
+    let posted = a.get_send_consignment(&asset_id, &txid).unwrap();
+    assert_eq!(hex::encode(sha256_digest(&posted)), hash);
+    assert!(!proven(&consignment(&a, &asset_id, &txid))[&history]);
+    a.create_consignments(signed.clone()).await.unwrap();
+    assert_eq!(
+        a.get_send_consignment(&asset_id, &txid),
+        Some(posted.clone())
+    );
+
+    clear_rpc_hooks();
+    let res = a.send_end(a_on.clone(), signed).await.unwrap();
+    assert_eq!(
+        (&res.txid, res.batch_transfer_idx),
+        (&txid, begun.batch_transfer_idx)
+    );
+    assert_eq!(rpc_count("consignment.post"), 1);
+    let reposted =
+        js_sys::Reflect::get(&rpc_capture("consignment.post"), &"consignment_hash".into()).unwrap();
+    assert_eq!(reposted.as_string().as_ref(), Some(&hash));
+    assert_eq!(a.get_send_consignment(&asset_id, &txid), Some(posted));
+    let row = a.database.get_transfer(begun.idx).unwrap().unwrap();
+    assert_eq!(row.consignment_hash, Some(hash));
+    settle_both(&mut a, &a_on, &mut r, &r_on).await;
+    assert_eq!(sent(&a, &txid).status, TransferStatus::Settled);
+    assert_eq!(transfer_of(&r, &rid).status, TransferStatus::Settled);
+    assert_eq!(balance(&r, &asset_id).settled, 166);
+}
+
+// a donation ends with the signed TX in its consignment, also when one was created before
+#[wasm_bindgen_test]
+async fn send_end_replaces_created_consignments() {
+    let (mut a, a_on) = nia_wallet(2).await;
+    let (mut r, r_on) = nia_wallet(1).await;
+    let asset_id = issue(&a, vec![AMOUNT]);
+    let rid = invoice(&mut r, &r_on, Assignment::Fungible(66), &[PROXY_URL]).await;
+    let (signed, txid) = begin(&mut a, &a_on, &asset_id, &rid, 66, PROXY_URL, true).await;
+    let witness_signed = |a: &Wallet| {
+        consignment(a, &asset_id, &txid)
+            .bundles
+            .iter()
+            .find(|b| b.witness_id().to_string() == txid)
+            .is_some_and(|b| Wallet::donation_signed_tx(&b.tx).is_some())
+    };
+    a.create_consignments(signed.clone()).await.unwrap();
+    assert!(!witness_signed(&a));
+    end(&mut a, &a_on, signed).await;
+    assert!(witness_signed(&a));
+    settle_both(&mut a, &a_on, &mut r, &r_on).await;
+    assert_eq!(sent(&a, &txid).status, TransferStatus::Settled);
+    assert_eq!(transfer_of(&r, &rid).status, TransferStatus::Settled);
+}
+
+// a one-step send that fails or is dropped leaves no initiated send in IndexedDB
+#[wasm_bindgen_test]
+async fn failed_send_leaves_no_initiated_send() {
+    let (mut a, a_on) = nia_wallet(2).await;
+    let (mut r, r_on) = nia_wallet(1).await;
+    let asset_id = issue(&a, vec![AMOUNT]);
+    let rid = invoice(&mut r, &r_on, Assignment::Fungible(66), &[PROXY_URL]).await;
+    let key = a.idb_key();
+    let assert_not_stored = async || {
+        let stored = load_snapshot(&key).await.unwrap().unwrap();
+        assert!(stored.transfer_artifacts.is_empty());
+        let batches = stored.db.iter_batch_transfers().unwrap();
+        assert!(
+            batches
+                .iter()
+                .all(|b| b.status != TransferStatus::Initiated)
+        );
+    };
+    let send = async |a: &mut Wallet| {
+        let map = HashMap::from([(asset_id.clone(), vec![recipient(&rid, 66, None, PROXY_URL)])]);
+        let endpoint = Some(transport_endpoint(PROXY_URL));
+        let expiration = default_send_expiration();
+        a.send(a_on.clone(), map, false, 1, 1, expiration, endpoint)
+            .await
+    };
+
+    clear_rpc_hooks();
+    rpc_fail(PROXY_URL, "ack.prepare");
+    assert!(send(&mut a).await.is_err());
+    assert_eq!(rpc_count("ack.prepare"), 1);
+    assert_not_stored().await;
+
+    {
+        let mut call = Box::pin(send(&mut a));
+        run_until_posted(call.as_mut()).await;
+    }
+    release_rpc();
+    assert_not_stored().await;
 }
 
 // A send fails after its posts and before its commit. The receives of the wallet then share its
@@ -2832,15 +2996,15 @@ async fn send_end_save_failure_is_not_saved_again() {
     let asset_id = issue(&a, vec![AMOUNT]);
     let rid = invoice(&mut r, &r_on, Assignment::Fungible(100), &[PROXY_URL]).await;
     let (signed, txid) = begin(&mut a, &a_on, &asset_id, &rid, 100, PROXY_URL, false).await;
-    // IndexedDB holds the next snapshot of a, so it refuses only the save of the end
     let key = a.idb_key();
+    let mut call = Box::pin(a.send_end(a_on.clone(), signed));
+    run_until_posted(call.as_mut()).await;
+    // IndexedDB holds the next snapshot of a, so it refuses only the last save of the end
     let mut stored = load_snapshot(&key).await.unwrap().unwrap();
-    stored.sequence = a.idb_sequence.load(std::sync::atomic::Ordering::SeqCst) + 1;
+    stored.sequence += 1;
     save_snapshot(&key, &stored, None).await.unwrap();
-    assert!(matches!(
-        a.send_end(a_on.clone(), signed).await,
-        Err(Error::Database { .. })
-    ));
+    release_rpc();
+    assert!(matches!(call.await, Err(Error::Database { .. })));
     let saved = Wallet::new(a.get_wallet_data(), a.get_keys())
         .await
         .unwrap();

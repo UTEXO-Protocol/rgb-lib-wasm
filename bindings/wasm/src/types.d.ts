@@ -526,6 +526,11 @@ export interface RgbAllocation {
     settled: boolean;
 }
 
+export interface RejectedAllocation {
+    outpoint: Outpoint;
+    assignment: Assignment;
+}
+
 export interface Unspent {
     utxo: Utxo;
     rgbAllocations: RgbAllocation[];
