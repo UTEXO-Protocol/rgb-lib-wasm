@@ -197,6 +197,10 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       <label for="vss-signing-key">Signing Key (32-byte hex)</label>
       <input id="vss-signing-key" type="text" placeholder="64 hex characters" />
     </div>
+    <div>
+      <label for="vss-encryption-key">Encryption Key (32-byte hex)</label>
+      <input id="vss-encryption-key" type="text" placeholder="64 hex characters" />
+    </div>
     <div class="btn-group">
       <button id="btn-vss-configure" disabled>Configure VSS</button>
       <button id="btn-vss-disable" class="danger" disabled>Disable VSS</button>
@@ -457,15 +461,22 @@ hr.divider { border: none; border-top: 1px solid #30363d; margin: 1rem 0; }
       const url = document.getElementById('vss-url').value.trim();
       const storeId = document.getElementById('vss-store-id').value.trim();
       const signingKey = document.getElementById('vss-signing-key').value.trim();
-      if (!url || !storeId || !signingKey) {
-        showResult('vss-output', 'vss-result', 'Please fill in all VSS fields (URL, Store ID, Signing Key)');
+      const encryptionKey = document.getElementById('vss-encryption-key').value.trim();
+      if (!url || !storeId || !signingKey || !encryptionKey) {
+        showResult('vss-output', 'vss-result', 'Please fill in all VSS fields (URL, Store ID, Signing Key, Encryption Key)');
         log('VSS configure: missing fields', 'log-warn');
         return;
       }
+      if (![signingKey, encryptionKey].every(k => /^[0-9a-fA-F]{64}$/.test(k))) {
+        showResult('vss-output', 'vss-result', 'Each key must be exactly 64 hex characters');
+        log('VSS configure: invalid key', 'log-warn');
+        return;
+      }
       try {
-        const key = Uint8Array.from(signingKey.match(/../g) || [], h => parseInt(h, 16));
-        state.wallet.configureVssBackup(url, storeId, key);
-        key.fill(0);
+        const keys = [signingKey, encryptionKey].map(
+          k => Uint8Array.from(k.match(/../g) || [], h => parseInt(h, 16)));
+        state.wallet.configureVssBackup(url, storeId, ...keys);
+        keys.forEach(k => k.fill(0));
         showResult('vss-output', 'vss-result',
           'VSS backup configured\n  Server: ' + url + '\n  Store ID: ' + storeId);
         log('VSS configured: ' + url + ' / ' + storeId, 'log-ok');

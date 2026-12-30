@@ -1402,12 +1402,14 @@ async fn test_full_wallet_flow() {
 
     let secp = Secp::new();
     let (signing_key, _) = secp.generate_keypair(&mut SecpRng);
+    let (encryption_key, _) = secp.generate_keypair(&mut SecpRng);
     let store_id = format!("test-wallet-{}", js_sys::Date::now() as u64);
 
     let vss_config = VssBackupConfig::new(
         utils::VSS_SERVER_URL.to_string(),
         store_id.clone(),
         signing_key,
+        encryption_key,
     );
     wallet.configure_vss_backup(&vss_config);
 
@@ -1485,18 +1487,21 @@ async fn test_full_wallet_flow() {
         "BTC balance should survive VSS backup/restore"
     );
 
-    // Wrong signing key should fail to decrypt
+    // A wrong encryption key fails to decrypt
     let (wrong_key, _) = secp.generate_keypair(&mut SecpRng);
     let wrong_config = VssBackupConfig::new(
         utils::VSS_SERVER_URL.to_string(),
         store_id.clone(),
+        signing_key,
         wrong_key,
     );
     wallet.configure_vss_backup(&wrong_config);
-    let wrong_restore = wallet.restore_from_store().await;
-    assert!(
-        wrong_restore.is_err(),
-        "Wrong signing key should fail decryption"
+    let err = wallet.restore_from_store().await.unwrap_err();
+    assert_eq!(
+        err,
+        Error::BackupStoreError {
+            details: "Decryption failed: wrong encryption key or corrupted data".to_string()
+        }
     );
 
     // Restore correct config for cleanup
@@ -1509,6 +1514,7 @@ async fn test_full_wallet_flow() {
         utils::VSS_SERVER_URL.to_string(),
         fresh_store_id,
         signing_key,
+        encryption_key,
     );
     vss_restored.configure_vss_backup(&fresh_config);
     vss_restored.get_address().unwrap();
@@ -1529,6 +1535,7 @@ async fn test_full_wallet_flow() {
         "http://127.0.0.1:9/vss".to_string(),
         "dead-store".to_string(),
         signing_key,
+        encryption_key,
     );
     wallet.configure_vss_backup(&dead_config);
     assert!(wallet.backup_to_store().await.is_err());

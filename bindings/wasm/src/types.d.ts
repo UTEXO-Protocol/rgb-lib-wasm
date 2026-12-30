@@ -9,8 +9,8 @@ export interface SignOptions {
 
 /**
  * A versioned key-value store for the wallet backup. Each method may return a promise.
- * - A version is 1 or more. The library passes it as a BigInt, and the store returns a BigInt or
- *   a safe-integer Number.
+ * - A version is between 1 and 2^53-1. The library passes it as a BigInt, and the store returns a
+ *   BigInt or a safe-integer Number. The library refuses a larger version.
  * - `read` returns null when the key is absent.
  * - `write` without `expectedVersion` creates the key and fails with a conflict when the key exists.
  * - `write` with `expectedVersion` writes only when the stored version is equal to it. Otherwise it

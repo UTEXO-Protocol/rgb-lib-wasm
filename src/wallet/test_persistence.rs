@@ -265,15 +265,14 @@ mod persistence {
 }
 
 mod backup_store {
+    use crate::database::memory_db::DbBackupInfo;
     use crate::wallet::test_bfa::utils;
     use wasm_bindgen_test::*;
 
     use BitcoinNetwork::Regtest;
     use bdk_wallet::bitcoin::secp256k1::{Secp256k1, SecretKey, rand::rngs::OsRng};
     use rgb_lib_wasm::keys::{WitnessVersion, generate_keys};
-    use rgb_lib_wasm::wallet::backup_store::{
-        BACKUP_NAMESPACE, KvStore, backup_key, decode_backup_blob, encode_backup_blob,
-    };
+    use rgb_lib_wasm::wallet::backup_store::{KvStore, backup_key};
     use rgb_lib_wasm::wallet::idb_store::{load_snapshot, save_snapshot};
     use rgb_lib_wasm::wallet::vss::{VssBackupConfig, VssStore};
     use rgb_lib_wasm::wallet::{AssetFilter, SinglesigKeys, TransferScope, Wallet};
@@ -282,6 +281,7 @@ mod backup_store {
         PROXY_URL, VSS_SERVER_URL, config_data, default_rcv_expiration, go_online_options,
         transport_endpoint,
     };
+    use vss_client_lib::backup::BACKUP_NAMESPACE;
 
     struct VssFixture {
         store: VssStore,
@@ -291,10 +291,13 @@ mod backup_store {
 
     impl VssFixture {
         fn new() -> Self {
-            let (key, public_key) = Secp256k1::new().generate_keypair(&mut OsRng);
+            let secp = Secp256k1::new();
+            let (signing_key, public_key) = secp.generate_keypair(&mut OsRng);
+            let (key, _) = secp.generate_keypair(&mut OsRng);
             let config = VssBackupConfig::new(
                 VSS_SERVER_URL.to_string(),
                 format!("restore-checks-{public_key}"),
+                signing_key,
                 key,
             );
             Self {
@@ -321,8 +324,12 @@ mod backup_store {
         }
 
         async fn payload(&self, fingerprint: &str) -> serde_json::Value {
-            let plain =
-                decode_backup_blob(&self.blob(fingerprint).await, fingerprint, &self.key).unwrap();
+            let plain = vss_client_lib::backup::open(
+                &self.blob(fingerprint).await,
+                fingerprint,
+                self.key.as_ref(),
+            )
+            .unwrap();
             serde_json::from_slice(&plain).unwrap()
         }
     }
@@ -377,7 +384,9 @@ mod backup_store {
         payload["bdk_changeset"] = serde_json::Value::Null;
         let fingerprint = a.get_keys().master_fingerprint;
         let plain = serde_json::to_vec(&payload).unwrap();
-        let blob = encode_backup_blob(&plain, &fingerprint, &store_a.key).unwrap();
+        let blob = vss_client_lib::backup::seal(&plain, &fingerprint, store_a.key.as_ref())
+            .unwrap()
+            .bytes;
         store_a.put(&fingerprint, blob).await;
 
         let result = a.restore_from_store().await;
@@ -410,11 +419,174 @@ mod backup_store {
         store
             .put(
                 &wallet.get_keys().master_fingerprint,
-                encode_backup_blob(&plain, &other, &store.key).unwrap(),
+                vss_client_lib::backup::seal(&plain, &other, store.key.as_ref())
+                    .unwrap()
+                    .bytes,
             )
             .await;
         let err = wallet.restore_from_store().await.unwrap_err();
         assert!(matches!(err, Error::FingerprintMismatch), "{err:?}");
+    }
+
+    type Slot =
+        std::rc::Rc<std::cell::RefCell<Option<rgb_lib_wasm::wallet::idb_store::WalletSnapshot>>>;
+
+    fn js_err(e: Error) -> wasm_bindgen::JsValue {
+        js_sys::Error::new(&e.to_string()).into()
+    }
+
+    /// A JS store over a VSS store. When `lose` is set, the next write loses its response.
+    /// That write first copies the stored snapshot of `capture` into its slot.
+    fn js_store(
+        vss: std::rc::Rc<VssStore>,
+        lose: std::rc::Rc<std::cell::Cell<bool>>,
+        capture: Option<(String, Slot)>,
+    ) -> wasm_bindgen::JsValue {
+        use js_sys::{Object, Promise, Reflect, Uint8Array};
+        use wasm_bindgen::JsValue;
+        use wasm_bindgen::closure::Closure;
+        use wasm_bindgen_futures::future_to_promise;
+
+        let obj = Object::new();
+        let v = vss.clone();
+        let read =
+            Closure::<dyn FnMut(String, String) -> Promise>::new(move |ns: String, key: String| {
+                let v = v.clone();
+                future_to_promise(async move {
+                    let Some(s) = v.read(&ns, &key).await.map_err(js_err)? else {
+                        return Ok(JsValue::NULL);
+                    };
+                    let o = Object::new();
+                    Reflect::set(&o, &"value".into(), &Uint8Array::from(&s.value[..]))?;
+                    Reflect::set(&o, &"version".into(), &(s.version as f64).into())?;
+                    Ok(o.into())
+                })
+            });
+        let v = vss.clone();
+        let write = Closure::<dyn FnMut(String, String, Uint8Array, JsValue) -> Promise>::new(
+            move |ns: String, key: String, value: Uint8Array, expected: JsValue| {
+                let (v, lose, capture) = (v.clone(), lose.clone(), capture.clone());
+                future_to_promise(async move {
+                    if let Some((idb_key, slot)) = capture.filter(|_| lose.get()) {
+                        *slot.borrow_mut() = load_snapshot(&idb_key).await.unwrap();
+                    }
+                    let expected = i64::try_from(expected).ok();
+                    let version = v
+                        .write(&ns, &key, value.to_vec(), expected)
+                        .await
+                        .map_err(js_err)?;
+                    if lose.replace(false) {
+                        return Err(js_sys::Error::new("response lost").into());
+                    }
+                    Ok((version as f64).into())
+                })
+            },
+        );
+        // The recovery tests never remove or list.
+        let unused = js_sys::Function::new_no_args("throw new Error('unused')");
+        for (name, f) in [
+            ("read", read.into_js_value()),
+            ("write", write.into_js_value()),
+            ("remove", unused.clone().into()),
+            ("list", unused.into()),
+        ] {
+            Reflect::set(&obj, &name.into(), &f).unwrap();
+        }
+        obj.into()
+    }
+
+    fn configure_js_store(wallet: &mut Wallet, store: wasm_bindgen::JsValue, key: SecretKey) {
+        let store = rgb_lib_wasm::wallet::backup_store::JsKvStore::new(store).unwrap();
+        wallet.configure_backup_store(Box::new(store), "js-vss", key);
+    }
+
+    /// Load the wallet again, check the unsettled attempt and the backup info, then upload.
+    async fn reload_and_settle(
+        data_dir: &str,
+        fp: &str,
+        vss: std::rc::Rc<VssStore>,
+        key: SecretKey,
+        known: Option<i64>,
+        (attempt, info): (String, Option<DbBackupInfo>),
+    ) {
+        let mut wallet = Wallet::load(data_dir, fp, None).await.unwrap();
+        configure_js_store(&mut wallet, js_store(vss, Default::default(), None), key);
+        let id = wallet.backup_store.as_ref().unwrap().id.clone();
+        assert_eq!(wallet.backup_attempts.borrow()[&id], [attempt]);
+        assert_eq!(wallet.database.get_backup_info().unwrap(), info);
+        assert_eq!(wallet.backup_versions.borrow().get(&id).copied(), known);
+        let stored = known.unwrap_or(0) + 1;
+        let info = wallet.backup_store_info().await.unwrap();
+        assert!(info.backup_required);
+        assert_eq!(info.server_version, Some(stored));
+        assert_eq!(wallet.backup_to_store().await.unwrap(), stored + 1);
+        assert!(!wallet.backup_store_info().await.unwrap().backup_required);
+    }
+
+    /// Upload with a lost write response, after a finished upload when `known` is set.
+    /// Return the stored attempt id and the backup info from before the lost response.
+    async fn upload_with_lost_response(
+        wallet: &mut Wallet,
+        vss: &std::rc::Rc<VssStore>,
+        key: SecretKey,
+        known: Option<i64>,
+        capture: Option<(String, Slot)>,
+    ) -> (String, Option<DbBackupInfo>) {
+        let lose: std::rc::Rc<std::cell::Cell<bool>> = Default::default();
+        configure_js_store(wallet, js_store(vss.clone(), lose.clone(), capture), key);
+        if let Some(known) = known {
+            assert_eq!(wallet.backup_to_store().await.unwrap(), known);
+            wallet.update_backup_info(false).unwrap();
+        }
+        let pre = wallet.database.get_backup_info().unwrap();
+        lose.set(true);
+        let err = wallet.backup_to_store().await.unwrap_err();
+        assert!(matches!(err, Error::BackupStoreError { .. }), "{err:?}");
+        let fp = wallet.get_keys().master_fingerprint;
+        let stored = vss
+            .read(BACKUP_NAMESPACE, &backup_key(&fp, Regtest))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.version, known.unwrap_or(0) + 1);
+        let attempt = vss_client_lib::backup::blob_id(&stored.value).unwrap();
+        (attempt, pre)
+    }
+
+    /// Lose a write response, optionally reload from the snapshot stored during the write, then
+    /// check the recovery.
+    async fn recover_after_lost_write(reload: bool) {
+        for known in [Some(1), None] {
+            let fx = VssFixture::new();
+            let vss = std::rc::Rc::new(fx.store);
+            let wd = config_data("vss", Regtest);
+            let keys = generate_keys(Regtest, WitnessVersion::Taproot);
+            let mut wallet = Wallet::new(wd.clone(), SinglesigKeys::from_keys(&keys, None))
+                .await
+                .unwrap();
+            let idb_key = wallet.idb_key();
+            let slot = Slot::default();
+            let capture = reload.then(|| (idb_key.clone(), slot.clone()));
+            let before = upload_with_lost_response(&mut wallet, &vss, fx.key, known, capture).await;
+            drop(wallet);
+            if reload {
+                let mut captured = slot.borrow_mut().take().unwrap();
+                captured.sequence = load_snapshot(&idb_key).await.unwrap().unwrap().sequence + 1;
+                save_snapshot(&idb_key, &captured, None).await.unwrap();
+            }
+            let fp = &keys.master_fingerprint;
+            reload_and_settle(&wd.data_dir, fp, vss, fx.key, known, before).await;
+        }
+    }
+
+    #[wasm_bindgen_test]
+    async fn test_vss_js_store_lost_write_response() {
+        recover_after_lost_write(false).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn test_vss_js_store_reload_during_write() {
+        recover_after_lost_write(true).await;
     }
 
     #[wasm_bindgen_test]
